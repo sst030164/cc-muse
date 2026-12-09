@@ -145,7 +145,8 @@ GUI 操作を前提とせず、Editor スクリプトを `-executeMethod` で呼
 unity/
 ├── Assets/
 │   ├── Editor/
-│   │   └── SampleHouseBuilder.cs    # FBX 取り込み・サンプルシーン生成（Editor スクリプト）
+│   │   ├── SampleHouseBuilder.cs    # FBX 取り込み・サンプルシーン生成（Editor スクリプト）
+│   │   └── WebGLBuilder.cs          # サンプルシーンの WebGL ビルド（Editor スクリプト）
 │   ├── Models/                      # FBX の配置先（FBX は実行時にコピーされる。Git 管理外）
 │   └── Scenes/                      # シーンの保存先（SampleHouse.unity は実行時に生成される。Git 管理外）
 ├── Packages/
@@ -339,6 +340,137 @@ git -C "$REPO" status --short
 | `Main Camera` | Bounds 全体が収まる距離に自動配置（縦画角 40°、16:9 想定） |
 | `Directional Light` | 回転 (50, -30, 0)、ソフトシャドウ |
 
+### WebGL ビルド（WebGLBuilder.cs）
+
+> `WebGLBuilder.cs` は Unity Editor ではまだ実行していません。コンパイルと動作は未検証です（「WebGL ビルドの検証状況」を参照）。
+
+#### 役割
+
+`SampleHouseBuilder.Run` が生成したシーン `Assets/Scenes/SampleHouse.unity` を、`BuildPipeline.BuildPlayer` で WebGL としてビルドします。
+呼び出し名は `WebGLBuilder.Run`（`-executeMethod` で指定）です。
+
+1. 出力先を決める（`-webglOutput <絶対パス>`、省略時は既定の出力先）
+2. シーンが存在し、Unity で開けることを確認する（シーンは Git 管理していないため、実行時に確認する）
+3. WebGL Build Support が利用できることを確認し、必要ならビルドターゲットを WebGL に切り替える
+4. WebGL 設定を API（`PlayerSettings.WebGL`）で適用し、出力先と同じ親ディレクトリの一時ディレクトリにビルドする。
+   ビルド後、WebGL 設定は元の値に戻す（`ProjectSettings` を書き換えたままにしない）
+5. BuildReport の result・処理時間・エラー件数・警告件数・サイズと、エラーメッセージをログに出力する
+6. 必要な成果物（`index.html`、`Build/*.loader.js`・`*.framework.js`・`*.data`・`*.wasm`）が揃っていることを確認する
+7. 既存の成果物を退避してから新しい成果物に入れ替え、成功したら退避したものを削除する
+
+ログはすべて `[WebGLBuilder]` で始まり、エラーは `[WebGLBuilder] ERROR:` で始まります。
+
+#### 事前条件
+
+- Unity Editor 6000.3.10f1 に WebGL Build Support が導入されていること（導入済み。docs/environment.md を参照）
+- Unity のライセンスが有効であること（VM 交換後は再認証が必要。無効な場合は終了コード 198）
+- 同じプロジェクト（検証用コピー）で、先に `SampleHouseBuilder.Run` を実行してシーンを生成していること
+- Blender や他の Unity 処理と並列実行しないこと。ビルド中はメモリを監視すること
+  （過去のテスト用プロジェクトでのビルド実績: 約 422 秒、ピークメモリ約 964 MiB）
+
+#### 実行順序
+
+1. Blender で `sample_house.fbx` を生成する（`scripts/run_blender_sample.sh`）
+2. `SampleHouseBuilder.Run` でシーンを生成する（「Muse での実行方法（検証用コピー）」の手順 1〜3）
+3. 同じ検証用コピーで `WebGLBuilder.Run` を実行する
+
+#### バッチ実行コマンド例（Muse）
+
+```bash
+TEST=/home/hatch/workspace/tests/cc-muse/unity-repo-test; LOG_DIR=/home/hatch/workspace/logs/cc-muse/unity
+```
+
+```bash
+free -h
+```
+
+```bash
+/home/hatch/bin/unity-run -batchmode -nographics -quit \
+  -projectPath "$TEST" \
+  -buildTarget WebGL \
+  -logFile "$LOG_DIR/webgl_build.log" \
+  -executeMethod WebGLBuilder.Run \
+  -webglOutput /home/hatch/workspace/output/cc-muse/unity/sample-house-webgl; echo "exit code: $?"
+```
+
+```bash
+grep '\[WebGLBuilder\]' "$LOG_DIR/webgl_build.log"
+```
+
+`-buildTarget WebGL` を付けると、起動時に WebGL へ切り替えます。付けない場合は、スクリプト内で `EditorUserBuildSettings.SwitchActiveBuildTarget` により切り替えます。
+`-webglOutput` を省略すると、既定の出力先に出力します。
+
+#### WebGL ビルドの設定
+
+過去に Muse のテスト用プロジェクトで成功した設定を基本とします。
+
+| 項目 | 設定 | 設定方法 |
+| --- | --- | --- |
+| Unity | 6000.3.10f1 | `ProjectSettings/ProjectVersion.txt` |
+| BuildTarget | WebGL | `BuildPlayerOptions.target` / `targetGroup` |
+| シーン | `Assets/Scenes/SampleHouse.unity` のみ | `BuildPlayerOptions.scenes` |
+| threadsSupport | false | `PlayerSettings.WebGL.threadsSupport` |
+| 圧縮 | Disabled | `PlayerSettings.WebGL.compressionFormat` |
+| decompressionFallback | false | `PlayerSettings.WebGL.decompressionFallback` |
+| linkerTarget | Wasm | `PlayerSettings.WebGL.linkerTarget` |
+| Development Build | 無効 | `BuildOptions.None`（`Development` を指定しない） |
+| Profiler | 無効 | `BuildOptions.None`（`ConnectWithProfiler` を指定しない） |
+| Render Pipeline | Built-in | `ProjectSettings/GraphicsSettings.asset`（変更しない） |
+
+リポジトリの `ProjectSettings.asset` の圧縮設定は Unity の既定値（Gzip）のままです。ビルド時だけ API で Disabled に変更し、ビルド後に元に戻します。
+
+#### 成果物の出力先
+
+| 項目 | パス |
+| --- | --- |
+| 既定の出力先 | `/home/hatch/workspace/output/cc-muse/unity/sample-house-webgl/` |
+| 一時ディレクトリ（ビルド中のみ） | `/home/hatch/workspace/output/cc-muse/unity/.sample-house-webgl.staging/` |
+| 退避ディレクトリ（入れ替え中のみ） | `/home/hatch/workspace/output/cc-muse/unity/.sample-house-webgl.previous/` |
+
+- 出力先は `-webglOutput` で変更できます（絶対パスのみ。Unity プロジェクトの内部、ルートディレクトリ、`.` で始まるフォルダ名は指定できません）。
+- 成果物のファイル名は出力先のフォルダ名から決まります（例: `Build/sample-house-webgl.loader.js`）。
+- 一時ディレクトリと退避ディレクトリは名前が固定で、毎回作り直し・削除されるため、残骸は増えません。
+- ビルドや成果物の確認に失敗した場合は一時ディレクトリだけを削除し、既存の成果物はそのまま残します。
+
+成果物の確認は、これまでどおり ZIP 化して Windows PC のローカル HTTP サーバーで行います（docs/environment.md の「成果物の確認方法」を参照）。
+
+#### 終了コード
+
+SampleHouseBuilder の終了コード（2〜7）と区別するため、20 番台を使います。
+
+| コード | 意味 |
+| --- | --- |
+| 0 | 成功 |
+| 1 | 想定外のエラー（スクリプトのコンパイルエラーなどで Unity 自体がエラー終了した場合も 1 になることがある） |
+| 2 | 引数が不正（`-webglOutput` の値がない、相対パス、プロジェクト内やルートを指している など） |
+| 20 | シーン `Assets/Scenes/SampleHouse.unity` が存在しない（先に `SampleHouseBuilder.Run` を実行する） |
+| 21 | シーンを Unity で読み込めない |
+| 22 | WebGL Build Support が利用できない |
+| 23 | ビルドターゲットを WebGL に切り替えられない |
+| 24 | ビルドが失敗した（BuildReport の result が Succeeded 以外） |
+| 25 | 必要な成果物が存在しない、または空 |
+| 26 | 成果物の配置（既存成果物との入れ替え）に失敗した |
+| 198 | Unity のライセンスが無効（VM 交換後など。docs/environment.md を参照） |
+
+#### WebGL ビルドの検証状況
+
+Claude Code 側で実施した検証（Unity Editor では未実行）:
+
+| 項目 | 結果 |
+| --- | --- |
+| 使用している Unity API のシグネチャを手書きのスタブで再現したうえでのコンパイル（.NET SDK 8 / C# 9） | `SampleHouseBuilder.cs` と合わせてエラー・警告なし。実際の Unity 6000.3.10f1 の API との一致は未確認 |
+| 成果物の入れ替え処理（.NET 上で単体実行） | 初回配置、既存成果物との入れ替え、入れ替え失敗時の既存成果物の復元、前回の退避ディレクトリの削除・復元の 5 ケースで期待どおり |
+
+今後 Muse で行う実行検証:
+
+1. `WebGLBuilder.cs` が Unity 6000.3.10f1 でコンパイルできること（`PlayerSettings.WebGL.linkerTarget` などが利用できること）
+2. `SampleHouseBuilder.Run` の後に実行して終了コード 0 になり、BuildReport が Succeeded であること
+3. 成果物（`index.html` と `Build/` の 4 ファイル）が出力され、処理時間・ピークメモリ（子プロセス込み）・成果物サイズを記録すること
+4. 同じ出力先で 2 回目を実行して終了コード 0 になり、一時ディレクトリ・退避ディレクトリが残らないこと
+5. ビルド後、検証用コピーの `ProjectSettings` に意図しない差分が出ていないこと（WebGL 設定が元に戻っていること）
+6. シーンがない状態で実行した場合に終了コード 20 になること
+7. 成果物を ZIP 化し、Windows PC の Chrome で表示できること
+
 ### Muse で生成された設定ファイルを Git に反映する手順
 
 Muse は GitHub に対して Read-only のため、Muse で生成されたファイルは Claude Code 側でコミットします。
@@ -369,7 +501,7 @@ Muse は GitHub に対して Read-only のため、Muse で生成されたファ
 | Git 管理対象 | Git 管理対象外 |
 | --- | --- |
 | C# ソースコード（`Assets/Editor/*.cs`） | `Library/`、`Temp/`、`Logs/`、`obj/`、`UserSettings/` |
-| ソース資産・フォルダの `.meta`（`Editor.meta`、`Models.meta`、`Scenes.meta`、`SampleHouseBuilder.cs.meta`） | ビルド成果物（`Build/`、`Builds/`） |
+| ソース資産・フォルダの `.meta`（`Editor.meta`、`Models.meta`、`Scenes.meta`、`SampleHouseBuilder.cs.meta`、`WebGLBuilder.cs.meta`） | ビルド成果物（`Build/`、`Builds/`） |
 | プロジェクト設定（`ProjectSettings/`） | 実行時にコピーされる FBX（`Assets/Models/*.fbx`）とその `.meta` |
 | パッケージ設定（`Packages/manifest.json`、`packages-lock.json`） | 実行時に生成されるシーン（`Assets/Scenes/SampleHouse.unity`）とその `.meta` |
 | | Unity のライセンスファイル（`*.ulf`、`*.alf`）、認証情報 |
@@ -445,6 +577,6 @@ Unity ライセンス運用などは [docs/environment.md](docs/environment.md) 
 | Unity ライセンス | Unity Personal 認証済み（VM 交換時は再認証が必要） |
 | Blender → Unity 連携（FBX） | 検証済み（メッシュ 7 個・マテリアル 5 種類が一致、座標系・スケール正常） |
 | WebGL ビルド・表示 | 検証済み（Windows PC の Chrome で表示を確認） |
-| Unity プロジェクト（リポジトリ） | `unity/` に雛形・`SampleHouseBuilder.cs`・Unity が生成した設定ファイル（`ProjectSettings` 一式、`packages-lock.json`）を反映済み。Muse の検証用コピーでコンパイル・シーン生成（正常系・異常系）を検証済み。このプロジェクトでの WebGL ビルドは未検証 |
+| Unity プロジェクト（リポジトリ） | `unity/` に雛形・`SampleHouseBuilder.cs`・Unity が生成した設定ファイル（`ProjectSettings` 一式、`packages-lock.json`）を反映済み。Muse の検証用コピーでコンパイル・シーン生成（正常系・異常系）を検証済み。WebGL ビルド用の `WebGLBuilder.cs` を作成済み（Unity Editor でのコンパイル・ビルドは未検証） |
 | Unity テスト用プロジェクト（Muse） | `/home/hatch/workspace/tests/cc-muse/` で FBX 連携・WebGL ビルドを検証済み |
 | Git LFS | 未設定 |
