@@ -598,14 +598,14 @@ Unity 設定ファイルの Git 管理:
 
 Muse 上で、Blender による FBX 生成から Unity の WebGL ビルド、ZIP 化までを 1 コマンドで逐次実行する。各ステップの終了コード・処理時間・メモリ使用量を記録し、失敗時はどのステップで止まったかとログの場所を示して停止する。
 
-> **検証状況:** 2026-12-09 に Muse で正常系の一気通貫実行に成功した（「Muse での検証結果（STEP 7-5）」を参照）。その後に修正した事前確認のプロセス判定（Unity CLI 認証ブローカーの許可）は、Claude Code 上のスタブでのみ確認しており、Muse での再実行は未検証。異常系（中断・失敗時の後処理など）も Muse では未検証。
+> **検証状況:** 2026-12-09 に Muse で正常系の一気通貫実行に成功した（「Muse での検証結果（STEP 7-5）」を参照）。その後に修正した事前確認のプロセス判定（Unity CLI 認証ブローカー・Unity Licensing Client の許可、インストール先による判定）は、Claude Code 上のスタブでのみ確認しており、Muse での再実行は未検証。異常系（中断・失敗時の後処理など）も Muse では未検証。
 
 ### 前提条件
 
 - Muse 上で実行する（Blender `/home/hatch/bin/blender`、Unity は必ず `/home/hatch/bin/unity-run` 経由）
 - Unity のライセンスが有効であること（無効な場合は後述の手順で再認証してから実行する）
 - リポジトリ `/home/hatch/workspace/repositories/cc-muse/` が `main` ブランチで、作業ツリーがクリーンであり、`origin/main` と一致していること（既定では自動で `git pull` しない）
-- 他の Blender・Unity Editor・run_pipeline.sh が実行中でないこと（Unity CLI の認証ブローカーは実行中でもよい。「実行中のプロセスの確認」を参照）
+- 他の Blender・Unity Editor・run_pipeline.sh が実行中でないこと（Unity CLI の認証ブローカーと Unity Licensing Client は実行中でもよい。「実行中のプロセスの確認」を参照）
 - 検証用コピーのパス `/home/hatch/workspace/tests/cc-muse/unity-repo-test` が、存在しないか、空のディレクトリか、本リポジトリの Unity プロジェクトの検証用コピーであること（「検証用コピーの扱い」を参照）
 - 必要なコマンド: `git` `tar` `python3` `sha256sum` `setsid` `flock` `ps` `awk` `grep` `sed` `stat` `timeout` `free`（いずれも Ubuntu 標準。新たなパッケージは不要）
 
@@ -632,7 +632,7 @@ Blender と Unity は必ず逐次実行し、並列実行しない。いずれ�
 
 | # | ステップ | 内容 |
 | --- | --- | --- |
-| 1 | 事前確認 | 必要コマンド・Blender・unity-run の存在、多重起動（ロック）、実行中の Blender・Unity Editor の有無（Unity CLI 認証ブローカーは許可）、メモリ・スワップ、リポジトリの状態（main・クリーン・`origin/main` と一致）、検証用コピーのパスと既存の検証用コピーを確認し、コミット SHA を記録（削除は行わない） |
+| 1 | 事前確認 | 必要コマンド・Blender・unity-run の存在、多重起動（ロック）、実行中の Blender・Unity Editor の有無（Unity CLI 認証ブローカー・Unity Licensing Client は許可）、メモリ・スワップ、リポジトリの状態（main・クリーン・`origin/main` と一致）、検証用コピーのパスと既存の検証用コピーを確認し、コミット SHA を記録（削除は行わない） |
 | 2 | 検証用コピーの作成 | `git archive <SHA>:unity` を一時ディレクトリに取り出してから、固定パスの既存コピーを削除して置き換える（「検証用コピーの扱い」を参照） |
 | 2b | Unity 起動確認・ライセンスエラー検知 | 検証用コピーで Unity を起動・終了し、終了コード `198` またはログのライセンスエラーを検知したら停止する（「Unity 起動確認・ライセンスエラー検知」を参照） |
 | 3 | Blender | `scripts/run_blender_sample.sh` で `sample_house.fbx` を生成し、終了コード、FBX の存在・サイズ（0 バイトでないこと）・今回更新されたことを確認 |
@@ -683,19 +683,48 @@ ZIP の内容:
 
 ### 実行中のプロセスの確認
 
-事前確認で全プロセスを調べ、Blender・Unity と並列に実行しないよう、次のように判定する。
+事前確認で全プロセスを調べ、Blender・Unity と並列に実行しないよう判定する。判定の基準は、プロセス名ではなく実行ファイルの実体パス（`/proc/PID/exe`）とし、docs/environment.md に記載したインストール先を使う。
+
+| 設定（環境変数で変更可能） | 既定値 |
+| --- | --- |
+| `UNITY_INSTALL_DIR` | `/home/hatch/tools/unity/6000.3.10f1` |
+| `BLENDER_INSTALL_DIR` | `/home/hatch/tools/blender/blender-4.5.17-linux-x64` |
+| `UNITY_CLI_BIN` | `/home/hatch/tools/unity-cli/bin/unity` |
+
+実行ファイルのパスを取得できる場合:
 
 | 判定 | 条件 | 扱い |
 | --- | --- | --- |
-| Blender | プロセス名または実行ファイル名が `blender` で始まる | 停止（終了コード 60） |
-| Unity CLI 認証ブローカー | 実行ファイルの実体パスが `/home/hatch/tools/unity-cli/bin/unity` の実体パスと一致し、かつコマンドラインが `unity --internal-auth-broker-serve` のみ（引数が 1 つで、それが `--internal-auth-broker-serve`） | 許可（ログに PID と実行ファイルを出力） |
-| Unity Editor | プロセス名または実行ファイル名が `unity` で始まり（大文字・小文字を区別しない）、実行ファイル名が `Unity` | 停止（終了コード 60） |
-| 判別できない Unity 関連プロセス | プロセス名または実行ファイル名が `unity` で始まり、上記のいずれにも当たらない（Unity CLI のほかの処理、`unity-run`、`UnityShaderCompiler`、ライセンスクライアントなど）。実行ファイルのパスを取得できない場合（権限がない、実行ファイルが削除された など）を含む | 安全のため停止（終了コード 60） |
+| Unity CLI 認証ブローカー | 実行ファイルの実体パスが `UNITY_CLI_BIN` の実体パスと一致し、かつコマンドラインが `unity --internal-auth-broker-serve` のみ（argv[0] のファイル名が `unity`、引数が `--internal-auth-broker-serve` の 1 つだけ） | 許可 |
+| Unity CLI（上記以外） | 実行ファイルが `UNITY_CLI_BIN` と一致するが、コマンドラインが上記と異なる（ログイン処理など） | 停止 |
+| Unity Licensing Client | `UNITY_INSTALL_DIR` 配下の `Unity.Licensing.Client` | 許可（常駐していても Editor の実行を妨げないため） |
+| Unity Editor | `UNITY_INSTALL_DIR` 配下の `Unity`、またはインストール先の外にある実行ファイル名が `Unity` のもの | 停止 |
+| Unity Editor 関連プロセス | `UNITY_INSTALL_DIR` 配下の上記以外の実行ファイル（シェーダーコンパイラ、WebGL ビルドのツールチェーンなど）、またはインストール先の外にある `UnityShaderCompiler` | 停止 |
+| Blender | `BLENDER_INSTALL_DIR` 配下の実行ファイル（本体、内蔵 Python）、またはインストール先の外にある実行ファイル名が `blender` のもの | 停止 |
+| 判別できない | インストール先の外にある `unity`・`Unity.Licensing.Client`、実行ファイルが削除・置換された（` (deleted)`）Unity・Blender の実行ファイル | 停止 |
+| 対象外 | 上記以外（`unity-settings-daemon`、`unityhub`、`blender-thumbnailer` など名前が似ているだけのものを含む） | 判定しない |
 
-- 認証ブローカーは許可するだけで、パイプラインが終了させることはない
+実行ファイルのパスを取得できない場合（他のユーザーのプロセスで権限がない場合など）:
+
+| 判定 | 条件 | 扱い |
+| --- | --- | --- |
+| Unity Licensing Client | コマンドラインの argv[0] が `UNITY_INSTALL_DIR` 配下の `Unity.Licensing.Client` で、プロセス名も `Unity.Licensing` | 許可 |
+| 判別できない | argv[0] が Unity・Blender のインストール先や Unity CLI を指す、またはプロセス名が `Unity`・`unity`・`blender`・`Unity.Licensing`・`UnityShaderComp` のいずれか | 停止（認証ブローカーと同じコマンドラインでも、実行ファイルを確認できないため許可しない） |
+| 対象外 | 上記以外（カーネルスレッドなど） | 判定しない |
+
+`/proc/PID/comm` を読み取れない場合:
+
+- PID のディレクトリや `comm` が存在しない場合は、判定中にプロセスが終了したものとして無視する
+- 存在するが読み取る権限がない場合は、判別できないプロセスとして停止する
+
+補足:
+
+- Unity Editor は `unity-run`（`setpriv --reuid 0`）経由で root 権限で動くため、パイプラインを一般ユーザーで実行すると Editor やその子プロセスの実行ファイルのパスを取得できない。その場合も「判別できない」として停止する。また、`/home/hatch/bin/unity` 経由で起動した Editor のプロセス名は `unity`（小文字）になる
+- 認証ブローカーを許可するのは、パイプラインと同じユーザー（または root でパイプラインを実行した場合）で動いていて実行ファイルを確認できる場合だけである
+- プロセス名・実行ファイル名による判定は、Unity Editor・Blender 本体の実行ファイル名（`Unity`、`blender`）と、Unity の Linux 版 Editor に含まれる `UnityShaderCompiler`・`Unity.Licensing.Client`、Unity CLI の `unity` に限っている。Editor の子プロセスは、名前ではなくインストール先の配下にあることで判定する
 - 判定に使うコマンドライン引数は、認証情報が含まれる可能性があるためログに出力しない（ログには PID、判定結果、実行ファイルのパス、プロセス名のみを出力する）
-- Unity CLI の場所は環境変数 `UNITY_CLI_BIN` で変更できる（既定は `/home/hatch/tools/unity-cli/bin/unity`）
-- `unity-run` は Unity Editor を root 権限で起動するため、パイプラインを一般ユーザーで実行すると Editor の実行ファイルのパスを取得できない場合がある。その場合も「判別できない Unity 関連プロセス」として停止する
+- 認証ブローカーと Licensing Client は許可するだけで、パイプラインが終了させることはない
+- Licensing Client と UnityShaderCompiler の実際のプロセス名・配置は Muse ではまだ確認していない。異なっていた場合は「判別できない」として停止する（安全側）ため、ログに出力された実行ファイルのパスを確認する
 
 ### 検証用コピーの扱い
 
@@ -761,7 +790,7 @@ Blender、Unity、ZIP 作成（python3）は、それぞれ `setsid` で独立�
 | 0 | 成功 |
 | 1〜26 | Unity（`SampleHouseBuilder` / `WebGLBuilder`）の終了コード |
 | 2 | 引数が不正 |
-| 60 | 事前確認の失敗（コマンド・ファイルがない、別のパイプライン・Blender・Unity Editor・判別できない Unity 関連プロセスが実行中） |
+| 60 | 事前確認の失敗（コマンド・ファイルがない、別のパイプライン・Blender・Unity Editor とその関連プロセス・判別できないプロセスが実行中） |
 | 61 | リポジトリの状態が不正（main でない、未コミットの変更がある、`origin/main` と一致しない、fetch/pull の失敗） |
 | 62 | 検証用コピーの作成に失敗（固定パス以外の指定、シンボリックリンクなどの危険なパス、検証用コピーと確認できない既存ディレクトリ、`git archive` の失敗を含む） |
 | 63 | Blender の処理が失敗 |
@@ -825,7 +854,7 @@ WebGL ビルドでは MemAvailable が 198 MiB まで下がり、スワップも
 
 未検証の事項:
 
-- 認証ブローカーの判定を修正した版のスクリプトによる Muse での再実行（認証ブローカーが実行中の状態での実行を含む）
+- プロセス判定を修正した版のスクリプトによる Muse での再実行（認証ブローカー・Licensing Client が実行中の状態、パイプラインを一般ユーザーで実行した場合の判定を含む）
 - 異常系の Muse での実行（未コミットの変更がある状態、WebGL ビルド中・ZIP 作成中の Ctrl+C、Blender・Unity の失敗、ライセンス無効など）
 - 既存の検証用コピー・成果物がある状態での 2 回目の実行
 - 今回生成した WebGL 成果物（ZIP）の Windows PC での表示確認
