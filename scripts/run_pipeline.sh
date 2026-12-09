@@ -9,7 +9,7 @@
 #
 # 処理順序:
 #   1. 事前確認（実行環境・必要コマンド・同時実行の有無・リポジトリの状態）
-#   2. 検証用コピーの作成（git archive HEAD:unity）と Unity ライセンスの確認
+#   2. 検証用コピーの作成（固定パス。git archive HEAD:unity）と Unity 起動確認・ライセンスエラー検知
 #   3. Blender による sample_house.fbx の生成（scripts/run_blender_sample.sh）
 #   4. Unity による FBX インポート・シーン生成（SampleHouseBuilder.Run）
 #   5. Unity による WebGL ビルド（WebGLBuilder.Run）
@@ -23,7 +23,7 @@
 #   198      Unity のライセンスが無効（正規の再認証が必要）
 #   60       事前確認の失敗（コマンド・ファイルがない、他の Blender/Unity が実行中 など）
 #   61       リポジトリの状態が不正（main でない、未コミットの変更がある、最新の main でない など）
-#   62       検証用コピーの作成に失敗
+#   62       検証用コピーの作成に失敗（固定パス以外の指定、危険なパス、git archive の失敗を含む）
 #   63       Blender の処理が失敗
 #   64       FBX の検証に失敗
 #   65       WebGL 成果物の検証に失敗
@@ -43,9 +43,14 @@ GIT_BRANCH="${GIT_BRANCH:-main}"
 BLENDER_BIN="${BLENDER_BIN:-/home/hatch/bin/blender}"
 UNITY_RUN="${UNITY_RUN:-/home/hatch/bin/unity-run}"
 
-# 検証用コピーは TESTS_ROOT 配下の専用パスに限定する（作り直し時に削除するため）
-TESTS_ROOT="/home/hatch/workspace/tests/cc-muse"
-TEST_PROJECT="${TEST_PROJECT:-${TESTS_ROOT}/unity-repo-test}"
+# 検証用コピーは固定パスのみとする（作り直し時に削除するため、環境変数では変更できない）。
+# TEST_PROJECT に別のパスが指定された場合は、何も削除せずに終了コード 62 で停止する。
+readonly TESTS_ROOT="/home/hatch/workspace/tests/cc-muse"
+readonly TEST_PROJECT_FIXED="${TESTS_ROOT}/unity-repo-test"
+readonly TEST_COPY_MARKER=".cc-muse-test-copy"           # パイプラインが作成した検証用コピーの目印
+readonly TEST_STAGING_PREFIX="${TESTS_ROOT}/.unity-repo-test.staging."  # git archive の展開先（一時）
+TEST_PROJECT_REQUESTED="${TEST_PROJECT:-${TEST_PROJECT_FIXED}}"
+TEST_PROJECT="${TEST_PROJECT_FIXED}"
 
 BLENDER_OUTPUT_DIR="${BLENDER_OUTPUT_DIR:-/home/hatch/workspace/output/cc-muse/blender/sample-house}"
 WEBGL_OUTPUT_DIR="${WEBGL_OUTPUT_DIR:-/home/hatch/workspace/output/cc-muse/unity/sample-house-webgl}"
@@ -84,6 +89,10 @@ PIPELINE_START="$(date +%s)"
 
 CURRENT_STEP="初期化"
 CHILD_PID=""              # 監視中の子プロセス（setsid で独立したプロセスグループのリーダー）
+CHILD_PGID=""             # 監視中の子プロセスのプロセスグループ ID（リーダー終了後も停止対象の特定に使う）
+SELF_PGID="$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ' || true)"  # パイプライン自身のプロセスグループ
+STAGING_DIR=""            # 作成中の検証用コピー（一時）。中断・失敗時に削除する
+ZIP_TMP=""                # 作成中の一時 ZIP。中断・失敗時に削除する
 GIT_SHA="(未取得)"
 SUMMARY_ROWS=()           # "ステップ|結果|終了コード|処理時間|ピークメモリ|最小 MemAvailable|最大スワップ使用量"
 SUMMARY_NOTES=()
@@ -135,25 +144,82 @@ fail() {
     exit "${code}"
 }
 
-# 子プロセスのプロセスグループを停止する（バックグラウンドプロセスを残さない）
-stop_child() {
-    local pid="${CHILD_PID}"
-    [[ -n "${pid}" ]] || return 0
-    if kill -0 "${pid}" 2>/dev/null; then
-        warn "実行中の子プロセス（PID ${pid} のプロセスグループ）を停止します"
-        kill -TERM -- "-${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null || true
-        local waited=0
-        while kill -0 "${pid}" 2>/dev/null && (( waited < KILL_GRACE_SEC )); do
+# プロセスグループ ID が停止対象として安全か（パイプライン自身・init・不正な値には送らない）
+is_safe_pgid() {
+    local pgid="$1"
+    [[ "${pgid}" =~ ^[0-9]+$ ]] || return 1
+    (( pgid > 1 )) || return 1
+    [[ "${pgid}" != "$$" ]] || return 1
+    [[ -z "${SELF_PGID}" || "${pgid}" != "${SELF_PGID}" ]] || return 1
+    return 0
+}
+
+# 指定したプロセスグループに属する、終了していない（ゾンビでない）プロセスを "PID コマンド" 形式で列挙する
+group_members() {
+    ps -e -o pid=,pgid=,stat=,comm= 2>/dev/null \
+        | awk -v g="$1" '$2 == g && $3 !~ /^Z/ {print $1 " " $4}' 2>/dev/null || true
+}
+
+# プロセスグループを停止する。リーダーが先に終了していても、同じグループに残ったプロセスを停止する。
+# SIGTERM を送り、KILL_GRACE_SEC 秒以内に終了しなければ SIGKILL を送る。
+stop_group() {
+    local pgid="$1" members waited=0
+    [[ -n "${pgid}" ]] || return 0
+    if ! is_safe_pgid "${pgid}"; then
+        warn "プロセスグループ ID ${pgid} はパイプライン自身または不正な値のため、シグナルを送りません"
+        return 0
+    fi
+    members="$(group_members "${pgid}")"
+    [[ -n "${members}" ]] || return 0
+
+    warn "プロセスグループ ${pgid} のプロセスを停止します: $(echo "${members}" | tr '\n' ' ')"
+    kill -TERM -- "-${pgid}" 2>/dev/null || true
+    while [[ -n "$(group_members "${pgid}")" ]] && (( waited < KILL_GRACE_SEC )); do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    members="$(group_members "${pgid}")"
+    if [[ -n "${members}" ]]; then
+        warn "SIGTERM から ${KILL_GRACE_SEC} 秒以内に停止しなかったため SIGKILL を送ります: $(echo "${members}" | tr '\n' ' ')"
+        kill -KILL -- "-${pgid}" 2>/dev/null || true
+        waited=0
+        while [[ -n "$(group_members "${pgid}")" ]] && (( waited < 5 )); do
             sleep 1
             waited=$((waited + 1))
         done
-        if kill -0 "${pid}" 2>/dev/null; then
-            warn "SIGTERM で停止しなかったため SIGKILL を送ります"
-            kill -KILL -- "-${pid}" 2>/dev/null || kill -KILL "${pid}" 2>/dev/null || true
-        fi
-        wait "${pid}" 2>/dev/null || true
     fi
+    members="$(group_members "${pgid}")"
+    if [[ -n "${members}" ]]; then
+        err "プロセスグループ ${pgid} のプロセスが残っています: $(echo "${members}" | tr '\n' ' ')"
+    fi
+}
+
+# 監視中の子プロセスとそのプロセスグループを停止する（バックグラウンドプロセスを残さない）
+stop_child() {
+    local pid="${CHILD_PID}" pgid="${CHILD_PGID}"
+    [[ -n "${pid}" || -n "${pgid}" ]] || return 0
+    stop_group "${pgid}"
+    # プロセスグループの特定に失敗した場合など、リーダーだけが残っている場合は直接停止する
+    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+        kill -TERM "${pid}" 2>/dev/null || true
+        sleep 1
+        kill -KILL "${pid}" 2>/dev/null || true
+    fi
+    if [[ -n "${pid}" ]]; then wait "${pid}" 2>/dev/null || true; fi
     CHILD_PID=""
+    CHILD_PGID=""
+}
+
+# 作成途中の一時ファイル・一時ディレクトリを削除する（パイプラインが作成した固定パターンのものだけ）
+cleanup_temporaries() {
+    if [[ -n "${ZIP_TMP}" && -f "${ZIP_TMP}" && ! -L "${ZIP_TMP}" ]]; then
+        rm -f -- "${ZIP_TMP}" && log "作成途中の一時 ZIP を削除しました: ${ZIP_TMP}"
+    fi
+    ZIP_TMP=""
+    if [[ -n "${STAGING_DIR}" ]]; then
+        remove_staging_dir "${STAGING_DIR}"
+    fi
+    STAGING_DIR=""
 }
 
 on_signal() {
@@ -175,7 +241,9 @@ on_exit() {
     trap - ERR
     set +e
     stop_child
+    cleanup_temporaries
     if (( FINISHED == 0 )); then
+        check_webgl_leftovers
         add_note "パイプラインは完了していません（終了コード ${status}、ステップ: ${CURRENT_STEP}）"
         print_summary "${status}"
     fi
@@ -202,13 +270,15 @@ swap_used_kib() {
     echo $(( ${total:-0} - ${free:-0} ))
 }
 
-# 指定 PID とその子孫プロセスの RSS 合計（KiB）。取得できない場合は 0（監視の失敗で本体を止めない）
+# 指定 PID の子孫と、指定プロセスグループに属するプロセスの RSS 合計（KiB）。
+# リーダーの終了後に残ったプロセスも数える。取得できない場合は 0（監視の失敗で本体を止めない）
 tree_rss_kib() {
-    ps -e -o pid=,ppid=,rss= 2>/dev/null | awk -v root="$1" '
-        { ppid[$1] = $2; rss[$1] = $3 }
+    ps -e -o pid=,ppid=,pgid=,rss= 2>/dev/null | awk -v root="$1" -v group="${2:-}" '
+        { ppid[$1] = $2; pg[$1] = $3; rss[$1] = $4 }
         END {
             total = 0
             for (p in ppid) {
+                if (group != "" && pg[p] == group) { total += rss[p]; continue }
                 q = p; depth = 0
                 while (q != "" && q != 0 && depth < 64) {
                     if (q == root) { total += rss[p]; break }
@@ -249,9 +319,29 @@ run_monitored() {
     # 9>&-  : パイプラインのロック用ファイル記述子を子プロセスに引き継がない
     setsid -w "$@" >"${out_file}" 2>&1 </dev/null 9>&- &
     CHILD_PID=$!
+    # setsid によりリーダーの PID がそのままプロセスグループ ID になる。
+    # 実際にそうなったことを確認できるまでは、グループ単位のシグナル送信に使わない。
+    CHILD_PGID=""
+    local tries=0 pgid
+    while (( tries < 50 )); do
+        pgid="$(ps -o pgid= -p "${CHILD_PID}" 2>/dev/null | tr -d ' ' || true)"
+        if [[ "${pgid}" == "${CHILD_PID}" ]] && is_safe_pgid "${pgid}"; then
+            CHILD_PGID="${pgid}"
+            break
+        fi
+        [[ -n "${pgid}" ]] || break   # 既に終了している
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    if [[ -z "${CHILD_PGID}" ]] && kill -0 "${CHILD_PID}" 2>/dev/null; then
+        warn "子プロセス（PID ${CHILD_PID}）のプロセスグループを確認できません。中断時はこのプロセスのみを停止します"
+    fi
+    if [[ -z "${CHILD_PGID}" && -z "${pgid}" ]]; then
+        CHILD_PGID="${CHILD_PID}"   # 即座に終了した場合。残ったプロセスの確認にだけ使う（is_safe_pgid で再確認する）
+    fi
 
     while kill -0 "${CHILD_PID}" 2>/dev/null; do
-        rss="$(tree_rss_kib "${CHILD_PID}")" || rss=0
+        rss="$(tree_rss_kib "${CHILD_PID}" "${CHILD_PGID}")" || rss=0
         avail="$(meminfo_kib MemAvailable)" || avail="${min_avail}"
         swap="$(swap_used_kib)" || swap="${max_swap}"
         (( ${rss:-0} > peak )) && peak="${rss}"
@@ -263,6 +353,12 @@ run_monitored() {
     LAST_STATUS=0
     wait "${CHILD_PID}" || LAST_STATUS=$?
     CHILD_PID=""
+    # リーダーの終了後も同じグループにプロセスが残っていれば停止する（次のステップと並行させない）
+    if [[ -n "${CHILD_PGID}" && -n "$(group_members "${CHILD_PGID}")" ]]; then
+        warn "コマンドの終了後もプロセスが残っています。停止してから次へ進みます"
+        stop_group "${CHILD_PGID}"
+    fi
+    CHILD_PGID=""
     LAST_DURATION=$(( $(date +%s) - start ))
     LAST_PEAK_KIB="${peak}"
     LAST_MIN_AVAIL_KIB="${min_avail}"
@@ -330,7 +426,7 @@ check_unity_license() {
         err "Unity のライセンスが無効です（Unity の終了コード ${status}）。"
         err "Unity CLI による正規の手順で再認証してから、再度実行してください（ブラウザでのユーザー操作が必要）。"
         err "このスクリプトは再認証を行いません。machine-id の変更やライセンス認証の回避は行わないでください。"
-        fail "${EXIT_LICENSE}" "Unity のライセンス確認に失敗しました。ログ: ${log_file}"
+        fail "${EXIT_LICENSE}" "Unity のライセンスエラーを検知しました。ログ: ${log_file}"
     fi
 }
 
@@ -393,12 +489,21 @@ step_precheck() {
 
     check_repository
 
+    # 検証用コピーのパス（削除はしない。固定パス以外が指定されていればここで停止する）
+    check_test_project_path
+    check_existing_test_copy
+    local leftover
+    for leftover in "${TEST_STAGING_PREFIX}"*; do
+        [[ -e "${leftover}" ]] || continue
+        warn "以前の実行で残った一時ディレクトリがあります（自動では削除しません。内容を確認して手動で削除してください）: ${leftover}"
+    done
+
     show_memory "開始時"
     add_row "${CURRENT_STEP}" "成功" 0 no-metrics
 }
 
 # ============================================================================
-# 2. 検証用コピーの作成とライセンス確認
+# 2. 検証用コピーの作成と Unity 起動確認・ライセンスエラー検知
 # ============================================================================
 check_repository() {
     local branch status
@@ -437,25 +542,78 @@ check_repository() {
     log "使用するコミット: ${GIT_SHA}（$(git -C "${REPO_DIR}" log -1 --format=%s)）"
 }
 
-# 作り直してよい検証用コピーのパスかを確認する
+# 検証用コピーのパスを確認する（削除を伴わない確認。事前確認と削除直前の両方で呼ぶ）
+#   - 指定されたパスが固定パスと文字列として一致すること（相対パス・".."・別名は受け付けない）
+#   - 固定パスに至る各ディレクトリにシンボリックリンクがないこと
+#   - 固定パス自体がシンボリックリンクやファイルでないこと
 check_test_project_path() {
-    local resolved
-    resolved="$(realpath -m "${TEST_PROJECT}")"
-    case "${resolved}" in
-        "${TESTS_ROOT}"/?*) ;;
-        *) fail "${EXIT_COPY}" "検証用コピーは ${TESTS_ROOT}/ 配下の専用ディレクトリにしてください: ${TEST_PROJECT}" ;;
+    local requested="${TEST_PROJECT_REQUESTED}"
+    # 末尾のスラッシュだけは許容する
+    while [[ "${requested}" == */ && "${requested}" != "/" ]]; do requested="${requested%/}"; done
+    if [[ "${requested}" != "${TEST_PROJECT_FIXED}" ]]; then
+        fail "${EXIT_COPY}" "検証用コピーは ${TEST_PROJECT_FIXED} 固定です。指定されたパスは使用・削除しません: ${TEST_PROJECT_REQUESTED}"
+    fi
+
+    # 親ディレクトリ（TESTS_ROOT）を実体パスで確認する（途中にシンボリックリンクがあれば一致しない）
+    local dir
+    for dir in /home/hatch /home/hatch/workspace /home/hatch/workspace/tests "${TESTS_ROOT}"; do
+        if [[ -L "${dir}" ]]; then
+            fail "${EXIT_COPY}" "検証用コピーのパスにシンボリックリンクが含まれます: ${dir}"
+        fi
+    done
+    if [[ -e "${TESTS_ROOT}" ]]; then
+        [[ -d "${TESTS_ROOT}" ]] || fail "${EXIT_COPY}" "${TESTS_ROOT} がディレクトリではありません"
+        [[ "$(realpath -e "${TESTS_ROOT}")" == "${TESTS_ROOT}" ]] \
+            || fail "${EXIT_COPY}" "${TESTS_ROOT} の実体パスが一致しません（シンボリックリンクを含む可能性があります）"
+    fi
+
+    if [[ -L "${TEST_PROJECT_FIXED}" ]]; then
+        fail "${EXIT_COPY}" "検証用コピーのパスがシンボリックリンクです。削除しません: ${TEST_PROJECT_FIXED}"
+    fi
+    if [[ -e "${TEST_PROJECT_FIXED}" && ! -d "${TEST_PROJECT_FIXED}" ]]; then
+        fail "${EXIT_COPY}" "検証用コピーのパスにディレクトリ以外のものがあります。削除しません: ${TEST_PROJECT_FIXED}"
+    fi
+    if [[ -d "${TEST_PROJECT_FIXED}" ]] && [[ "$(realpath -e "${TEST_PROJECT_FIXED}")" != "${TEST_PROJECT_FIXED}" ]]; then
+        fail "${EXIT_COPY}" "検証用コピーの実体パスが一致しません。削除しません: ${TEST_PROJECT_FIXED}"
+    fi
+}
+
+# 既存の検証用コピーが、削除してよい検証用の Unity プロジェクトかを確認する。
+#   - 空のディレクトリ、または
+#   - ProjectSettings/ProjectVersion.txt があり、Git リポジトリではなく、
+#     パイプラインが作成した目印（TEST_COPY_MARKER）があるか、
+#     本リポジトリの Unity プロジェクトのコピー（Assets/Editor/SampleHouseBuilder.cs がある）であること
+#     （後者はパイプライン導入前に手動で作成した検証用コピーからの移行用）
+check_existing_test_copy() {
+    local dir="${TEST_PROJECT_FIXED}"
+    [[ -d "${dir}" ]] || return 0
+    if [[ -z "$(ls -A -- "${dir}")" ]]; then
+        return 0
+    fi
+    [[ -f "${dir}/ProjectSettings/ProjectVersion.txt" && ! -L "${dir}/ProjectSettings" ]] \
+        || fail "${EXIT_COPY}" "既存のディレクトリが Unity プロジェクトではないため削除しません: ${dir}"
+    [[ ! -e "${dir}/.git" ]] \
+        || fail "${EXIT_COPY}" "既存のディレクトリが Git リポジトリのため削除しません: ${dir}"
+    if [[ -f "${dir}/${TEST_COPY_MARKER}" ]]; then
+        log "既存の検証用コピー（パイプラインが作成したもの）: $(head -n 1 "${dir}/${TEST_COPY_MARKER}" 2>/dev/null || true)"
+    elif [[ -f "${dir}/Assets/Editor/SampleHouseBuilder.cs" ]]; then
+        log "既存の検証用コピーはパイプライン導入前に作成されたものです。作り直して移行します"
+    else
+        fail "${EXIT_COPY}" "既存のディレクトリが本リポジトリの検証用コピーと確認できないため削除しません: ${dir}"
+    fi
+}
+
+# パイプラインが作成した一時ディレクトリ（TEST_STAGING_PREFIX で始まる名前）だけを削除する
+remove_staging_dir() {
+    local dir="$1"
+    case "${dir}" in
+        "${TEST_STAGING_PREFIX}"?*) ;;
+        *) warn "一時ディレクトリのパスが想定外のため削除しません: ${dir}"; return 0 ;;
     esac
-    [[ "${resolved}" != "${TESTS_ROOT}" ]] || fail "${EXIT_COPY}" "検証用コピーに ${TESTS_ROOT} 自体は指定できません"
-    [[ ! -L "${TEST_PROJECT}" ]] || fail "${EXIT_COPY}" "検証用コピーのパスがシンボリックリンクです: ${TEST_PROJECT}"
-    if [[ -e "${TEST_PROJECT}" && ! -d "${TEST_PROJECT}" ]]; then
-        fail "${EXIT_COPY}" "検証用コピーのパスにファイルがあります: ${TEST_PROJECT}"
+    [[ "${dir}" != *"/../"* && "${dir}" != *"/.." ]] || { warn "削除しません: ${dir}"; return 0; }
+    if [[ -d "${dir}" && ! -L "${dir}" ]]; then
+        rm -rf --one-file-system -- "${dir}" && log "作成途中の検証用コピーを削除しました: ${dir}"
     fi
-    # 既存ディレクトリは、Unity プロジェクトの検証用コピー（または空）である場合だけ削除する
-    if [[ -d "${TEST_PROJECT}" ]] && [[ -n "$(ls -A "${TEST_PROJECT}")" ]] \
-        && [[ ! -f "${TEST_PROJECT}/ProjectSettings/ProjectVersion.txt" ]]; then
-        fail "${EXIT_COPY}" "既存のディレクトリが Unity プロジェクトの検証用コピーに見えないため削除しません: ${TEST_PROJECT}"
-    fi
-    TEST_PROJECT="${resolved}"
 }
 
 step_copy() {
@@ -463,31 +621,53 @@ step_copy() {
     section "${CURRENT_STEP}"
 
     check_test_project_path
+    mkdir -p "${TESTS_ROOT}"
+    check_test_project_path
 
-    if [[ -d "${TEST_PROJECT}" ]]; then
-        log "既存の検証用コピーを削除します: ${TEST_PROJECT}"
-        rm -rf -- "${TEST_PROJECT}" || fail "${EXIT_COPY}" "既存の検証用コピーを削除できません: ${TEST_PROJECT}"
+    # 1) 一時ディレクトリに Git 管理対象のファイルだけを取り出す
+    #    （Library・Temp などのキャッシュや生成資産は含まれない。失敗時は一時ディレクトリごと削除する）
+    STAGING_DIR="$(mktemp -d "${TEST_STAGING_PREFIX}XXXXXX")" \
+        || fail "${EXIT_COPY}" "一時ディレクトリを作成できません: ${TESTS_ROOT}"
+    if ! git -C "${REPO_DIR}" archive --format=tar "${GIT_SHA}:unity" | tar -x -C "${STAGING_DIR}"; then
+        remove_staging_dir "${STAGING_DIR}"; STAGING_DIR=""
+        fail "${EXIT_COPY}" "git archive による検証用コピーの作成に失敗しました（既存の検証用コピーは変更していません）"
     fi
-    mkdir -p "${TEST_PROJECT}"
+    if [[ ! -f "${STAGING_DIR}/ProjectSettings/ProjectVersion.txt" ]]; then
+        remove_staging_dir "${STAGING_DIR}"; STAGING_DIR=""
+        fail "${EXIT_COPY}" "取り出したファイルに ProjectSettings/ProjectVersion.txt がありません（既存の検証用コピーは変更していません）"
+    fi
+    printf 'cc-muse run_pipeline.sh test copy: commit %s, run %s\n' "${GIT_SHA}" "${RUN_ID}" >"${STAGING_DIR}/${TEST_COPY_MARKER}"
+    chmod 755 "${STAGING_DIR}"
 
-    # Git 管理対象のファイルだけを取り出す（Library・Temp などのキャッシュや生成資産は含まれない）
-    git -C "${REPO_DIR}" archive --format=tar "${GIT_SHA}:unity" | tar -x -C "${TEST_PROJECT}" \
-        || fail "${EXIT_COPY}" "git archive による検証用コピーの作成に失敗しました"
-    [[ -f "${TEST_PROJECT}/ProjectSettings/ProjectVersion.txt" ]] \
-        || fail "${EXIT_COPY}" "検証用コピーに ProjectSettings/ProjectVersion.txt がありません"
+    # 2) 削除直前に、固定パスであることと検証用の Unity プロジェクトであることを再確認してから置き換える
+    check_test_project_path
+    check_existing_test_copy
+    if [[ -d "${TEST_PROJECT_FIXED}" ]]; then
+        log "既存の検証用コピーを削除します: ${TEST_PROJECT_FIXED}"
+        rm -rf --one-file-system -- "${TEST_PROJECT_FIXED}" \
+            || fail "${EXIT_COPY}" "既存の検証用コピーを削除できません: ${TEST_PROJECT_FIXED}"
+    fi
+    mv -T -- "${STAGING_DIR}" "${TEST_PROJECT_FIXED}" \
+        || fail "${EXIT_COPY}" "検証用コピーを配置できません: ${TEST_PROJECT_FIXED}"
+    STAGING_DIR=""
     log "検証用コピーを作成しました: ${TEST_PROJECT}（$(find "${TEST_PROJECT}" -type f | wc -l) ファイル、コミット ${GIT_SHA:0:7}）"
     add_row "${CURRENT_STEP}" "成功" 0 no-metrics
 
-    # ライセンス確認: Unity を検証用コピーで起動して終了する（プロジェクトの初期化も兼ねる）
-    CURRENT_STEP="2b. Unity 起動・ライセンス確認"
+    # Unity 起動確認・ライセンスエラー検知:
+    #   Unity を検証用コピーで起動して終了し、終了コード 198 またはログのライセンスエラーを検知したら停止する。
+    #   Blender の処理より前に行い、ライセンス無効時に後続の処理を無駄に実行しないようにする。
+    #   プロジェクトの初期化（Library の作成）も兼ねる。処理時間・メモリはサマリーに記録する。
+    #   終了コード 0 でも、ライセンスが後続のステップまで有効であることは保証しない（各 Unity 実行でも検知する）。
+    CURRENT_STEP="2b. Unity 起動確認・ライセンスエラー検知"
     section "${CURRENT_STEP}"
     show_memory "Unity 起動前"
-    run_unity license_check
+    run_unity startup_check
     if (( LAST_STATUS != 0 )); then
         add_row "${CURRENT_STEP}" "失敗" "${LAST_STATUS}"
-        fail "${LAST_STATUS}" "Unity の起動に失敗しました。ログ: ${RUN_LOG_DIR}/unity_license_check.log"
+        fail "${LAST_STATUS}" "Unity の起動確認に失敗しました。ログ: ${RUN_LOG_DIR}/unity_startup_check.log"
     fi
     add_row "${CURRENT_STEP}" "成功" 0
+    add_note "Unity 起動確認（ライセンスエラー検知）による追加の Unity 起動: ${LAST_DURATION} 秒、ピークメモリ $(fmt_mib "${LAST_PEAK_KIB}")"
 }
 
 # ============================================================================
@@ -619,23 +799,27 @@ step_verify_webgl() {
     add_row "${CURRENT_STEP}" "成功" 0 no-metrics
 }
 
+# 中断・失敗時に、WebGLBuilder の一時ディレクトリ・退避ディレクトリが残っていないかを確認する（削除はしない）
+check_webgl_leftovers() {
+    local parent name
+    parent="$(dirname "${WEBGL_OUTPUT_DIR}")"; name="$(basename "${WEBGL_OUTPUT_DIR}")"
+    if [[ -d "${parent}/.${name}.previous" ]]; then
+        if [[ -d "${WEBGL_OUTPUT_DIR}" ]]; then
+            add_note "WebGL の退避ディレクトリが残っています（次回の WebGLBuilder 実行時に削除されます）: ${parent}/.${name}.previous"
+        else
+            add_note "WebGL の成果物が ${parent}/.${name}.previous に退避されたままです（次回の WebGLBuilder 実行時に出力先へ戻されます）"
+        fi
+    fi
+    if [[ -d "${parent}/.${name}.staging" ]]; then
+        add_note "WebGL の一時ディレクトリが残っています（次回の WebGLBuilder 実行時に削除されます）: ${parent}/.${name}.staging"
+    fi
+}
+
 # ============================================================================
 # 7. ZIP
 # ============================================================================
-step_zip() {
-    CURRENT_STEP="7. ZIP 作成"
-    section "${CURRENT_STEP}"
-
-    local zip_dir zip_tmp
-    zip_dir="$(dirname "${ZIP_PATH}")"
-    zip_tmp="${zip_dir}/.$(basename "${ZIP_PATH}").tmp"
-    mkdir -p "${zip_dir}"
-    rm -f -- "${zip_tmp}"
-
-    # 一時ファイルに作成・検証してから置き換える（失敗時に既存の ZIP を壊さない）
-    # 成果物フォルダごと格納する（展開すると <フォルダ名>/index.html になる）。
-    # シンボリックリンク、ライセンス・認証情報・ログに該当するファイルは含めない。
-    if ! python3 -I - "${WEBGL_OUTPUT_DIR}" "${zip_tmp}" >>"${PIPELINE_LOG}" 2>&1 <<'PY'
+# ZIP の作成・検証（python3 標準ライブラリの zipfile を使う。引数: 成果物ディレクトリ 出力先）
+ZIP_PY='
 import fnmatch, os, sys, zipfile
 
 src, dst = sys.argv[1], sys.argv[2]
@@ -662,15 +846,34 @@ with zipfile.ZipFile(dst) as zf:
     if f"{root_name}/index.html" not in zf.namelist():
         sys.exit(f"zip: {root_name}/index.html not found")
 print("zip: integrity OK")
-PY
-    then
-        rm -f -- "${zip_tmp}"
-        add_row "${CURRENT_STEP}" "失敗" "${EXIT_ZIP}" no-metrics
-        fail "${EXIT_ZIP}" "ZIP の作成または検証に失敗しました（詳細: ${PIPELINE_LOG}）"
-    fi
-    grep '^zip:' "${PIPELINE_LOG}" | tail -n 2 | sed 's/^/    /' || true
+'
 
-    mv -f -- "${zip_tmp}" "${ZIP_PATH}" || fail "${EXIT_ZIP}" "ZIP を配置できません: ${ZIP_PATH}"
+step_zip() {
+    CURRENT_STEP="7. ZIP 作成"
+    section "${CURRENT_STEP}"
+
+    local zip_dir zip_tmp
+    zip_dir="$(dirname "${ZIP_PATH}")"
+    zip_tmp="${zip_dir}/.$(basename "${ZIP_PATH}").tmp"
+    mkdir -p "${zip_dir}"
+    [[ ! -L "${zip_tmp}" && ! -d "${zip_tmp}" ]] || fail "${EXIT_ZIP}" "一時 ZIP のパスにファイル以外のものがあります: ${zip_tmp}"
+    rm -f -- "${zip_tmp}"
+
+    # 一時ファイルに作成・検証してから置き換える（失敗・中断時は一時ファイルを削除し、既存の ZIP は変更しない）。
+    # 成果物フォルダごと格納する（展開すると <フォルダ名>/index.html になる）。
+    # シンボリックリンク、ライセンス・認証情報・ログに該当するファイルは含めない。
+    # 中断時に停止できるよう、Blender・Unity と同じく独立したプロセスグループで実行する。
+    ZIP_TMP="${zip_tmp}"
+    run_monitored "${RUN_LOG_DIR}/zip.stdout.log" python3 -I -c "${ZIP_PY}" "${WEBGL_OUTPUT_DIR}" "${zip_tmp}"
+    sed 's/^/    /' "${RUN_LOG_DIR}/zip.stdout.log" | tee -a "${PIPELINE_LOG}" || true
+    if (( LAST_STATUS != 0 )); then
+        rm -f -- "${zip_tmp}"; ZIP_TMP=""
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_ZIP}"
+        fail "${EXIT_ZIP}" "ZIP の作成または検証に失敗しました（既存の ZIP は変更していません。詳細: ${RUN_LOG_DIR}/zip.stdout.log）"
+    fi
+
+    mv -f -T -- "${zip_tmp}" "${ZIP_PATH}" || fail "${EXIT_ZIP}" "ZIP を配置できません: ${ZIP_PATH}"
+    ZIP_TMP=""
 
     local size sha
     size="$(stat -c %s "${ZIP_PATH}")"
@@ -679,7 +882,7 @@ PY
     log "  サイズ : ${size} bytes"
     log "  SHA256 : ${sha}"
     add_note "ZIP: ${ZIP_PATH}（${size} bytes、SHA256 ${sha}）"
-    add_row "${CURRENT_STEP}" "成功" 0 no-metrics
+    add_row "${CURRENT_STEP}" "成功" 0
 }
 
 # ============================================================================
@@ -700,6 +903,7 @@ report_settings_diff() {
              <(cd "${TEST_PROJECT}" && find . -type f \
                  -not -path './Library/*' -not -path './Temp/*' -not -path './Logs/*' \
                  -not -path './UserSettings/*' -not -path './obj/*' \
+                 -not -path "./${TEST_COPY_MARKER}" \
                  -not -path './Assets/Models/*.fbx' -not -path './Assets/Models/*.fbx.meta' \
                  -not -path './Assets/Scenes/SampleHouse.unity' -not -path './Assets/Scenes/SampleHouse.unity.meta' \
                  | sed 's#^\./##' | sort) | grep '^>' | sed 's/^> /added: /' || true

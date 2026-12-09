@@ -581,7 +581,7 @@ Unity 設定ファイルの Git 管理:
 
 Muse 上で、Blender による FBX 生成から Unity の WebGL ビルド、ZIP 化までを 1 コマンドで逐次実行する。各ステップの終了コード・処理時間・メモリ使用量を記録し、失敗時はどのステップで止まったかとログの場所を示して停止する。
 
-> **注意:** このスクリプトは Muse での実行検証をまだ行っていない（Claude Code 上で、Blender・Unity を模したスタブによる動作確認のみ実施）。検証手順は「STEP 7-5 で確認する項目」を参照。
+> **注意:** このスクリプトは Muse での実行検証をまだ行っていない（Claude Code 上で、Blender・Unity を模したスタブと、コンテナ内に作成した `/home/hatch/...` のダミーディレクトリによる動作確認のみ実施）。検証手順は「STEP 7-5 で確認する項目」を参照。
 
 ### 前提条件
 
@@ -589,6 +589,7 @@ Muse 上で、Blender による FBX 生成から Unity の WebGL ビルド、ZIP
 - Unity のライセンスが有効であること（無効な場合は後述の手順で再認証してから実行する）
 - リポジトリ `/home/hatch/workspace/repositories/cc-muse/` が `main` ブランチで、作業ツリーがクリーンであり、`origin/main` と一致していること（既定では自動で `git pull` しない）
 - 他の Blender・Unity・run_pipeline.sh が実行中でないこと
+- 検証用コピーのパス `/home/hatch/workspace/tests/cc-muse/unity-repo-test` が、存在しないか、空のディレクトリか、本リポジトリの Unity プロジェクトの検証用コピーであること（「検証用コピーの扱い」を参照）
 - 必要なコマンド: `git` `tar` `python3` `sha256sum` `setsid` `flock` `ps` `awk` `grep` `sed` `stat` `timeout` `free`（いずれも Ubuntu 標準。新たなパッケージは不要）
 
 ### 実行コマンド
@@ -606,7 +607,7 @@ scripts/run_pipeline.sh
 | `--skip-fetch` | `git fetch` による最新 main の確認を省略する（ネットワークや SSH 承認ができない場合。サマリーに未確認である旨が記録される） |
 | `-h`, `--help` | 使い方を表示する |
 
-パスは環境変数（`REPO_DIR` `BLENDER_BIN` `UNITY_RUN` `TEST_PROJECT` `BLENDER_OUTPUT_DIR` `WEBGL_OUTPUT_DIR` `ZIP_PATH` `LOG_ROOT`）で上書きできる。ただし検証用コピーは `/home/hatch/workspace/tests/cc-muse/` 配下に限定される（作り直し時に削除するため）。
+パスは環境変数（`REPO_DIR` `BLENDER_BIN` `UNITY_RUN` `BLENDER_OUTPUT_DIR` `WEBGL_OUTPUT_DIR` `ZIP_PATH` `LOG_ROOT`）で上書きできる。検証用コピーのパスは `/home/hatch/workspace/tests/cc-muse/unity-repo-test` 固定で変更できない。環境変数 `TEST_PROJECT` に別のパスを指定した場合は、何も削除せずに終了コード 62 で停止する。
 
 ### 処理順序
 
@@ -614,9 +615,9 @@ Blender と Unity は必ず逐次実行し、並列実行しない。いずれ�
 
 | # | ステップ | 内容 |
 | --- | --- | --- |
-| 1 | 事前確認 | 必要コマンド・Blender・unity-run の存在、多重起動（ロック）、実行中の Blender/Unity の有無、メモリ・スワップ、リポジトリの状態（main・クリーン・`origin/main` と一致）を確認し、コミット SHA を記録 |
-| 2 | 検証用コピーの作成 | 専用パスであることを確認してから既存のコピーを削除し、`git archive <SHA>:unity` で作り直す（`Library`・`Temp` などのキャッシュや生成資産は含まれない） |
-| 2b | Unity 起動・ライセンス確認 | 検証用コピーで Unity を起動・終了し、ライセンスの有効性を確認する（Unity の起動にはプロジェクトが必要なため、コピー作成後に実施。プロジェクトの初期化も兼ねる） |
+| 1 | 事前確認 | 必要コマンド・Blender・unity-run の存在、多重起動（ロック）、実行中の Blender/Unity の有無、メモリ・スワップ、リポジトリの状態（main・クリーン・`origin/main` と一致）、検証用コピーのパスと既存の検証用コピーを確認し、コミット SHA を記録（削除は行わない） |
+| 2 | 検証用コピーの作成 | `git archive <SHA>:unity` を一時ディレクトリに取り出してから、固定パスの既存コピーを削除して置き換える（「検証用コピーの扱い」を参照） |
+| 2b | Unity 起動確認・ライセンスエラー検知 | 検証用コピーで Unity を起動・終了し、終了コード `198` またはログのライセンスエラーを検知したら停止する（「Unity 起動確認・ライセンスエラー検知」を参照） |
 | 3 | Blender | `scripts/run_blender_sample.sh` で `sample_house.fbx` を生成し、終了コード、FBX の存在・サイズ（0 バイトでないこと）・今回更新されたことを確認 |
 | 4 | Unity（シーン生成） | `SampleHouseBuilder.Run` で FBX をインポートし `SampleHouse.unity` を生成 |
 | 5 | Unity（WebGL ビルド） | `-buildTarget WebGL` を指定して `WebGLBuilder.Run` を実行 |
@@ -652,7 +653,8 @@ Unity は各ステップで次の形式で実行する（`-executeMethod` 以降
 | `pipeline.log` | パイプライン全体のログ |
 | `summary.txt` | 結果サマリー |
 | `blender.stdout.log`、`blender/` | Blender の出力とログ |
-| `unity_license_check.log`、`unity_scene.log`、`unity_webgl.log` | Unity の `-logFile`（それぞれ `.stdout.log` に標準出力） |
+| `unity_startup_check.log`、`unity_scene.log`、`unity_webgl.log` | Unity の `-logFile`（それぞれ `.stdout.log` に標準出力） |
+| `zip.stdout.log` | ZIP 作成・検証の出力 |
 | `unity_settings_diff.txt` | 検証用コピーで Unity が変更・追加した設定ファイルの一覧（Git に反映すべき差分の確認用。差分があっても失敗にはしない） |
 
 ZIP の内容:
@@ -662,13 +664,62 @@ ZIP の内容:
 - 一時ファイルに作成して整合性（CRC）と `index.html` の存在を確認してから置き換えるため、失敗時に既存の ZIP は壊れない
 - ZIP を Muse の外へ公開する処理や外部トンネルの作成は行わない。ZIP は手動でユーザーの PC に転送し、ローカル HTTP サーバーで確認する
 
+### 検証用コピーの扱い
+
+パイプラインが削除するディレクトリは、検証用コピーの固定パス `/home/hatch/workspace/tests/cc-muse/unity-repo-test` だけである（ほかに、パイプライン自身が作成した一時ディレクトリ `.unity-repo-test.staging.*` と一時 ZIP を、失敗・中断時に削除する）。それ以外のディレクトリは削除しない。
+
+削除の前に次をすべて確認し、1 つでも満たさない場合は何も削除せずに終了コード 62 で停止する。
+
+- 指定されたパス（`TEST_PROJECT`）が固定パスと文字列として一致する（末尾の `/` のみ許容）。相対パス、`..` を含むパス、別のディレクトリは受け付けない
+- `/home/hatch`、`/home/hatch/workspace`、`/home/hatch/workspace/tests`、`/home/hatch/workspace/tests/cc-muse` と固定パス自体がシンボリックリンクでなく、実体パスが一致する
+- 固定パスがファイルではない
+- 既存のディレクトリが空であるか、次の条件をすべて満たす検証用の Unity プロジェクトである
+  - `ProjectSettings/ProjectVersion.txt` がある
+  - Git リポジトリ（`.git`）ではない
+  - パイプラインが作成した目印ファイル `.cc-muse-test-copy` がある、または本リポジトリの Unity プロジェクトのコピー（`Assets/Editor/SampleHouseBuilder.cs` がある）である。後者は、パイプライン導入前に手順どおり手動で作成した検証用コピーからの移行用で、条件を満たせばそのまま作り直す
+
+確認は事前確認（ステップ 1）と削除の直前の 2 回行う。作成手順は次のとおり。
+
+1. `git archive` の内容を同じ親ディレクトリの一時ディレクトリ（`.unity-repo-test.staging.XXXXXX`）に取り出し、`ProjectVersion.txt` があることを確認する。取り出しに失敗した場合は一時ディレクトリを削除して停止する（既存の検証用コピーは変更しない）
+2. 一時ディレクトリに目印ファイル `.cc-muse-test-copy`（コミット SHA と実行 ID）を書き込む
+3. 上記の確認を再度行ってから既存のコピーを削除し、一時ディレクトリを固定パスへ移動する
+
+検証用コピーは毎回作り直すため、Unity の `Library` も毎回作り直される（プロジェクトの初期化に時間がかかる）。SIGKILL などで後片付けができずに一時ディレクトリが残った場合は、次回の事前確認で警告する（自動では削除しない）。
+
+### Unity 起動確認・ライセンスエラー検知
+
+ステップ 2b では、検証用コピーで Unity を起動して終了するだけの処理を行う。目的は、Blender やシーン生成を実行する前に Unity が起動できることを確認し、ライセンスエラーを早い段階で検知することである（プロジェクトの初期化も兼ねる）。
+
+- 終了コード `198`、または Unity のログにライセンスエラーを示すメッセージがある場合は、終了コード `198` で停止する（後述の「ライセンスが無効な場合」を参照）
+- 同じ検知は、シーン生成・WebGL ビルドの各 Unity 実行でも行う
+- 終了コード `0` は、その時点で Unity が起動できたことを示すだけで、ライセンスが後続のステップや将来にわたって有効であることは保証しない
+- Unity の起動が 1 回増えるため、その処理時間とピークメモリをサマリーの表と注記に記録する
+- 再認証や自動再試行は行わない
+
 ### 失敗時の挙動
 
 - 失敗したステップ名、終了コード、ログディレクトリを表示して停止し、後続のステップは実行しない
 - 停止時にも、それまでの結果を含むサマリーを出力する
 - Unity が返した終了コード（`SampleHouseBuilder` の 1〜7、`WebGLBuilder` の 1・2・20〜26）はそのままパイプラインの終了コードになる
 - WebGL ビルドが失敗しても、既存の正常な WebGL 成果物は残る（`WebGLBuilder` が一時ディレクトリにビルドし、成功時のみ入れ替えるため）。ZIP も成功時のみ置き換える
-- SIGINT（Ctrl+C）・SIGTERM を受けた場合は、実行中の Blender・Unity をプロセスグループごと停止し（SIGTERM、15 秒後に SIGKILL）、バックグラウンドプロセスを残さずに終了する
+- SIGINT（Ctrl+C）・SIGTERM を受けた場合の後処理は「中断時の後処理」を参照
+
+### 中断時の後処理
+
+Blender、Unity、ZIP 作成（python3）は、それぞれ `setsid` で独立したプロセスグループとして起動する。SIGINT・SIGTERM を受けた場合は次の順に後処理を行い、終了コード 130 / 143 で終了する。
+
+1. 実行中のプロセスグループに SIGTERM を送り、15 秒以内にグループ内のプロセスがすべて終了しなければ SIGKILL を送る
+   - 停止の判定はグループのリーダー（unity-run など）ではなく、グループに属するプロセスの有無で行う。リーダーが先に終了しても、同じグループに残った子プロセスを停止する
+   - シグナルは、起動時にリーダーの PID とプロセスグループ ID が一致することを確認したグループにだけ送る。パイプライン自身のプロセスグループ、PID 1 以下、不正な値には送らない
+2. 作成途中の一時 ZIP（`.sample-house-webgl.zip.tmp`）と、作成途中の検証用コピー（`.unity-repo-test.staging.*`）を削除する
+3. それまでの結果と「中断」の行を含むサマリーを出力する
+
+また、各コマンドが正常に終了した後も同じグループにプロセスが残っていれば停止してから次のステップへ進む（Blender・Unity を並行させないため）。
+
+既存の成果物への影響:
+
+- ZIP は一時ファイルに作成して検証した後に置き換えるため、中断しても既存の ZIP は変更されない
+- WebGL 成果物は `WebGLBuilder` が一時ディレクトリ（`.sample-house-webgl.staging`）にビルドし、成功時のみ入れ替えるため、ビルド中の中断では既存の成果物は変更されない。入れ替えの最中に中断して成果物が退避ディレクトリ（`.sample-house-webgl.previous`）に残った場合は、次回の `WebGLBuilder` 実行時に出力先へ戻される。中断時にこれらのディレクトリが残っていればサマリーに表示する
 
 パイプライン独自の終了コード:
 
@@ -679,7 +730,7 @@ ZIP の内容:
 | 2 | 引数が不正 |
 | 60 | 事前確認の失敗（コマンド・ファイルがない、別のパイプラインや Blender/Unity が実行中） |
 | 61 | リポジトリの状態が不正（main でない、未コミットの変更がある、`origin/main` と一致しない、fetch/pull の失敗） |
-| 62 | 検証用コピーの作成に失敗（専用パスでない場合を含む） |
+| 62 | 検証用コピーの作成に失敗（固定パス以外の指定、シンボリックリンクなどの危険なパス、検証用コピーと確認できない既存ディレクトリ、`git archive` の失敗を含む） |
 | 63 | Blender の処理が失敗 |
 | 64 | FBX の検証に失敗（存在しない、0 バイト、今回更新されていない） |
 | 65 | WebGL 成果物の検証に失敗 |
@@ -707,8 +758,11 @@ Muse での初回実行時に、次の項目を確認する。
 6. 実行前後でリポジトリの作業ツリーがクリーンなままであること
 7. 異常系（いずれも後続ステップが実行されず、既存の WebGL 成果物と ZIP が残ること）:
    - 作業ツリーに未コミットの変更がある状態での実行（終了コード 61）
-   - WebGL ビルド中の Ctrl+C（終了コード 130、Blender・Unity のプロセスが残らないこと）
+   - WebGL ビルド中の Ctrl+C（終了コード 130、Unity と子プロセス（`ps -e -o pid,pgid,args`）が残らないこと、`.sample-house-webgl.staging` が次回の実行で削除されること）
+   - ZIP 作成中の Ctrl+C（一時 ZIP が残らず、既存の ZIP が変更されないこと）
 8. 2 回目の実行（既存の検証用コピー・成果物がある状態）でも成功すること
+9. STEP 7-2 で手動作成した既存の検証用コピー（目印ファイルなし）から、問題なく作り直されること
+10. ステップ 2b（Unity 起動確認）の処理時間とメモリ（Library を作り直すため、後続ステップの処理時間にも影響する）
 
 ## 実行環境
 
