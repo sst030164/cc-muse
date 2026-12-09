@@ -3,7 +3,7 @@
 本ドキュメントは、本プロジェクトの実行環境である Muse（Linux 実行環境）の情報をまとめたものです。
 開発時は本ドキュメントの内容を前提としてください。
 
-> 記載内容は調査時点の情報です。環境に変更があった場合は本ドキュメントを更新してください。
+> 記載内容は調査・検証時点の情報です。環境に変更があった場合は本ドキュメントを更新してください。
 
 ## OS・ハードウェア
 
@@ -12,11 +12,11 @@
 | OS | Ubuntu 24.04.5 LTS |
 | Architecture | x86_64 |
 | CPU | AMD EPYC 9D25 / 4 vCPU |
-| Memory | 約 7.8 GiB |
-| Swap | 1 GiB |
+| Memory | 約 7.8 GiB（available は通常 400〜800 MiB 程度） |
+| Swap | 約 1 GiB |
 | GPU | なし |
 | OpenGL | Mesa によるソフトウェア描画が可能な見込み（未検証） |
-| Vulkan | 現状利用不可 |
+| Vulkan | 利用不可 |
 | GUI | なし |
 | Xvfb | 利用可能 |
 
@@ -28,20 +28,30 @@
 | 永続化領域の容量 | 150 GB |
 | システム領域 | 7.5 GB |
 
-- ホーム（`/home/hatch/`）以外の領域は、VM 交換・再デプロイ時に消失します。
-- インストール先・生成物・キャッシュなどは永続化領域に配置してください。
+- `/home/hatch/` 以外の領域は、VM 交換・再デプロイ時に消失します。apt などで導入した OS パッケージも消失します。
+- ツール本体・実行コマンド・生成物・キャッシュは永続化領域に配置してください。
+- 永続化領域上のファイルのグループは `65534`（nogroup）になります（Unity 実行時の影響は「Unity」の「実行ラッパー」を参照）。
 
-## ディレクトリ配置方針
+## ディレクトリ配置
 
 | 用途 | パス |
 | --- | --- |
-| Blender 本体 | `/home/hatch/tools/blender/` |
-| Unity 本体 | `/home/hatch/tools/unity/` |
-| 追加コマンド | `/home/hatch/bin/` |
+| ツール本体 | `/home/hatch/tools/`（Blender: `blender/`、Unity: `unity/`、Unity CLI: `unity-cli/`） |
+| 実行コマンド | `/home/hatch/bin/` |
 | リポジトリ | `/home/hatch/workspace/repositories/cc-muse/` |
 | 生成物 | `/home/hatch/workspace/output/cc-muse/` |
 | ログ | `/home/hatch/workspace/logs/cc-muse/` |
+| テスト用プロジェクト | `/home/hatch/workspace/tests/cc-muse/` |
 | キャッシュ | `/home/hatch/cache/` |
+
+### 実行コマンド一覧（`/home/hatch/bin/`）
+
+| コマンド | 内容 |
+| --- | --- |
+| `blender` | Blender 4.5.17 LTS 本体へのシンボリックリンク |
+| `unity` | Unity Editor 6000.3.10f1 本体（**直接実行しない**。`unity-run` を使用する） |
+| `unity-run` | Muse 用の Unity Editor 実行ラッパー |
+| `unity-cli` | Unity CLI 1.3.0（ライセンス認証に使用） |
 
 ## インストール済みツール
 
@@ -54,6 +64,10 @@
 | Node.js | 24.22.1 |
 | Xvfb | － |
 | Blender | 4.5.17 LTS（詳細は下記） |
+| Unity Editor | 6000.3.10f1（Unity 6.3 LTS、詳細は下記） |
+| Unity CLI | 1.3.0 |
+
+未インストール: Git LFS、Unity Hub（Unity CLI で代替）
 
 ## Blender
 
@@ -63,32 +77,147 @@
 | Build hash | `2f5ec98689b8` |
 | 内蔵 Python | 3.11.15 |
 | インストール先 | `/home/hatch/tools/blender/blender-4.5.17-linux-x64/` |
-| 実行コマンド | `/home/hatch/bin/blender`（本体へのシンボリックリンク） |
+| 実行コマンド | `/home/hatch/bin/blender` |
 | ダウンロード元 | https://mirrors.ocf.berkeley.edu/blender/release/Blender4.5/blender-4.5.17-linux-x64.tar.xz |
 | チェックサム | 公式 SHA256 チェックサムと照合済み |
 | 追加 OS ライブラリ | なし |
-| 配置 | 本体・シンボリックリンクとも永続化領域（`/home/hatch/`）に配置済み |
 
 動作確認状況:
 
 | 項目 | 状況 |
 | --- | --- |
-| ヘッドレス起動（`--background`） | 動作確認済み |
-| bpy（Blender 内蔵 Python） | 動作確認済み |
-| Cycles CPU レンダリング | 動作確認済み |
-| PNG 出力 | 動作確認済み |
+| ヘッドレス実行（`--background`） | 検証済み |
+| bpy による 3D モデル生成 | 検証済み |
+| Cycles CPU レンダリング | 検証済み |
+| BLEND・FBX・PNG 出力 | 検証済み |
 | VM 交換後の動作 | 未検証 |
 
 - `bpy` を利用するスクリプトは、システムの `python3`（3.12.3）ではなく Blender 内蔵 Python（3.11.15）で実行されます。
   Python 3.12 以降でのみ使える構文・標準ライブラリは使用しないでください。
-- GPU・Vulkan は利用できないため、レンダリングは Cycles の CPU デバイスで行います。
-- メモリに余裕がないため（下記「注意事項」参照）、解像度・サンプル数・スレッド数を抑えて実行してください。
+- GPU がないため、レンダリングは Cycles の CPU デバイスで行います。
+- メモリに余裕がないため、解像度・サンプル数・スレッド数を抑えて実行してください。
+- Unity 向けの FBX は Y-up、-Z forward で出力します（詳細は「Blender → Unity 連携」を参照）。
 
-## 未インストール
+## Unity
 
-- Git LFS
-- Unity
-- Unity Hub
+| 項目 | 内容 |
+| --- | --- |
+| バージョン | 6000.3.10f1（Unity 6.3 LTS） |
+| インストール先 | `/home/hatch/tools/unity/6000.3.10f1/` |
+| Editor 本体 | `/home/hatch/bin/unity` |
+| 実行ラッパー | `/home/hatch/bin/unity-run`（Muse では必ずこちらを使用） |
+| Unity CLI | 1.3.0（`/home/hatch/bin/unity-cli`） |
+| 追加モジュール | WebGL Build Support |
+| ライセンス | Unity Personal（認証済み） |
+
+### 実行ラッパー（unity-run）
+
+`unity-run` の中身は以下のとおりです。
+
+```bash
+exec setpriv --reuid 0 --regid 65534 --clear-groups /home/hatch/bin/unity "$@"
+```
+
+永続化領域上のファイルのグループが `65534`（nogroup）になるため、Editor を通常どおり起動すると
+Package Manager の chown 処理が `EPERM` で失敗します。`unity-run` はグループ ID を `65534` に揃えて起動することで、この問題を解消しています。
+Muse 上で Unity Editor を実行する場合は、`/home/hatch/bin/unity` を直接実行せず、必ず `unity-run` を使用してください。
+
+### バッチ実行の基本形
+
+```bash
+/home/hatch/bin/unity-run -batchmode -nographics -quit \
+  -projectPath <Unity プロジェクトのパス> \
+  -logFile /home/hatch/workspace/logs/cc-muse/unity/<ログ名>.log \
+  -executeMethod <名前空間.クラス名.メソッド名>
+```
+
+- `-projectPath` と `-logFile` は必ず明示します。
+- 処理は Editor スクリプト（C#）を `-executeMethod` で呼び出して行います。
+
+### 動作確認状況
+
+| 項目 | 状況 |
+| --- | --- |
+| batchmode / nographics での実行 | 検証済み |
+| Package Manager の動作（`unity-run` 経由） | 検証済み |
+| FBX のインポート（Blender 連携） | 検証済み |
+| C# によるモデル配置・カメラ・ライト設定 | 検証済み |
+| シーンの保存・再読み込み | 検証済み |
+| WebGL ビルド・ブラウザ表示 | 検証済み |
+
+## WebGL ビルド
+
+### ビルド設定
+
+以下の設定でビルドし、Windows PC の Chrome で表示できることを確認しています。
+
+| 項目 | 設定 |
+| --- | --- |
+| BuildTarget | WebGL |
+| ビルド API | `BuildPipeline.BuildPlayer` |
+| threadsSupport | false |
+| 圧縮 | Disabled |
+| linkerTarget | Wasm |
+| Development Build | 無効 |
+| Profiler | 無効 |
+
+### ビルド実績（サンプルの家）
+
+| 項目 | 結果 |
+| --- | --- |
+| 処理時間 | 約 422 秒 |
+| ピークメモリ | 約 964 MiB（子プロセス込み） |
+| 成果物サイズ | 約 16 MB（ZIP 圧縮後 約 5.2 MB） |
+| BuildReport | Succeeded |
+| 終了コード | 0 |
+
+ピークメモリが通常の available（400〜800 MiB 程度）を上回るため、ビルド中はメモリを監視してください。
+
+### 成果物の確認方法
+
+Muse は外部から接続できず、ポート公開もできないため、成果物はユーザーの PC で確認します。
+
+1. Muse 上で WebGL 成果物を ZIP 化し、ユーザーにダウンロードリンクを提供する。
+2. ユーザーは Windows PC で ZIP を展開し、展開先のフォルダ（`index.html` がある場所）で HTTP サーバーを起動する。
+
+   ```
+   python -m http.server 8000 --bind 127.0.0.1
+   ```
+
+3. ブラウザ（Chrome）で http://localhost:8000/ を開く。
+
+`index.html` をファイルとして直接開いても表示できないため、HTTP サーバー経由で開いてください。
+この方式で実際の 3D コンテンツが表示されることを確認しています。
+
+## Blender → Unity 連携
+
+FBX 形式によるモデル連携を、サンプルの家で検証済みです。
+
+| 項目 | 結果 |
+| --- | --- |
+| メッシュ | 7 個、名称が完全一致 |
+| マテリアル | 5 種類、色が完全一致 |
+| 座標系 | Blender の Z-up から Unity の Y-up への変換に成功 |
+| スケール | 正常 |
+| Unity 側の処理 | C# によるモデル配置、カメラ・ライト設定、シーン保存・再読み込みに成功 |
+| 最終確認 | WebGL ビルドおよびブラウザ表示に成功 |
+
+FBX は Y-up、-Z forward で出力します。
+
+## Unity ライセンス運用
+
+| 項目 | 内容 |
+| --- | --- |
+| 認証方式 | Unity CLI と一時キーリングによる正規認証 |
+| ユーザー操作 | 認証時のみ、ユーザーによるブラウザ操作が必要 |
+| 一時キーリング停止後 | Editor がライセンスを認識することを検証済み |
+| VM 交換時 | machine-id が変わり、ライセンスが無効化される（実測済み） |
+| ライセンス無効時 | Editor の終了コードが `198` になる |
+
+- VM 交換後は、正規の手順で再認証してください。
+- 終了コード `198` で終了した場合は、まずライセンスの無効化を疑ってください。
+- ライセンスファイル（`.ulf` など）や認証情報は、絶対に Git 管理しないでください。
+- machine-id の改変や、ライセンス認証を回避する行為は禁止です。
 
 ## GitHub 接続
 
@@ -105,13 +234,14 @@
 
 ## ネットワーク
 
-- 外部通信は egress プロキシ経由です。
-- ダウンロード先によって通信制限があります。
+- 外部への通信は egress プロキシを経由します。ダウンロード先によって通信制限があります。
+- VM への外部からの接続経路はありません。
+- ポート公開・ポートフォワーディングはできません。
+- クラウドブラウザから VM 内の localhost にはアクセスできません。
 
 ## 注意事項
 
-- メモリの available が 389〜806 MiB だった実績があるため、実行前に空きメモリを確認してください（例: `free -h`）。
-  大規模なシーン・高解像度レンダリング・大量のサンプル数など、メモリを多く使う処理には注意が必要です。
-- Blender と Unity の同時実行は原則避けてください。
-- Blender のバージョンは 4.5.17 LTS に確定しました。Unity のバージョンは今後の構築時に決定します。
-- Unity のライセンス認証および実行可否は未検証です。
+- メモリの available は通常 400〜800 MiB 程度です（実測 389〜806 MiB）。実行前に空きメモリを確認してください（例: `free -h`）。
+- Blender と Unity の高負荷処理は並列実行しないでください。
+- Unity のビルド中はメモリを監視してください。
+- 大規模なシーン・高解像度レンダリング・不要なパッケージや大規模なアセットの追加など、メモリやディスクを多く使う処理は避けてください。
