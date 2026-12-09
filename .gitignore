@@ -1,0 +1,79 @@
+# ===== Unity =====
+# プロジェクトのルートが unity/ 配下のどこにあっても除外する
+[Ll]ibrary/
+[Tt]emp/
+[Oo]bj/
+[Ll]ogs/
+[Uu]ser[Ss]ettings/
+[Bb]uild/
+[Bb]uilds/
+[Mm]emoryCaptures/
+[Rr]ecordings/
+*.csproj
+*.sln
+*.suo
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.unityproj
+*.pdb
+*.mdb
+*.apk
+*.aab
+*.unitypackage
+crashlytics-build.properties
+sysinfo.txt
+.vs/
+.vscode/
+.idea/
+.gradle/
+ExportedObj/
+.consulo/
+# 注意: Unity の .meta ファイルは Git 管理対象（除外しない）
+
+# ===== Blender =====
+*.blend1
+*.blend2
+*.blend3
+*.blend@
+quit.blend
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.python-version
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ===== 生成物・ログ・ビルド成果物 =====
+output/
+outputs/
+dist/
+logs/
+*.log
+cache/
+.cache/
+tmp/
+
+# ===== 認証情報 =====
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+*.ulf
+*.alf
+credentials.json
+secrets.*
+
+# ===== OS =====
+.DS_Store
+Thumbs.db

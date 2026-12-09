@@ -1,0 +1,46 @@
+# テキストファイルは自動判定し、リポジトリ内では LF で保存する
+* text=auto eol=lf
+
+# スクリプト・ソースコード・設定ファイルは LF に統一
+*.sh      text eol=lf
+*.bash    text eol=lf
+*.py      text eol=lf
+*.cs      text eol=lf
+*.md      text eol=lf
+*.txt     text eol=lf
+*.json    text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
+*.toml    text eol=lf
+*.cfg     text eol=lf
+*.ini     text eol=lf
+*.shader  text eol=lf
+*.cginc   text eol=lf
+*.hlsl    text eol=lf
+*.asmdef  text eol=lf
+
+# Unity の YAML アセット
+*.meta    text eol=lf
+*.unity   text eol=lf
+*.prefab  text eol=lf
+*.asset   text eol=lf
+*.mat     text eol=lf
+*.anim    text eol=lf
+*.controller text eol=lf
+
+# バイナリファイル（改行変換・差分対象外）
+*.blend   binary
+*.fbx     binary
+*.png     binary
+*.jpg     binary
+*.jpeg    binary
+*.tga     binary
+*.psd     binary
+*.exr     binary
+*.hdr     binary
+*.wav     binary
+*.mp3     binary
+*.ogg     binary
+*.dll     binary
+*.so      binary
+*.zip     binary
