@@ -3,9 +3,10 @@
 // Blender で生成した sample_house.fbx を取り込み、サンプルシーン（Assets/Scenes/SampleHouse.unity）を
 // 自動生成する Editor スクリプト。GUI 操作を前提とせず、バッチ実行（-executeMethod）から呼び出す。
 //
-// 実行例（Muse。Unity Editor は必ず unity-run 経由で実行する）:
+// 実行例（Muse。Unity Editor は必ず unity-run 経由で実行する。
+//         リポジトリ内の unity/ は直接開かず、検証用コピーで実行する。手順は README.md を参照）:
 //   /home/hatch/bin/unity-run -batchmode -nographics -quit \
-//     -projectPath /home/hatch/workspace/repositories/cc-muse/unity \
+//     -projectPath /home/hatch/workspace/tests/cc-muse/unity-repo-test \
 //     -logFile /home/hatch/workspace/logs/cc-muse/unity/sample_house_builder.log \
 //     -executeMethod SampleHouseBuilder.Run \
 //     -sampleHouseFbx /home/hatch/workspace/output/cc-muse/blender/sample-house/sample_house.fbx
@@ -26,7 +27,8 @@
 //
 // 繰り返し実行について:
 //   - シーンは毎回空のシーンから作り直して上書き保存するため、モデル・カメラ・ライトは重複しない。
-//   - FBX は Assets/Models/sample_house.fbx に上書きコピーする。既存の .meta があれば GUID はそのまま維持される。
+//   - FBX は Assets/Models/sample_house.fbx に上書きコピーする。既存の .meta は残るため GUID はそのまま維持される
+//     （コピー前後の GUID をログに出力し、変わった場合は警告する）。
 //   - FBX・シーンとその .meta は Git 管理しない生成資産。.meta が失われて GUID が変わっても、
 //     シーンは毎回その時点の FBX を参照して作り直されるため、参照切れは発生しない。
 //   - インポート設定は .meta ではなく SampleHouseModelPostprocessor で毎回適用するため、.meta を失っても設定は変わらない。
@@ -35,7 +37,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text.RegularExpressions;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
@@ -81,6 +82,7 @@ public static class SampleHouseBuilder
 
     sealed class ModelSummary
     {
+        public string Guid;
         public int MeshCount;
         public List<string> MeshNames = new List<string>();
         public int MaterialCount;
@@ -214,6 +216,9 @@ public static class SampleHouseBuilder
     {
         EnsureFolder(ModelsFolder);
 
+        // 既存の FBX があれば、上書き前の GUID を記録する（再実行時に GUID が維持されるかの確認用）
+        string previousGuid = File.Exists(ToFullPath(ModelAssetPath)) ? AssetDatabase.AssetPathToGUID(ModelAssetPath) : "";
+
         string destFullPath = ToFullPath(ModelAssetPath);
         if (string.Equals(sourcePath, destFullPath, StringComparison.Ordinal))
         {
@@ -242,13 +247,27 @@ public static class SampleHouseBuilder
                 "FBX のインポートに失敗しました（モデルを読み込めません）: " + ModelAssetPath);
         }
 
-        Log("FBX をインポートしました: " + ModelAssetPath + "（GUID " + AssetDatabase.AssetPathToGUID(ModelAssetPath) + "）");
+        string guid = AssetDatabase.AssetPathToGUID(ModelAssetPath);
+        Log("FBX をインポートしました: " + ModelAssetPath + "（GUID " + guid + "）");
+        if (string.IsNullOrEmpty(previousGuid))
+        {
+            Log("FBX の GUID: 新規に割り当てられました（初回実行、または .meta が存在しなかった）");
+        }
+        else if (previousGuid == guid)
+        {
+            Log("FBX の GUID: 前回から維持されています");
+        }
+        else
+        {
+            LogWarning("FBX の GUID が変わりました（前回 " + previousGuid + " → 今回 " + guid + "）。シーンは今回の GUID で作り直します。");
+        }
         return modelAsset;
     }
 
     static ModelSummary InspectModelAsset(GameObject modelAsset)
     {
         var summary = new ModelSummary();
+        summary.Guid = AssetDatabase.AssetPathToGUID(ModelAssetPath);
 
         Mesh[] meshes = AssetDatabase.LoadAllAssetsAtPath(ModelAssetPath).OfType<Mesh>().ToArray();
         if (meshes.Length == 0)
@@ -284,7 +303,8 @@ public static class SampleHouseBuilder
         foreach (Material material in materials)
         {
             string color = material.HasProperty("_Color") ? FormatColor(material.color) : "（_Color なし）";
-            Log("  マテリアル: " + material.name + "（シェーダー " + material.shader.name + "、色 " + color + "）");
+            string shader = material.shader != null ? material.shader.name : "（なし）";
+            Log("  マテリアル: " + material.name + "（シェーダー " + shader + "、色 " + color + "）");
         }
 
         int nullMaterialSlots = renderers.Sum(r => r.sharedMaterials.Count(m => m == null));
@@ -454,44 +474,11 @@ public static class SampleHouseBuilder
             problems.Add("想定外のルートオブジェクトがあります: " + root.name);
         }
 
-        // モデルが FBX を参照したままであること
+        // モデル（FBX の Prefab インスタンス）の参照を Unity の標準 API で検証する
         GameObject model = roots.FirstOrDefault(r => r.name == ModelRootName);
         if (model != null)
         {
-            PrefabInstanceStatus status = PrefabUtility.GetPrefabInstanceStatus(model);
-            string sourcePath = AssetDatabase.GetAssetPath(PrefabUtility.GetCorrespondingObjectFromSource(model));
-            if (status != PrefabInstanceStatus.Connected || sourcePath != ModelAssetPath)
-            {
-                problems.Add("モデルが FBX を参照していません（状態 " + status + "、参照先 '" + sourcePath + "'）");
-            }
-
-            MeshFilter[] filters = model.GetComponentsInChildren<MeshFilter>(true);
-            int missingMeshes = filters.Count(f => f.sharedMesh == null);
-            if (missingMeshes > 0)
-            {
-                problems.Add("メッシュの参照が切れている MeshFilter があります: " + missingMeshes + " 個");
-            }
-
-            List<string> meshNames = filters.Select(f => f.sharedMesh).Where(m => m != null).Distinct()
-                .Select(m => m.name).OrderBy(n => n, StringComparer.Ordinal).ToList();
-            if (!meshNames.SequenceEqual(expected.MeshNames))
-            {
-                problems.Add("再読み込み後のメッシュが一致しません（再読み込み後 " + meshNames.Count + " 個 [" + string.Join(", ", meshNames)
-                    + "]、インポート時 " + expected.MeshCount + " 個 [" + string.Join(", ", expected.MeshNames) + "]）");
-            }
-
-            Renderer[] renderers = model.GetComponentsInChildren<Renderer>(true);
-            int missingMaterials = renderers.Sum(r => r.sharedMaterials.Count(m => m == null));
-            if (missingMaterials > 0)
-            {
-                problems.Add("マテリアルの参照が切れているスロットがあります: " + missingMaterials + " 個");
-            }
-
-            int materialCount = renderers.SelectMany(r => r.sharedMaterials).Where(m => m != null).Distinct().Count();
-            if (materialCount != expected.MaterialCount)
-            {
-                problems.Add("再読み込み後のマテリアル数が " + materialCount + " です（インポート時 " + expected.MaterialCount + "）");
-            }
+            problems.AddRange(VerifyModel(model, expected));
         }
 
         GameObject cameraObject = roots.FirstOrDefault(r => r.name == CameraName);
@@ -520,8 +507,13 @@ public static class SampleHouseBuilder
             }
         }
 
-        // シーンファイル内の GUID 参照がすべて既存のアセットに解決できること
-        problems.AddRange(FindUnresolvedGuids(ScenePath));
+        // シーンが依存するアセットに FBX が含まれていること（AssetDatabase の依存関係で確認）
+        string[] directDependencies = AssetDatabase.GetDependencies(ScenePath, false);
+        if (!directDependencies.Contains(ModelAssetPath))
+        {
+            problems.Add("シーンの依存アセットに " + ModelAssetPath + " が含まれていません（依存: "
+                + string.Join(", ", directDependencies.Where(d => d != ScenePath)) + "）");
+        }
 
         if (problems.Count > 0)
         {
@@ -533,34 +525,93 @@ public static class SampleHouseBuilder
                 "保存したシーンの検証に失敗しました（" + problems.Count + " 件）: " + ScenePath);
         }
 
-        string[] dependencies = AssetDatabase.GetDependencies(ScenePath, true);
-        Log("シーンの依存アセット: " + string.Join(", ", dependencies.Where(d => d != ScenePath)));
+        Log("シーンの依存アセット: " + string.Join(", ", directDependencies.Where(d => d != ScenePath)));
         Log("再読み込み検証 OK: ルートオブジェクト " + roots.Length + " 個、メッシュ " + expected.MeshCount
             + " 個、マテリアル " + expected.MaterialCount + " 種類、参照切れなし");
     }
 
-    static IEnumerable<string> FindUnresolvedGuids(string assetPath)
+    /// <summary>
+    /// 再読み込みしたシーン上のモデルについて、FBX への参照とメッシュ・マテリアルの参照を検証する。
+    /// シーンファイルの YAML は解析せず、Prefab・MeshFilter・Renderer・Material の標準 API で判定する
+    /// （組み込みアセットやパッケージへの参照を誤って参照切れと判定しないため）。
+    /// </summary>
+    static List<string> VerifyModel(GameObject model, ModelSummary expected)
     {
-        string text = File.ReadAllText(ToFullPath(assetPath));
-        var guids = Regex.Matches(text, @"guid:\s*([0-9a-fA-F]{32})")
-            .Cast<Match>()
-            .Select(m => m.Groups[1].Value.ToLowerInvariant())
-            .Distinct();
+        var problems = new List<string>();
 
-        foreach (string guid in guids)
+        // Prefab 参照: FBX の Prefab インスタンスとして接続され、参照先が Assets/Models/sample_house.fbx であること
+        PrefabInstanceStatus status = PrefabUtility.GetPrefabInstanceStatus(model);
+        if (status != PrefabInstanceStatus.Connected)
         {
-            // Unity の組み込みリソース（0000000000000000e000... / f000... など）は対象外
-            if (guid.StartsWith("0000000000000000", StringComparison.Ordinal))
-            {
-                continue;
-            }
+            problems.Add("モデルが FBX の Prefab インスタンスとして接続されていません（状態 " + status + "）");
+        }
+        if (PrefabUtility.IsPrefabAssetMissing(model))
+        {
+            problems.Add("モデルの参照先の FBX が見つかりません（Missing Prefab）");
+        }
 
-            string path = AssetDatabase.GUIDToAssetPath(guid);
-            if (string.IsNullOrEmpty(path))
+        string sourcePath = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(model);
+        if (sourcePath != ModelAssetPath)
+        {
+            problems.Add("モデルの参照先が想定と異なります（参照先 '" + sourcePath + "'、期待値 '" + ModelAssetPath + "'）");
+        }
+
+        // FBX の GUID がインポート時から変わっていないこと
+        string currentGuid = AssetDatabase.AssetPathToGUID(ModelAssetPath);
+        if (currentGuid != expected.Guid)
+        {
+            problems.Add("FBX の GUID がインポート時と異なります（インポート時 " + expected.Guid + "、現在 " + currentGuid + "）");
+        }
+
+        // MeshFilter: すべてメッシュを持ち、そのメッシュが FBX 内のアセットであること
+        MeshFilter[] filters = model.GetComponentsInChildren<MeshFilter>(true);
+        foreach (MeshFilter filter in filters)
+        {
+            if (filter.sharedMesh == null)
             {
-                yield return "シーンが存在しないアセットを参照しています（GUID " + guid + "）";
+                problems.Add("メッシュの参照が切れています: " + filter.name);
+            }
+            else if (AssetDatabase.GetAssetPath(filter.sharedMesh) != ModelAssetPath)
+            {
+                problems.Add("メッシュが FBX 以外を参照しています: " + filter.name + " → '"
+                    + AssetDatabase.GetAssetPath(filter.sharedMesh) + "'");
             }
         }
+
+        List<string> meshNames = filters.Select(f => f.sharedMesh).Where(m => m != null).Distinct()
+            .Select(m => m.name).OrderBy(n => n, StringComparer.Ordinal).ToList();
+        if (!meshNames.SequenceEqual(expected.MeshNames))
+        {
+            problems.Add("再読み込み後のメッシュが一致しません（再読み込み後 " + meshNames.Count + " 個 [" + string.Join(", ", meshNames)
+                + "]、インポート時 " + expected.MeshCount + " 個 [" + string.Join(", ", expected.MeshNames) + "]）");
+        }
+
+        // Renderer / Material: 空きスロットがなく、シェーダーが有効であること
+        Renderer[] renderers = model.GetComponentsInChildren<Renderer>(true);
+        foreach (Renderer renderer in renderers)
+        {
+            Material[] materials = renderer.sharedMaterials;
+            for (int i = 0; i < materials.Length; i++)
+            {
+                Material material = materials[i];
+                if (material == null)
+                {
+                    problems.Add("マテリアルの参照が切れています: " + renderer.name + " のスロット " + i);
+                }
+                else if (material.shader == null || material.shader.name == "Hidden/InternalErrorShader")
+                {
+                    problems.Add("マテリアルのシェーダーが無効です: " + material.name + "（" + renderer.name + "）");
+                }
+            }
+        }
+
+        int materialCount = renderers.SelectMany(r => r.sharedMaterials).Where(m => m != null).Distinct().Count();
+        if (materialCount != expected.MaterialCount)
+        {
+            problems.Add("再読み込み後のマテリアル数が " + materialCount + " です（インポート時 " + expected.MaterialCount + "）");
+        }
+
+        return problems;
     }
 
     // ------------------------------------------------------------------
@@ -652,8 +703,10 @@ public class SampleHouseModelPostprocessor : AssetPostprocessor
         importer.addCollider = false;
         importer.isReadable = false;
 
-        // マテリアルは FBX 内に埋め込んだまま使う（Assets/Models/Materials などを生成しない）
-        importer.materialImportMode = ModelImporterMaterialImportMode.ImportStandard;
+        // マテリアル: Unity の既定値（Material Description によるインポート、FBX 内に埋め込み）を明示する。
+        // テスト用プロジェクトでの色の一致確認と同じ条件にするため、既定値から変えない。
+        // （Assets/Models/Materials などの外部マテリアルは生成しない）
+        importer.materialImportMode = ModelImporterMaterialImportMode.ImportViaMaterialDescription;
         importer.materialLocation = ModelImporterMaterialLocation.InPrefab;
     }
 }
