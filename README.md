@@ -21,9 +21,11 @@ GUI に依存しないヘッドレス・バッチ実行で構築することを�
 .
 ├── blender/
 │   ├── scripts/        # Blender 用 Python（bpy）スクリプト
+│   │   └── create_sample_house.py  # 動作確認用サンプル（ローポリの家）
 │   └── models/         # Blender モデル関連ファイル
 ├── unity/              # Unity プロジェクト（未生成）
 ├── scripts/            # 環境構築・実行用の Bash スクリプト
+│   └── run_blender_sample.sh       # サンプルの実行スクリプト
 ├── docs/
 │   └── environment.md  # Muse 実行環境情報
 ├── .gitattributes
@@ -47,6 +49,78 @@ GUI に依存しないヘッドレス・バッチ実行で構築することを�
    生成物は `/home/hatch/workspace/output/cc-muse/`、ログは `/home/hatch/workspace/logs/cc-muse/` に出力する。
 6. 実行結果を確認し、必要に応じて 1. に戻る。
 
+## Blender サンプル（動作確認用）
+
+Blender のヘッドレス実行と、Claude Code → GitHub → Muse の開発・実行フローを確認するためのサンプルです。
+Blender Python API（bpy）だけでシンプルなローポリの家（本体・三角屋根・ドア・窓・地面）を生成し、
+マテリアル（色）・カメラ・ライトを設定して、3 種類のファイルを出力します。
+外部の 3D モデル・テクスチャ・追加 Python パッケージには依存しません。
+
+### 実行方法（Muse）
+
+```bash
+cd /home/hatch/workspace/repositories/cc-muse && git pull
+```
+
+```bash
+/home/hatch/workspace/repositories/cc-muse/scripts/run_blender_sample.sh
+```
+
+スクリプトはどのカレントディレクトリからでも実行できます。実行内容は以下のとおりです。
+
+1. Blender 実行ファイル（`/home/hatch/bin/blender`）の存在を確認
+2. 実行前のメモリ状況（`free -h`、MemAvailable）を表示。600 MiB 未満の場合は警告
+3. 出力先・ログディレクトリを作成
+4. Blender をバックグラウンドモード（`--background --factory-startup`）で実行し、ログを保存
+5. 3 種類の出力ファイルの存在・ファイルサイズ・今回の実行で更新されたことを確認
+
+成功時は終了コード 0、Blender・Python のエラーや出力ファイルの不備がある場合は 1 を返します。
+
+| オプション | 環境変数 | デフォルト |
+| --- | --- | --- |
+| `--output-dir DIR` | `OUTPUT_DIR` | `/home/hatch/workspace/output/cc-muse/blender/sample-house/` |
+| `--log-dir DIR` | `LOG_DIR` | `/home/hatch/workspace/logs/cc-muse/blender/` |
+| `--blender PATH` | `BLENDER_BIN` | `/home/hatch/bin/blender` |
+
+ログは `sample_house_<日時>_<PID>.log` という名前で保存されます。
+
+Blender を直接実行する場合は以下のとおりです（`--` 以降がスクリプトの引数です）。
+
+```bash
+/home/hatch/bin/blender --background --factory-startup --python-exit-code 1 --python /home/hatch/workspace/repositories/cc-muse/blender/scripts/create_sample_house.py -- --output-dir /home/hatch/workspace/output/cc-muse/blender/sample-house
+```
+
+### 出力ファイル
+
+| ファイル | 内容 |
+| --- | --- |
+| `sample_house.blend` | Blender シーン一式（家・地面・マテリアル・カメラ・ライト・レンダリング設定） |
+| `sample_house.fbx` | Unity 取り込み用。家と地面のメッシュ・マテリアルのみ（カメラ・ライトは含まない） |
+| `sample_house.png` | レンダリング画像（256×256） |
+
+FBX は Unity へのインポートを想定して以下の設定で書き出します。
+
+- 単位: 1 Blender Unit = 1 m（Unity の 1 unit = 1 m）
+- 座標軸: Up = Y、Forward = -Z（Unity の Y-up に合わせる）
+- スケール: Apply Scalings = FBX Units Scale（Unity でスケール 1 になる）
+- Apply Transform（軸変換をメッシュに適用）を有効にし、Unity 側でルートに -90° の回転が付かないようにする
+- 各パーツは個別のメッシュオブジェクト（`Ground`、`House_Body`、`House_Roof`、`House_Door`、`House_Window_*`）
+
+### レンダリング設定
+
+Muse のメモリ制約を考慮し、以下の軽量な設定にしています。GUI・GPU・Vulkan は使用しません。
+
+| 項目 | 設定 |
+| --- | --- |
+| エンジン | Cycles |
+| デバイス | CPU |
+| 解像度 | 256×256 |
+| サンプル数 | 4 |
+| スレッド数 | 2 |
+| デノイズ | 無効 |
+
+生成物とログはリポジトリ外（`/home/hatch/workspace/` 配下）に出力され、Git 管理しません。
+
 ## 実行環境
 
 Muse の OS・ハードウェア・ストレージ・ディレクトリ配置方針などの詳細は
@@ -58,7 +132,8 @@ Muse の OS・ハードウェア・ストレージ・ディレクトリ配置方
 | --- | --- |
 | リポジトリ初期構成 | 完了 |
 | Muse からの git clone / pull | 動作確認済み |
-| Blender | 未インストール（バージョン未決定） |
+| Blender | 4.5.17 LTS インストール済み（ヘッドレス起動・bpy・Cycles CPU・PNG 出力を確認済み。VM 交換後の動作は未検証） |
+| Blender サンプル | 開発済み（Muse での実行確認は未実施） |
 | Unity / Unity Hub | 未インストール（バージョン未決定、ライセンス認証未検証） |
 | Unity プロジェクト | 未生成 |
 | Git LFS | 未設定 |
