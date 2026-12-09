@@ -53,11 +53,40 @@
 | CMake | 3.28.3 |
 | Node.js | 24.22.1 |
 | Xvfb | － |
+| Blender | 4.5.17 LTS（詳細は下記） |
+
+## Blender
+
+| 項目 | 内容 |
+| --- | --- |
+| バージョン | 4.5.17 LTS |
+| Build hash | `2f5ec98689b8` |
+| 内蔵 Python | 3.11.15 |
+| インストール先 | `/home/hatch/tools/blender/blender-4.5.17-linux-x64/` |
+| 実行コマンド | `/home/hatch/bin/blender`（本体へのシンボリックリンク） |
+| ダウンロード元 | https://mirrors.ocf.berkeley.edu/blender/release/Blender4.5/blender-4.5.17-linux-x64.tar.xz |
+| チェックサム | 公式 SHA256 チェックサムと照合済み |
+| 追加 OS ライブラリ | なし |
+| 配置 | 本体・シンボリックリンクとも永続化領域（`/home/hatch/`）に配置済み |
+
+動作確認状況:
+
+| 項目 | 状況 |
+| --- | --- |
+| ヘッドレス起動（`--background`） | 動作確認済み |
+| bpy（Blender 内蔵 Python） | 動作確認済み |
+| Cycles CPU レンダリング | 動作確認済み |
+| PNG 出力 | 動作確認済み |
+| VM 交換後の動作 | 未検証 |
+
+- `bpy` を利用するスクリプトは、システムの `python3`（3.12.3）ではなく Blender 内蔵 Python（3.11.15）で実行されます。
+  Python 3.12 以降でのみ使える構文・標準ライブラリは使用しないでください。
+- GPU・Vulkan は利用できないため、レンダリングは Cycles の CPU デバイスで行います。
+- メモリに余裕がないため（下記「注意事項」参照）、解像度・サンプル数・スレッド数を抑えて実行してください。
 
 ## 未インストール
 
 - Git LFS
-- Blender
 - Unity
 - Unity Hub
 
@@ -81,7 +110,8 @@
 
 ## 注意事項
 
-- メモリの available が約 544 MiB だった実績があるため、実行前に空きメモリを確認してください（例: `free -h`）。
+- メモリの available が 389〜806 MiB だった実績があるため、実行前に空きメモリを確認してください（例: `free -h`）。
+  大規模なシーン・高解像度レンダリング・大量のサンプル数など、メモリを多く使う処理には注意が必要です。
 - Blender と Unity の同時実行は原則避けてください。
-- Blender と Unity のバージョンは今後の構築時に決定します。
+- Blender のバージョンは 4.5.17 LTS に確定しました。Unity のバージョンは今後の構築時に決定します。
 - Unity のライセンス認証および実行可否は未検証です。
