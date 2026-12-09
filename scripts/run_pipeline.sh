@@ -42,6 +42,10 @@ GIT_BRANCH="${GIT_BRANCH:-main}"
 
 BLENDER_BIN="${BLENDER_BIN:-/home/hatch/bin/blender}"
 UNITY_RUN="${UNITY_RUN:-/home/hatch/bin/unity-run}"
+# Unity CLI（ライセンス認証に使用）。実行中でも許可するのは、このファイルの実体を実行ファイルとし、
+# 引数が UNITY_CLI_BROKER_ARG だけの認証ブローカーのみ（事前確認を参照）
+UNITY_CLI_BIN="${UNITY_CLI_BIN:-/home/hatch/tools/unity-cli/bin/unity}"
+readonly UNITY_CLI_BROKER_ARG="--internal-auth-broker-serve"
 
 # 検証用コピーは固定パスのみとする（作り直し時に削除するため、環境変数では変更できない）。
 # TEST_PROJECT に別のパスが指定された場合は、何も削除せずに終了コード 62 で停止する。
@@ -453,6 +457,91 @@ show_unity_log_lines() {
 }
 
 # ============================================================================
+# 実行中の Blender・Unity の確認
+# ============================================================================
+
+# プロセスを分類する。結果は "分類<TAB>実行ファイルの実体パス" の形式で出力する。
+#   none     Blender・Unity に関係しないプロセス（または確認中に終了したプロセス）
+#   blender  Blender
+#   editor   Unity Editor（実行ファイル名が Unity）
+#   broker   Unity CLI の認証ブローカー（許可する）
+#   unknown  Unity に関係しそうだが判別できないプロセス（実行ファイルのパスを取得できない場合を含む）
+# コマンドライン引数は判定にだけ使い、出力しない（認証情報が含まれる可能性があるため）。
+classify_process() {
+    local pid="$1" dir="/proc/$1" comm exe="" exe_name name_lc
+    [[ -d "${dir}" ]] || { printf 'none\t\n'; return 0; }
+    comm="$(cat -- "${dir}/comm" 2>/dev/null)" || { printf 'none\t\n'; return 0; }
+    exe="$(readlink -- "${dir}/exe" 2>/dev/null || true)"
+    exe_name="${exe##*/}"
+    name_lc="$(printf '%s %s' "${comm}" "${exe_name}" | tr '[:upper:]' '[:lower:]')"
+
+    case " ${name_lc}" in
+        *" blender"*) printf 'blender\t%s\n' "${exe}"; return 0 ;;
+        *" unity"*) ;;
+        *) printf 'none\t\n'; return 0 ;;
+    esac
+
+    # 以降は Unity に関係するプロセス。判別できなければ unknown（安全側）とする
+    if [[ -z "${exe}" || "${exe}" == *" (deleted)" ]]; then
+        # 実行ファイルのパスを取得できない（権限がない、実行ファイルが削除された など）
+        [[ -d "${dir}" ]] || { printf 'none\t\n'; return 0; }
+        printf 'unknown\t%s\n' "${exe:-(取得できません)}"
+        return 0
+    fi
+
+    local cli_real
+    cli_real="$(realpath -e -- "${UNITY_CLI_BIN}" 2>/dev/null || true)"
+    if [[ -n "${cli_real}" && "${exe}" == "${cli_real}" ]]; then
+        local -a argv=()
+        if mapfile -d '' -t argv <"${dir}/cmdline" 2>/dev/null \
+            && (( ${#argv[@]} == 2 )) \
+            && [[ "${argv[0]##*/}" == "unity" && "${argv[1]}" == "${UNITY_CLI_BROKER_ARG}" ]]; then
+            printf 'broker\t%s\n' "${exe}"
+        else
+            printf 'unknown\t%s\n' "${exe}"   # 認証ブローカー以外の Unity CLI（ログイン処理など）
+        fi
+        return 0
+    fi
+
+    if [[ "${exe_name}" == "Unity" ]]; then
+        printf 'editor\t%s\n' "${exe}"
+    else
+        printf 'unknown\t%s\n' "${exe}"
+    fi
+}
+
+# Blender・Unity Editor・判別できない Unity 関連プロセスが実行中なら停止する。
+# Unity CLI の認証ブローカーは許可する（終了させない）。
+check_running_processes() {
+    local dir pid result kind exe blocked=() allowed=()
+    for dir in /proc/[0-9]*; do
+        pid="${dir#/proc/}"
+        [[ "${pid}" != "$$" && "${pid}" != "${BASHPID}" ]] || continue
+        result="$(classify_process "${pid}")" || result="unknown	(判定に失敗)"
+        kind="${result%%$'\t'*}"; exe="${result#*$'\t'}"
+        case "${kind}" in
+            none) ;;
+            broker) allowed+=("PID ${pid}（Unity CLI 認証ブローカー: ${exe}）") ;;
+            blender) blocked+=("PID ${pid}（Blender: ${exe}）") ;;
+            editor) blocked+=("PID ${pid}（Unity Editor: ${exe}）") ;;
+            *) blocked+=("PID ${pid}（判別できない Unity 関連プロセス: ${exe}、プロセス名 $(cat -- "${dir}/comm" 2>/dev/null || echo '?')）") ;;
+        esac
+    done
+
+    local item
+    for item in "${allowed[@]+"${allowed[@]}"}"; do
+        log "実行中のプロセスを許可します: ${item}"
+    done
+    if (( ${#blocked[@]} > 0 )); then
+        for item in "${blocked[@]}"; do
+            err "実行中のプロセス: ${item}"
+        done
+        fail "${EXIT_PRECHECK}" "Blender・Unity Editor、または判別できない Unity 関連プロセスが実行中です。終了してから実行してください（コマンドライン引数はログに出力していません）"
+    fi
+    log "実行中の Blender・Unity Editor はありません"
+}
+
+# ============================================================================
 # 1. 事前確認（リポジトリの状態を含む）
 # ============================================================================
 step_precheck() {
@@ -480,12 +569,8 @@ step_precheck() {
     exec 9>"${LOG_ROOT}/pipeline/.run_pipeline.lock"
     flock -n 9 || fail "${EXIT_PRECHECK}" "別の run_pipeline.sh が実行中です"
 
-    # Blender・Unity が他で実行中なら開始しない（並列実行を避ける）
-    local running
-    running="$(ps -e -o pid=,comm= | awk '$2 ~ /^(blender|Unity|unity)$/ {print $1 " " $2}' || true)"
-    if [[ -n "${running}" ]]; then
-        fail "${EXIT_PRECHECK}" "Blender または Unity が実行中です。終了してから実行してください: $(echo "${running}" | tr '\n' ' ')"
-    fi
+    # Blender・Unity が他で実行中なら開始しない（並列実行を避ける）。Unity CLI の認証ブローカーだけは許可する
+    check_running_processes
 
     check_repository
 

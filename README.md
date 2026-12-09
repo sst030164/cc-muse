@@ -343,7 +343,7 @@ git -C "$REPO" status --short
 
 ### WebGL ビルド（WebGLBuilder.cs）
 
-> `WebGLBuilder.cs` は Unity Editor ではまだ実行していません。コンパイルと動作は未検証です（「WebGL ビルドの検証状況」を参照）。
+> `WebGLBuilder.cs` は 2026-12-09 に Muse の Unity 6000.3.10f1 でコンパイルし、`scripts/run_pipeline.sh` 経由の WebGL ビルドに成功しています（「WebGL ビルドの検証状況」を参照）。
 
 #### 役割
 
@@ -368,7 +368,8 @@ git -C "$REPO" status --short
 - Unity のライセンスが有効であること（VM 交換後は再認証が必要。無効な場合は終了コード 198）
 - 同じプロジェクト（検証用コピー）で、先に `SampleHouseBuilder.Run` を実行してシーンを生成していること
 - Blender や他の Unity 処理と並列実行しないこと。ビルド中はメモリを監視すること
-  （過去のテスト用プロジェクトでのビルド実績: 約 422 秒、ピークメモリ約 964 MiB）
+  （本リポジトリのプロジェクトでのビルド実績: 287 秒、ピークメモリ 1,465 MiB（子プロセス込み）、最小 MemAvailable 198 MiB。
+  過去のテスト用プロジェクトでは約 422 秒・約 964 MiB）
 
 #### 実行順序
 
@@ -481,16 +482,24 @@ Claude Code 側で実施した検証（Unity Editor では未実行）:
 | 使用している Unity API のシグネチャを手書きのスタブで再現したうえでのコンパイル（.NET SDK 8 / C# 9） | `SampleHouseBuilder.cs` と合わせてエラー・警告なし。実際の Unity 6000.3.10f1 の API との一致は未確認 |
 | ビルド後処理（.NET 上で単体実行。`BuildPipeline.BuildPlayer` をスタブで置き換え、権限のないユーザーで実行してファイル操作の失敗を再現） | 成功（初回・入れ替え）、`BuildPlayer` の例外、ビルド失敗、成果物の検証失敗、配置失敗、退避ディレクトリの削除失敗、前回の一時・退避ディレクトリの残存、管理対象外のパスやシンボリックリンクを削除しないこと、の 10 シナリオ・47 項目すべて期待どおり。WebGL 設定が成功・失敗・例外のいずれでも元に戻ることも確認 |
 
-今後 Muse で行う実行検証:
+Muse で実施した検証（2026-12-09、`scripts/run_pipeline.sh` による一気通貫実行。詳細は「Muse での検証結果（STEP 7-5）」を参照）:
 
-1. `WebGLBuilder.cs` が Unity 6000.3.10f1 でコンパイルできること（`PlayerSettings.WebGL.linkerTarget` などが利用できること）
-2. `SampleHouseBuilder.Run` の後に実行して終了コード 0 になり、BuildReport が Succeeded であること
-3. 成果物（`index.html` と `Build/` の 4 ファイル）が出力され、処理時間・ピークメモリ（子プロセス込み）・成果物サイズを記録すること
-4. 同じ出力先で 2 回目を実行して終了コード 0 になり、一時ディレクトリ・退避ディレクトリが残らないこと
-   （Unity が使う Mono 上でも、シンボリックリンクの判定とディレクトリの移動・削除が .NET での検証と同じように動作すること）
-5. ビルド後、検証用コピーの `ProjectSettings` に意図しない差分が出ていないこと（WebGL 設定が元に戻っていること）
-6. シーンがない状態で実行した場合に終了コード 20 になること
-7. 成果物を ZIP 化し、Windows PC の Chrome で表示できること
+| 項目 | 結果 |
+| --- | --- |
+| Unity 6000.3.10f1 での `WebGLBuilder.cs` のコンパイル | 成功 |
+| `SampleHouseBuilder.Run` の後の `WebGLBuilder.Run` | 終了コード 0、BuildReport: Succeeded、エラー 0 件、警告 0 件 |
+| ビルド本体の処理時間（BuildReport） | 268.1 秒（Unity の起動・終了を含むステップ全体では 287 秒） |
+| ピークメモリ（子プロセス込み） | 1,465 MiB（最小 MemAvailable 198 MiB、最大スワップ使用量 497 MiB） |
+| 成果物サイズ | 12.52 MB |
+| 必要な成果物（`index.html` と `Build/` の 4 ファイル） | 揃っていることを確認 |
+| WebGL 設定（`PlayerSettings.WebGL`）の復元 | ビルド後に元の値へ戻っていることを確認 |
+| 一時ディレクトリ・退避ディレクトリ | 残存なし |
+
+未検証の項目:
+
+- 同じ出力先での 2 回目の実行（既存の成果物の入れ替え）を、Muse 上で今回の版のスクリプトから行うこと
+- シーンがない状態で実行した場合に終了コード 20 になること（異常系）
+- 今回のビルドで生成した成果物を Windows PC の Chrome で表示すること（以前のテスト用プロジェクトの成果物では表示を確認済み）
 
 ### Muse で生成された設定ファイルを Git に反映する手順
 
@@ -570,10 +579,18 @@ Unity 設定ファイルの Git 管理:
 
 - 上記の検証で Unity Editor 6000.3.10f1 が実際に生成した `ProjectSettings/*.asset`（19 ファイル）および `ProjectSettings/SceneTemplateSettings.json`（1 ファイル）と `Packages/packages-lock.json` を、本リポジトリの `unity/` に反映した（`ProjectVersion.txt` には `m_EditorVersionWithRevision: 6000.3.10f1 (e35f0c77bd8e)` の行が追記された。`Packages/manifest.json` は生成前後で変更なし）
 - 生成資産（FBX、シーンとその `.meta`）やキャッシュ類は引き続き Git 管理対象外（「Git 管理対象と対象外」を参照）
+- STEP 7-5 の WebGL ビルド（初回のビルドターゲット切り替え）で Unity が `ProjectSettings/ProjectSettings.asset` に書き込んだ既定値を反映した。変更したのは次の 6 項目のみ（WebGL 設定は `WebGLBuilder` によって元の値に戻ることを確認済みのため、差分には含まれない）
 
-未検証事項:
+  | 項目 | 変更前 | 変更後 |
+  | --- | --- | --- |
+  | `targetPixelDensity` | `0` | `30` |
+  | `buildNumber` | `{}`（空のマッピング） | `Standalone`・`VisionOS`・`iPhone`・`tvOS` に各 `0` |
+  | `iOSTargetOSVersionString` | 空 | `15.0` |
+  | `tvOSTargetOSVersionString` | 空 | `15.0` |
+  | `VisionOSTargetOSVersionString` | 空 | `1.0` |
+  | `macOSTargetOSVersion` | 空 | `12.0` |
 
-- 本リポジトリの Unity プロジェクト（`unity/`）による WebGL ビルドは未検証。以前に Muse のテスト用プロジェクト（リポジトリ外のスモークテスト用プロジェクト）で WebGL ビルドに成功した実績とは区別すること
+本リポジトリの Unity プロジェクト（`unity/`）による WebGL ビルドは、2026-12-09 に Muse で成功している（「WebGL ビルドの検証状況」を参照）。
 
 ## 一括実行パイプライン（scripts/run_pipeline.sh）
 
@@ -581,14 +598,14 @@ Unity 設定ファイルの Git 管理:
 
 Muse 上で、Blender による FBX 生成から Unity の WebGL ビルド、ZIP 化までを 1 コマンドで逐次実行する。各ステップの終了コード・処理時間・メモリ使用量を記録し、失敗時はどのステップで止まったかとログの場所を示して停止する。
 
-> **注意:** このスクリプトは Muse での実行検証をまだ行っていない（Claude Code 上で、Blender・Unity を模したスタブと、コンテナ内に作成した `/home/hatch/...` のダミーディレクトリによる動作確認のみ実施）。検証手順は「STEP 7-5 で確認する項目」を参照。
+> **検証状況:** 2026-12-09 に Muse で正常系の一気通貫実行に成功した（「Muse での検証結果（STEP 7-5）」を参照）。その後に修正した事前確認のプロセス判定（Unity CLI 認証ブローカーの許可）は、Claude Code 上のスタブでのみ確認しており、Muse での再実行は未検証。異常系（中断・失敗時の後処理など）も Muse では未検証。
 
 ### 前提条件
 
 - Muse 上で実行する（Blender `/home/hatch/bin/blender`、Unity は必ず `/home/hatch/bin/unity-run` 経由）
 - Unity のライセンスが有効であること（無効な場合は後述の手順で再認証してから実行する）
 - リポジトリ `/home/hatch/workspace/repositories/cc-muse/` が `main` ブランチで、作業ツリーがクリーンであり、`origin/main` と一致していること（既定では自動で `git pull` しない）
-- 他の Blender・Unity・run_pipeline.sh が実行中でないこと
+- 他の Blender・Unity Editor・run_pipeline.sh が実行中でないこと（Unity CLI の認証ブローカーは実行中でもよい。「実行中のプロセスの確認」を参照）
 - 検証用コピーのパス `/home/hatch/workspace/tests/cc-muse/unity-repo-test` が、存在しないか、空のディレクトリか、本リポジトリの Unity プロジェクトの検証用コピーであること（「検証用コピーの扱い」を参照）
 - 必要なコマンド: `git` `tar` `python3` `sha256sum` `setsid` `flock` `ps` `awk` `grep` `sed` `stat` `timeout` `free`（いずれも Ubuntu 標準。新たなパッケージは不要）
 
@@ -615,7 +632,7 @@ Blender と Unity は必ず逐次実行し、並列実行しない。いずれ�
 
 | # | ステップ | 内容 |
 | --- | --- | --- |
-| 1 | 事前確認 | 必要コマンド・Blender・unity-run の存在、多重起動（ロック）、実行中の Blender/Unity の有無、メモリ・スワップ、リポジトリの状態（main・クリーン・`origin/main` と一致）、検証用コピーのパスと既存の検証用コピーを確認し、コミット SHA を記録（削除は行わない） |
+| 1 | 事前確認 | 必要コマンド・Blender・unity-run の存在、多重起動（ロック）、実行中の Blender・Unity Editor の有無（Unity CLI 認証ブローカーは許可）、メモリ・スワップ、リポジトリの状態（main・クリーン・`origin/main` と一致）、検証用コピーのパスと既存の検証用コピーを確認し、コミット SHA を記録（削除は行わない） |
 | 2 | 検証用コピーの作成 | `git archive <SHA>:unity` を一時ディレクトリに取り出してから、固定パスの既存コピーを削除して置き換える（「検証用コピーの扱い」を参照） |
 | 2b | Unity 起動確認・ライセンスエラー検知 | 検証用コピーで Unity を起動・終了し、終了コード `198` またはログのライセンスエラーを検知したら停止する（「Unity 起動確認・ライセンスエラー検知」を参照） |
 | 3 | Blender | `scripts/run_blender_sample.sh` で `sample_house.fbx` を生成し、終了コード、FBX の存在・サイズ（0 バイトでないこと）・今回更新されたことを確認 |
@@ -663,6 +680,22 @@ ZIP の内容:
 - シンボリックリンク、ライセンスファイル（`*.ulf` `*.alf`）、認証情報（`.env*` `*.pem` `*.key` `id_rsa*` `id_ed25519*` `credentials*` `secrets*`）、ログ（`*.log`）は含めない
 - 一時ファイルに作成して整合性（CRC）と `index.html` の存在を確認してから置き換えるため、失敗時に既存の ZIP は壊れない
 - ZIP を Muse の外へ公開する処理や外部トンネルの作成は行わない。ZIP は手動でユーザーの PC に転送し、ローカル HTTP サーバーで確認する
+
+### 実行中のプロセスの確認
+
+事前確認で全プロセスを調べ、Blender・Unity と並列に実行しないよう、次のように判定する。
+
+| 判定 | 条件 | 扱い |
+| --- | --- | --- |
+| Blender | プロセス名または実行ファイル名が `blender` で始まる | 停止（終了コード 60） |
+| Unity CLI 認証ブローカー | 実行ファイルの実体パスが `/home/hatch/tools/unity-cli/bin/unity` の実体パスと一致し、かつコマンドラインが `unity --internal-auth-broker-serve` のみ（引数が 1 つで、それが `--internal-auth-broker-serve`） | 許可（ログに PID と実行ファイルを出力） |
+| Unity Editor | プロセス名または実行ファイル名が `unity` で始まり（大文字・小文字を区別しない）、実行ファイル名が `Unity` | 停止（終了コード 60） |
+| 判別できない Unity 関連プロセス | プロセス名または実行ファイル名が `unity` で始まり、上記のいずれにも当たらない（Unity CLI のほかの処理、`unity-run`、`UnityShaderCompiler`、ライセンスクライアントなど）。実行ファイルのパスを取得できない場合（権限がない、実行ファイルが削除された など）を含む | 安全のため停止（終了コード 60） |
+
+- 認証ブローカーは許可するだけで、パイプラインが終了させることはない
+- 判定に使うコマンドライン引数は、認証情報が含まれる可能性があるためログに出力しない（ログには PID、判定結果、実行ファイルのパス、プロセス名のみを出力する）
+- Unity CLI の場所は環境変数 `UNITY_CLI_BIN` で変更できる（既定は `/home/hatch/tools/unity-cli/bin/unity`）
+- `unity-run` は Unity Editor を root 権限で起動するため、パイプラインを一般ユーザーで実行すると Editor の実行ファイルのパスを取得できない場合がある。その場合も「判別できない Unity 関連プロセス」として停止する
 
 ### 検証用コピーの扱い
 
@@ -728,7 +761,7 @@ Blender、Unity、ZIP 作成（python3）は、それぞれ `setsid` で独立�
 | 0 | 成功 |
 | 1〜26 | Unity（`SampleHouseBuilder` / `WebGLBuilder`）の終了コード |
 | 2 | 引数が不正 |
-| 60 | 事前確認の失敗（コマンド・ファイルがない、別のパイプラインや Blender/Unity が実行中） |
+| 60 | 事前確認の失敗（コマンド・ファイルがない、別のパイプライン・Blender・Unity Editor・判別できない Unity 関連プロセスが実行中） |
 | 61 | リポジトリの状態が不正（main でない、未コミットの変更がある、`origin/main` と一致しない、fetch/pull の失敗） |
 | 62 | 検証用コピーの作成に失敗（固定パス以外の指定、シンボリックリンクなどの危険なパス、検証用コピーと確認できない既存ディレクトリ、`git archive` の失敗を含む） |
 | 63 | Blender の処理が失敗 |
@@ -745,24 +778,57 @@ Unity の終了コードが `198` の場合、またはログにライセンス�
 - VM 交換などで machine-id が変わると、ライセンスが無効になる
 - Unity CLI による正規の手順で再認証してから（ブラウザでのユーザー操作が必要）、パイプラインを再実行する
 - このスクリプトは再認証を行わず、自動で再試行もしない。machine-id の変更やライセンス認証の回避は行わない
+- 再認証の後に Unity CLI の認証ブローカー（`unity --internal-auth-broker-serve`）が残っていても、パイプラインは実行できる（「実行中のプロセスの確認」を参照）
 
-### STEP 7-5 で確認する項目
+### Muse での検証結果（STEP 7-5）
 
-Muse での初回実行時に、次の項目を確認する。
+2026-12-09 に、Muse で main（`b6f5d2df3a421d649140b9bfbc756b63f0c41359`）の `scripts/run_pipeline.sh` を実行し、一気通貫で成功した。
 
-1. 正常系: `scripts/run_pipeline.sh` が終了コード 0 で完了し、サマリーの全ステップが「成功」であること
-2. 各ステップの処理時間とピークメモリ（特に WebGL ビルド。以前のテスト用プロジェクトでは約 422 秒・約 964 MiB）、最小 MemAvailable、最大スワップ使用量
-3. WebGL 成果物（`index.html`、`Build/` の 4 ファイル）と ZIP のサイズ・SHA256、ZIP を展開したときのフォルダ構造
-4. ZIP をユーザーの PC に転送し、ローカル HTTP サーバーでブラウザ表示できること
-5. `unity_settings_diff.txt` の内容（Unity が設定ファイルを変更・追加した場合は Git への反映を検討する）
-6. 実行前後でリポジトリの作業ツリーがクリーンなままであること
-7. 異常系（いずれも後続ステップが実行されず、既存の WebGL 成果物と ZIP が残ること）:
-   - 作業ツリーに未コミットの変更がある状態での実行（終了コード 61）
-   - WebGL ビルド中の Ctrl+C（終了コード 130、Unity と子プロセス（`ps -e -o pid,pgid,args`）が残らないこと、`.sample-house-webgl.staging` が次回の実行で削除されること）
-   - ZIP 作成中の Ctrl+C（一時 ZIP が残らず、既存の ZIP が変更されないこと）
-8. 2 回目の実行（既存の検証用コピー・成果物がある状態）でも成功すること
-9. STEP 7-2 で手動作成した既存の検証用コピー（目印ファイルなし）から、問題なく作り直されること
-10. ステップ 2b（Unity 起動確認）の処理時間とメモリ（Library を作り直すため、後続ステップの処理時間にも影響する）
+全体:
+
+| 項目 | 結果 |
+| --- | --- |
+| 終了コード | 0 |
+| 処理時間 | 351 秒 |
+| 最新 main の確認 | 通常の `git fetch` で実施（`--skip-fetch` は不使用） |
+| 実行後の `git status` | クリーン |
+
+ステップごとの計測値（ピークメモリは子プロセス込み、1 秒間隔のサンプリング）:
+
+| ステップ | 処理時間 | ピークメモリ | 最小 MemAvailable | 最大スワップ使用量 |
+| --- | --- | --- | --- | --- |
+| 2b. Unity 起動確認・ライセンスエラー検知 | 34 秒 | 722 MiB | 331 MiB | 440 MiB |
+| 3. Blender（FBX 生成） | 5 秒 | 270 MiB | 802 MiB | 442 MiB |
+| 4. Unity（シーン生成） | 17 秒 | 665 MiB | 766 MiB | 453 MiB |
+| 5. Unity（WebGL ビルド） | 287 秒 | 1,465 MiB | 198 MiB | 497 MiB |
+| 7. ZIP 作成 | 2 秒 | 17 MiB | 1,413 MiB | 479 MiB |
+
+WebGL ビルドでは MemAvailable が 198 MiB まで下がり、スワップも使用している。ビルド中は他の処理を実行しないこと。
+
+成果物:
+
+| 項目 | 結果 |
+| --- | --- |
+| BuildReport | Succeeded（ビルド本体 268.1 秒、エラー 0 件、警告 0 件） |
+| WebGL 成果物 | 12.52 MB |
+| ZIP | 4,011,909 bytes、17 ファイル、完全性チェック成功 |
+| ZIP の SHA256 | `9417f5aae8d6c8bca758cfcc0cdac4908bc20988ead22b84a55ff216e76c1601` |
+
+その他の確認結果:
+
+- `SampleHouseBuilder.Run`、`WebGLBuilder.Run` ともに成功し、Unity 6000.3.10f1 での実コンパイルにも成功した
+- WebGL 設定（`PlayerSettings.WebGL`）はビルド後に元の値へ戻っていた
+- 一時ディレクトリ・退避ディレクトリ・一時 ZIP は残っておらず、Blender・Unity Editor の不要なプロセスも残っていなかった
+- VM 交換によりライセンスの再有効化が必要だった。Unity CLI と一時キーリングによる正規の手順で再有効化に成功した
+- 事前確認で、Unity CLI の認証ブローカー（`unity --internal-auth-broker-serve`、RSS 約 23 MiB）が Unity Editor として誤検知され、終了コード 60 で停止した。このときは不要になった認証ブローカーを終了してから実行して成功した。この誤検知は、事前確認で認証ブローカーを判別して許可するよう修正した（「実行中のプロセスの確認」を参照）
+- Unity が初回のビルドで `ProjectSettings.asset` に書き込んだ既定値（6 項目）は、本リポジトリに反映した（「検証状況」を参照）
+
+未検証の事項:
+
+- 認証ブローカーの判定を修正した版のスクリプトによる Muse での再実行（認証ブローカーが実行中の状態での実行を含む）
+- 異常系の Muse での実行（未コミットの変更がある状態、WebGL ビルド中・ZIP 作成中の Ctrl+C、Blender・Unity の失敗、ライセンス無効など）
+- 既存の検証用コピー・成果物がある状態での 2 回目の実行
+- 今回生成した WebGL 成果物（ZIP）の Windows PC での表示確認
 
 ## 実行環境
 
@@ -781,12 +847,13 @@ Unity ライセンス運用などは [docs/environment.md](docs/environment.md) 
 | --- | --- |
 | リポジトリ初期構成 | 完了 |
 | Muse からの git clone / pull | 動作確認済み |
-| Blender | 4.5.17 LTS 導入済み（ヘッドレス実行、bpy によるモデル生成、BLEND・FBX・PNG 出力を検証済み。VM 交換後の動作は未検証） |
+| Blender | 4.5.17 LTS 導入済み（ヘッドレス実行、bpy によるモデル生成、BLEND・FBX・PNG 出力を検証済み。VM 交換後もパイプラインから実行できることを確認） |
 | Blender サンプル（家） | Muse で実行確認済み |
 | Unity | 6000.3.10f1 導入済み（batchmode 実行、Package Manager、WebGL ビルドを検証済み） |
-| Unity ライセンス | Unity Personal 認証済み（VM 交換時は再認証が必要） |
+| Unity ライセンス | Unity Personal 認証済み（VM 交換時は再認証が必要。2026-12-09 の VM 交換後に一時キーリング方式で再有効化済み） |
 | Blender → Unity 連携（FBX） | 検証済み（メッシュ 7 個・マテリアル 5 種類が一致、座標系・スケール正常） |
-| WebGL ビルド・表示 | 検証済み（Windows PC の Chrome で表示を確認） |
-| Unity プロジェクト（リポジトリ） | `unity/` に雛形・`SampleHouseBuilder.cs`・Unity が生成した設定ファイル（`ProjectSettings` 一式、`packages-lock.json`）を反映済み。Muse の検証用コピーでコンパイル・シーン生成（正常系・異常系）を検証済み。WebGL ビルド用の `WebGLBuilder.cs` を作成済み（Unity Editor でのコンパイル・ビルドは未検証） |
+| WebGL ビルド・表示 | 検証済み（テスト用プロジェクトの成果物を Windows PC の Chrome で表示を確認。本リポジトリのプロジェクトのビルドは成功、表示は未確認） |
+| Unity プロジェクト（リポジトリ） | `unity/` に雛形・`SampleHouseBuilder.cs`・Unity が生成した設定ファイル（`ProjectSettings` 一式、`packages-lock.json`）を反映済み。Muse の検証用コピーでコンパイル・シーン生成（正常系・異常系）を検証済み。`WebGLBuilder.cs` による WebGL ビルドを Muse で検証済み（2026-12-09） |
+| 一括実行パイプライン | `scripts/run_pipeline.sh` を Muse で正常系の一気通貫実行に成功（2026-12-09、351 秒）。認証ブローカー判定の修正版での再実行と異常系は未検証 |
 | Unity テスト用プロジェクト（Muse） | `/home/hatch/workspace/tests/cc-muse/` で FBX 連携・WebGL ビルドを検証済み |
 | Git LFS | 未設定 |

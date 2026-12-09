@@ -90,7 +90,7 @@
 | bpy による 3D モデル生成 | 検証済み |
 | Cycles CPU レンダリング | 検証済み |
 | BLEND・FBX・PNG 出力 | 検証済み |
-| VM 交換後の動作 | 未検証 |
+| VM 交換後の動作 | 検証済み（2026-12-09、VM 交換後に `scripts/run_pipeline.sh` から実行して FBX 生成に成功） |
 
 - `bpy` を利用するスクリプトは、システムの `python3`（3.12.3）ではなく Blender 内蔵 Python（3.11.15）で実行されます。
   Python 3.12 以降でのみ使える構文・標準ライブラリは使用しないでください。
@@ -106,7 +106,7 @@
 | インストール先 | `/home/hatch/tools/unity/6000.3.10f1/` |
 | Editor 本体 | `/home/hatch/bin/unity` |
 | 実行ラッパー | `/home/hatch/bin/unity-run`（Muse では必ずこちらを使用） |
-| Unity CLI | 1.3.0（`/home/hatch/bin/unity-cli`） |
+| Unity CLI | 1.3.0（`/home/hatch/bin/unity-cli`。実行ファイルは `/home/hatch/tools/unity-cli/bin/unity`） |
 | 追加モジュール | WebGL Build Support |
 | ライセンス | Unity Personal（認証済み） |
 
@@ -143,7 +143,8 @@ Muse 上で Unity Editor を実行する場合は、`/home/hatch/bin/unity` を�
 | FBX のインポート（Blender 連携） | 検証済み |
 | C# によるモデル配置・カメラ・ライト設定 | 検証済み |
 | シーンの保存・再読み込み | 検証済み |
-| WebGL ビルド・ブラウザ表示 | 検証済み |
+| WebGL ビルド・ブラウザ表示 | 検証済み（テスト用プロジェクト） |
+| 本リポジトリのプロジェクトでの WebGL ビルド | 検証済み（2026-12-09、`scripts/run_pipeline.sh` 経由。ブラウザ表示は未確認） |
 
 ## WebGL ビルド
 
@@ -163,15 +164,20 @@ Muse 上で Unity Editor を実行する場合は、`/home/hatch/bin/unity` を�
 
 ### ビルド実績（サンプルの家）
 
-| 項目 | 結果 |
-| --- | --- |
-| 処理時間 | 約 422 秒 |
-| ピークメモリ | 約 964 MiB（子プロセス込み） |
-| 成果物サイズ | 約 16 MB（ZIP 圧縮後 約 5.2 MB） |
-| BuildReport | Succeeded |
-| 終了コード | 0 |
+| 項目 | 本リポジトリのプロジェクト（2026-12-09、`scripts/run_pipeline.sh`） | テスト用プロジェクト（以前のスモークテスト） |
+| --- | --- | --- |
+| 処理時間 | 287 秒（Unity の起動・終了を含む。BuildReport 上のビルド本体は 268.1 秒） | 約 422 秒 |
+| ピークメモリ（子プロセス込み） | 1,465 MiB | 約 964 MiB |
+| 最小 MemAvailable / 最大スワップ使用量 | 198 MiB / 497 MiB | 未計測 |
+| 成果物サイズ | 12.52 MB（ZIP 4,011,909 bytes、17 ファイル） | 約 16 MB（ZIP 圧縮後 約 5.2 MB） |
+| BuildReport | Succeeded（エラー 0 件、警告 0 件） | Succeeded |
+| 終了コード | 0 | 0 |
+| ブラウザ表示 | 未確認 | Windows PC の Chrome で確認済み |
 
-ピークメモリが通常の available（400〜800 MiB 程度）を上回るため、ビルド中はメモリを監視してください。
+ピークメモリが通常の available（400〜800 MiB 程度）を大きく上回り、MemAvailable が 200 MiB 程度まで下がってスワップも使用します。
+ビルド中は Blender や他の Unity 処理を実行せず、メモリを監視してください（`scripts/run_pipeline.sh` はステップごとに計測します）。
+
+パイプライン全体（Unity 起動確認、Blender、シーン生成、WebGL ビルド、ZIP 作成）の処理時間は 351 秒でした（README の「Muse での検証結果（STEP 7-5）」を参照）。
 
 ### 成果物の確認方法
 
@@ -213,11 +219,14 @@ FBX は Y-up、-Z forward で出力します。
 | 一時キーリング停止後 | Editor がライセンスを認識することを検証済み |
 | VM 交換時 | machine-id が変わり、ライセンスが無効化される（実測済み） |
 | ライセンス無効時 | Editor の終了コードが `198` になる |
+| 再有効化の実績 | 2026-12-09、VM 交換後に一時キーリング方式で再有効化に成功 |
+| 認証ブローカー | 認証後、Unity CLI の認証ブローカー（`/home/hatch/tools/unity-cli/bin/unity`、コマンドライン `unity --internal-auth-broker-serve`、RSS 約 23 MiB）が実行中のまま残ることがある |
 
 - VM 交換後は、正規の手順で再認証してください。
 - 終了コード `198` で終了した場合は、まずライセンスの無効化を疑ってください。
 - ライセンスファイル（`.ulf` など）や認証情報は、絶対に Git 管理しないでください。
 - machine-id の改変や、ライセンス認証を回避する行為は禁止です。
+- `scripts/run_pipeline.sh` は、実行ファイルの実体パスとコマンドラインから認証ブローカーと確認できるプロセスだけを許可し、Unity Editor や判別できない Unity 関連プロセスが実行中の場合は停止します。認証ブローカーを自動で終了することはありません。
 
 ## GitHub 接続
 
