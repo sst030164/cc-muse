@@ -1,0 +1,743 @@
+#!/usr/bin/env bash
+# Blender → Unity（シーン生成）→ Unity（WebGL ビルド）→ ZIP 化を逐次実行するパイプライン（Muse 用）。
+#
+# 使い方:
+#   scripts/run_pipeline.sh [--pull] [--skip-fetch] [-h|--help]
+#
+#   --pull        実行前に git pull --ff-only origin main を行う（既定では行わない）
+#   --skip-fetch  git fetch による最新 main の確認を省略する（ネットワークや SSH 承認ができない場合）
+#
+# 処理順序:
+#   1. 事前確認（実行環境・必要コマンド・同時実行の有無・リポジトリの状態）
+#   2. 検証用コピーの作成（git archive HEAD:unity）と Unity ライセンスの確認
+#   3. Blender による sample_house.fbx の生成（scripts/run_blender_sample.sh）
+#   4. Unity による FBX インポート・シーン生成（SampleHouseBuilder.Run）
+#   5. Unity による WebGL ビルド（WebGLBuilder.Run）
+#   6. WebGL 成果物の検証
+#   7. ZIP ファイルへの圧縮
+#   8. 結果サマリーの出力
+#
+# 終了コード:
+#   0        成功
+#   1〜26    Unity（SampleHouseBuilder / WebGLBuilder）が返した終了コードをそのまま返す
+#   198      Unity のライセンスが無効（正規の再認証が必要）
+#   60       事前確認の失敗（コマンド・ファイルがない、他の Blender/Unity が実行中 など）
+#   61       リポジトリの状態が不正（main でない、未コミットの変更がある、最新の main でない など）
+#   62       検証用コピーの作成に失敗
+#   63       Blender の処理が失敗
+#   64       FBX の検証に失敗
+#   65       WebGL 成果物の検証に失敗
+#   66       ZIP の作成・検証に失敗
+#   2        引数が不正
+#   130/143  SIGINT / SIGTERM による中断
+
+set -Eeuo pipefail
+
+# ============================================================================
+# 設定（環境変数で上書き可能）
+# ============================================================================
+REPO_DIR="${REPO_DIR:-/home/hatch/workspace/repositories/cc-muse}"
+GIT_REMOTE="${GIT_REMOTE:-origin}"
+GIT_BRANCH="${GIT_BRANCH:-main}"
+
+BLENDER_BIN="${BLENDER_BIN:-/home/hatch/bin/blender}"
+UNITY_RUN="${UNITY_RUN:-/home/hatch/bin/unity-run}"
+
+# 検証用コピーは TESTS_ROOT 配下の専用パスに限定する（作り直し時に削除するため）
+TESTS_ROOT="/home/hatch/workspace/tests/cc-muse"
+TEST_PROJECT="${TEST_PROJECT:-${TESTS_ROOT}/unity-repo-test}"
+
+BLENDER_OUTPUT_DIR="${BLENDER_OUTPUT_DIR:-/home/hatch/workspace/output/cc-muse/blender/sample-house}"
+WEBGL_OUTPUT_DIR="${WEBGL_OUTPUT_DIR:-/home/hatch/workspace/output/cc-muse/unity/sample-house-webgl}"
+ZIP_PATH="${ZIP_PATH:-/home/hatch/workspace/output/cc-muse/unity/sample-house-webgl.zip}"
+LOG_ROOT="${LOG_ROOT:-/home/hatch/workspace/logs/cc-muse}"
+
+FBX_NAME="sample_house.fbx"
+FETCH_TIMEOUT_SEC=120
+MEM_WARN_MIB=600          # 実行前の MemAvailable がこれを下回ると警告（処理は継続）
+MONITOR_INTERVAL_SEC=1
+KILL_GRACE_SEC=15         # 中断時、SIGTERM から SIGKILL までの猶予
+
+# ============================================================================
+# 終了コード
+# ============================================================================
+EXIT_ARGS=2
+EXIT_LICENSE=198
+EXIT_PRECHECK=60
+EXIT_GIT=61
+EXIT_COPY=62
+EXIT_BLENDER=63
+EXIT_FBX=64
+EXIT_WEBGL_VERIFY=65
+EXIT_ZIP=66
+
+# ============================================================================
+# 状態
+# ============================================================================
+DO_PULL=0
+DO_FETCH=1
+RUN_ID="$(date +%Y%m%d_%H%M%S)_$$"
+RUN_LOG_DIR="${LOG_ROOT}/pipeline/${RUN_ID}"
+PIPELINE_LOG="${RUN_LOG_DIR}/pipeline.log"
+SUMMARY_FILE="${RUN_LOG_DIR}/summary.txt"
+PIPELINE_START="$(date +%s)"
+
+CURRENT_STEP="初期化"
+CHILD_PID=""              # 監視中の子プロセス（setsid で独立したプロセスグループのリーダー）
+GIT_SHA="(未取得)"
+SUMMARY_ROWS=()           # "ステップ|結果|終了コード|処理時間|ピークメモリ|最小 MemAvailable|最大スワップ使用量"
+SUMMARY_NOTES=()
+FINISHED=0
+WEBGL_STEP_START=0
+
+# 直近の run_monitored の計測結果
+LAST_STATUS=0
+LAST_DURATION=0
+LAST_PEAK_KIB=0
+LAST_MIN_AVAIL_KIB=0
+LAST_MAX_SWAP_KIB=0
+
+# ============================================================================
+# ログ
+# ============================================================================
+ts() { date '+%Y-%m-%d %H:%M:%S'; }
+
+log() {
+    local line
+    line="[$(ts)] [run_pipeline] $*"
+    printf '%s\n' "${line}"
+    if [[ -d "${RUN_LOG_DIR}" ]]; then printf '%s\n' "${line}" >>"${PIPELINE_LOG}"; fi
+}
+
+warn() { log "WARNING: $*"; }
+
+err() {
+    local line
+    line="[$(ts)] [run_pipeline] ERROR: $*"
+    printf '%s\n' "${line}" >&2
+    if [[ -d "${RUN_LOG_DIR}" ]]; then printf '%s\n' "${line}" >>"${PIPELINE_LOG}"; fi
+}
+
+section() { log "========== $* =========="; }
+
+usage() { sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+
+# ============================================================================
+# 失敗・中断時の処理
+# ============================================================================
+
+# 失敗を記録して終了する（後続の処理は実行しない）
+fail() {
+    local code="$1"; shift
+    err "$*"
+    err "失敗したステップ: ${CURRENT_STEP}（終了コード ${code}）"
+    err "ログ: ${RUN_LOG_DIR}"
+    exit "${code}"
+}
+
+# 子プロセスのプロセスグループを停止する（バックグラウンドプロセスを残さない）
+stop_child() {
+    local pid="${CHILD_PID}"
+    [[ -n "${pid}" ]] || return 0
+    if kill -0 "${pid}" 2>/dev/null; then
+        warn "実行中の子プロセス（PID ${pid} のプロセスグループ）を停止します"
+        kill -TERM -- "-${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null || true
+        local waited=0
+        while kill -0 "${pid}" 2>/dev/null && (( waited < KILL_GRACE_SEC )); do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        if kill -0 "${pid}" 2>/dev/null; then
+            warn "SIGTERM で停止しなかったため SIGKILL を送ります"
+            kill -KILL -- "-${pid}" 2>/dev/null || kill -KILL "${pid}" 2>/dev/null || true
+        fi
+        wait "${pid}" 2>/dev/null || true
+    fi
+    CHILD_PID=""
+}
+
+on_signal() {
+    local signal="$1" code="$2"
+    trap - INT TERM
+    err "${signal} を受信したため中断します（実行中のステップ: ${CURRENT_STEP}）"
+    stop_child
+    add_row "${CURRENT_STEP}" "中断" "${code}" no-metrics
+    exit "${code}"
+}
+
+on_err() {
+    local status="$1" line="$2" command="$3"
+    err "想定外のエラー: ${BASH_SOURCE[1]:-run_pipeline.sh}:${line}: '${command}'（終了コード ${status}）"
+}
+
+on_exit() {
+    local status="$?"
+    trap - ERR
+    set +e
+    stop_child
+    if (( FINISHED == 0 )); then
+        add_note "パイプラインは完了していません（終了コード ${status}、ステップ: ${CURRENT_STEP}）"
+        print_summary "${status}"
+    fi
+    exit "${status}"
+}
+
+trap 'on_err "$?" "${LINENO}" "${BASH_COMMAND}"' ERR
+trap 'on_signal SIGINT 130' INT
+trap 'on_signal SIGTERM 143' TERM
+trap on_exit EXIT
+
+# ============================================================================
+# メモリ・時間の計測
+# ============================================================================
+
+meminfo_kib() {
+    # $1: MemAvailable / SwapTotal / SwapFree など
+    awk -v key="$1:" '$1 == key {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0
+}
+
+swap_used_kib() {
+    local total free
+    total="$(meminfo_kib SwapTotal)"; free="$(meminfo_kib SwapFree)"
+    echo $(( ${total:-0} - ${free:-0} ))
+}
+
+# 指定 PID とその子孫プロセスの RSS 合計（KiB）。取得できない場合は 0（監視の失敗で本体を止めない）
+tree_rss_kib() {
+    ps -e -o pid=,ppid=,rss= 2>/dev/null | awk -v root="$1" '
+        { ppid[$1] = $2; rss[$1] = $3 }
+        END {
+            total = 0
+            for (p in ppid) {
+                q = p; depth = 0
+                while (q != "" && q != 0 && depth < 64) {
+                    if (q == root) { total += rss[p]; break }
+                    q = ppid[q]; depth++
+                }
+            }
+            print total + 0
+        }' 2>/dev/null || echo 0
+}
+
+fmt_mib() { awk -v k="${1:-0}" 'BEGIN { printf "%.0f MiB", k / 1024 }'; }
+
+show_memory() {
+    log "メモリ状況（$1）:"
+    if command -v free >/dev/null 2>&1; then
+        free -h | sed 's/^/    /' | tee -a "${PIPELINE_LOG}"
+    fi
+    local avail
+    avail="$(meminfo_kib MemAvailable)"
+    log "MemAvailable: $(fmt_mib "${avail}")、スワップ使用量: $(fmt_mib "$(swap_used_kib)")"
+    if (( ${avail:-0} / 1024 < MEM_WARN_MIB )); then
+        warn "空きメモリが ${MEM_WARN_MIB} MiB 未満です。他のプロセスを停止してから実行することを推奨します（処理は継続します）"
+    fi
+}
+
+# コマンドを独立したプロセスグループで実行し、終了まで子孫プロセス込みのメモリを監視する。
+# 結果は LAST_* に格納する。コマンドの終了コードはそのまま LAST_STATUS に入れる（このスクリプトは止めない）。
+#   $1: 標準出力・標準エラーの保存先
+#   $2...: コマンド
+run_monitored() {
+    local out_file="$1"; shift
+    local start peak=0 min_avail max_swap rss avail swap
+    start="$(date +%s)"
+    min_avail="$(meminfo_kib MemAvailable)"
+    max_swap="$(swap_used_kib)"
+
+    # setsid: 独立したプロセスグループで実行し、中断時にグループごと停止できるようにする
+    # 9>&-  : パイプラインのロック用ファイル記述子を子プロセスに引き継がない
+    setsid -w "$@" >"${out_file}" 2>&1 </dev/null 9>&- &
+    CHILD_PID=$!
+
+    while kill -0 "${CHILD_PID}" 2>/dev/null; do
+        rss="$(tree_rss_kib "${CHILD_PID}")" || rss=0
+        avail="$(meminfo_kib MemAvailable)" || avail="${min_avail}"
+        swap="$(swap_used_kib)" || swap="${max_swap}"
+        (( ${rss:-0} > peak )) && peak="${rss}"
+        (( ${avail:-0} > 0 && ${avail:-0} < min_avail )) && min_avail="${avail}"
+        (( ${swap:-0} > max_swap )) && max_swap="${swap}"
+        sleep "${MONITOR_INTERVAL_SEC}"
+    done
+
+    LAST_STATUS=0
+    wait "${CHILD_PID}" || LAST_STATUS=$?
+    CHILD_PID=""
+    LAST_DURATION=$(( $(date +%s) - start ))
+    LAST_PEAK_KIB="${peak}"
+    LAST_MIN_AVAIL_KIB="${min_avail}"
+    LAST_MAX_SWAP_KIB="${max_swap}"
+    log "終了コード ${LAST_STATUS}、処理時間 ${LAST_DURATION} 秒、ピークメモリ（子プロセス込み、${MONITOR_INTERVAL_SEC} 秒間隔のサンプリング）$(fmt_mib "${peak}")、最小 MemAvailable $(fmt_mib "${min_avail}")、最大スワップ使用量 $(fmt_mib "${max_swap}")"
+}
+
+# ============================================================================
+# サマリー
+# ============================================================================
+
+add_row() {
+    # $1: ステップ名 $2: 結果 $3: 終了コード（計測値は LAST_* を使う。$4 を no-metrics にすると計測値なし）
+    if [[ "${4:-}" == "no-metrics" ]]; then
+        SUMMARY_ROWS+=("$1|$2|$3|-|-|-|-")
+    else
+        SUMMARY_ROWS+=("$1|$2|$3|${LAST_DURATION} 秒|$(fmt_mib "${LAST_PEAK_KIB}")|$(fmt_mib "${LAST_MIN_AVAIL_KIB}")|$(fmt_mib "${LAST_MAX_SWAP_KIB}")")
+    fi
+}
+
+add_note() { SUMMARY_NOTES+=("$*"); }
+
+print_summary() {
+    local status="$1" row
+    {
+        echo "==================== パイプライン結果サマリー ===================="
+        echo "結果           : $([[ "${status}" == 0 ]] && echo 成功 || echo "失敗（終了コード ${status}）")"
+        echo "実行 ID        : ${RUN_ID}"
+        echo "コミット       : ${GIT_SHA}"
+        echo "全体の処理時間 : $(( $(date +%s) - PIPELINE_START )) 秒"
+        echo
+        # 列: ステップ | 結果 | 終了コード | 処理時間 | ピークメモリ（子プロセス込み） | 最小 MemAvailable | 最大スワップ使用量
+        echo "ステップ | 結果 | 終了コード | 処理時間 | ピークメモリ（子プロセス込み） | 最小 MemAvailable | 最大スワップ使用量"
+        for row in "${SUMMARY_ROWS[@]+"${SUMMARY_ROWS[@]}"}"; do
+            echo "${row//|/ | }"
+        done
+        echo
+        for row in "${SUMMARY_NOTES[@]+"${SUMMARY_NOTES[@]}"}"; do
+            echo "- ${row}"
+        done
+        echo
+        echo "ログ           : ${RUN_LOG_DIR}"
+        echo "=================================================================="
+    } | tee "${SUMMARY_FILE}" 2>/dev/null || true
+    if [[ -f "${SUMMARY_FILE}" ]]; then cat "${SUMMARY_FILE}" >>"${PIPELINE_LOG}" 2>/dev/null || true; fi
+}
+
+# ============================================================================
+# Unity
+# ============================================================================
+
+# Unity の終了コードとログからライセンス無効を検知した場合は再認証を案内して停止する
+check_unity_license() {
+    local status="$1" log_file="$2"
+    local license_error=0
+    if (( status == EXIT_LICENSE )); then
+        license_error=1
+    elif [[ -f "${log_file}" ]] && grep -qiE 'no valid unity (editor )?licen[cs]e|licen[cs]e (is )?(not active|invalid|expired|activation failed)|failed to (activate|validate) licen[cs]e' "${log_file}"; then
+        license_error=1
+    fi
+
+    if (( license_error == 1 )); then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_LICENSE}"
+        add_note "Unity のライセンスが無効です。VM 交換などで machine-id が変わった可能性があります"
+        err "Unity のライセンスが無効です（Unity の終了コード ${status}）。"
+        err "Unity CLI による正規の手順で再認証してから、再度実行してください（ブラウザでのユーザー操作が必要）。"
+        err "このスクリプトは再認証を行いません。machine-id の変更やライセンス認証の回避は行わないでください。"
+        fail "${EXIT_LICENSE}" "Unity のライセンス確認に失敗しました。ログ: ${log_file}"
+    fi
+}
+
+# unity-run を逐次実行する。終了コードは LAST_STATUS に入る
+#   $1: ログ名 $2...: 追加の引数
+run_unity() {
+    local name="$1"; shift
+    local log_file="${RUN_LOG_DIR}/unity_${name}.log"
+    local out_file="${RUN_LOG_DIR}/unity_${name}.stdout.log"
+    log "Unity を実行します: ${name}（ログ: ${log_file}）"
+    run_monitored "${out_file}" "${UNITY_RUN}" \
+        -batchmode -nographics -quit \
+        -projectPath "${TEST_PROJECT}" \
+        -logFile "${log_file}" \
+        "$@"
+    check_unity_license "${LAST_STATUS}" "${log_file}"
+}
+
+show_unity_log_lines() {
+    # $1: ログファイル $2: 接頭辞（[SampleHouseBuilder] など）
+    if [[ -f "$1" ]]; then
+        grep -F "$2" "$1" | tail -n 40 | sed 's/^/    /' | tee -a "${PIPELINE_LOG}" || true
+    fi
+}
+
+# ============================================================================
+# 1. 事前確認（リポジトリの状態を含む）
+# ============================================================================
+step_precheck() {
+    CURRENT_STEP="1. 事前確認"
+    section "${CURRENT_STEP}"
+
+    local cmd missing=()
+    for cmd in git tar python3 sha256sum setsid flock ps awk grep sed stat timeout free; do
+        command -v "${cmd}" >/dev/null 2>&1 || missing+=("${cmd}")
+    done
+    if (( ${#missing[@]} > 0 )); then
+        fail "${EXIT_PRECHECK}" "必要なコマンドがありません: ${missing[*]}"
+    fi
+
+    [[ -x "${UNITY_RUN}" ]] || fail "${EXIT_PRECHECK}" "unity-run が見つからないか実行できません: ${UNITY_RUN}"
+    [[ -x "${BLENDER_BIN}" ]] || fail "${EXIT_PRECHECK}" "Blender が見つからないか実行できません: ${BLENDER_BIN}"
+    [[ -d "${REPO_DIR}/.git" ]] || fail "${EXIT_PRECHECK}" "リポジトリが見つかりません: ${REPO_DIR}"
+    [[ -f "${REPO_DIR}/scripts/run_blender_sample.sh" ]] || fail "${EXIT_PRECHECK}" "scripts/run_blender_sample.sh が見つかりません"
+    log "unity-run    : ${UNITY_RUN}"
+    log "Blender      : ${BLENDER_BIN} -> $(readlink -f "${BLENDER_BIN}")"
+    log "リポジトリ   : ${REPO_DIR}"
+
+    # パイプラインの多重起動を防ぐ（ロックはスクリプト終了時に自動で解放される）
+    mkdir -p "${LOG_ROOT}/pipeline"
+    exec 9>"${LOG_ROOT}/pipeline/.run_pipeline.lock"
+    flock -n 9 || fail "${EXIT_PRECHECK}" "別の run_pipeline.sh が実行中です"
+
+    # Blender・Unity が他で実行中なら開始しない（並列実行を避ける）
+    local running
+    running="$(ps -e -o pid=,comm= | awk '$2 ~ /^(blender|Unity|unity)$/ {print $1 " " $2}' || true)"
+    if [[ -n "${running}" ]]; then
+        fail "${EXIT_PRECHECK}" "Blender または Unity が実行中です。終了してから実行してください: $(echo "${running}" | tr '\n' ' ')"
+    fi
+
+    check_repository
+
+    show_memory "開始時"
+    add_row "${CURRENT_STEP}" "成功" 0 no-metrics
+}
+
+# ============================================================================
+# 2. 検証用コピーの作成とライセンス確認
+# ============================================================================
+check_repository() {
+    local branch status
+    branch="$(git -C "${REPO_DIR}" rev-parse --abbrev-ref HEAD)"
+    [[ "${branch}" == "${GIT_BRANCH}" ]] || fail "${EXIT_GIT}" "リポジトリが ${GIT_BRANCH} ブランチではありません（現在: ${branch}）"
+
+    status="$(git -C "${REPO_DIR}" status --porcelain)"
+    if [[ -n "${status}" ]]; then
+        printf '%s\n' "${status}" | sed 's/^/    /' | tee -a "${PIPELINE_LOG}"
+        fail "${EXIT_GIT}" "リポジトリの作業ツリーがクリーンではありません（git status を確認してください）"
+    fi
+
+    if (( DO_PULL == 1 )); then
+        log "git pull --ff-only ${GIT_REMOTE} ${GIT_BRANCH} を実行します"
+        timeout "${FETCH_TIMEOUT_SEC}" git -C "${REPO_DIR}" pull --ff-only "${GIT_REMOTE}" "${GIT_BRANCH}" \
+            || fail "${EXIT_GIT}" "git pull に失敗しました"
+    fi
+
+    if (( DO_FETCH == 1 )); then
+        log "最新の ${GIT_REMOTE}/${GIT_BRANCH} を確認します（git fetch、最大 ${FETCH_TIMEOUT_SEC} 秒）"
+        timeout "${FETCH_TIMEOUT_SEC}" git -C "${REPO_DIR}" fetch --quiet "${GIT_REMOTE}" "${GIT_BRANCH}" \
+            || fail "${EXIT_GIT}" "git fetch に失敗しました（SSH の承認が必要な場合があります。確認を省略する場合は --skip-fetch）"
+        local head remote
+        head="$(git -C "${REPO_DIR}" rev-parse HEAD)"
+        remote="$(git -C "${REPO_DIR}" rev-parse "${GIT_REMOTE}/${GIT_BRANCH}")"
+        if [[ "${head}" != "${remote}" ]]; then
+            fail "${EXIT_GIT}" "ローカルの ${GIT_BRANCH}（${head:0:7}）が ${GIT_REMOTE}/${GIT_BRANCH}（${remote:0:7}）と一致しません。git pull --ff-only するか --pull を指定してください"
+        fi
+        log "ローカルの ${GIT_BRANCH} は ${GIT_REMOTE}/${GIT_BRANCH} と一致しています"
+    else
+        warn "--skip-fetch のため、最新の ${GIT_BRANCH} であるかは確認していません"
+        add_note "最新の ${GIT_BRANCH} であるかは確認していません（--skip-fetch）"
+    fi
+
+    GIT_SHA="$(git -C "${REPO_DIR}" rev-parse HEAD)"
+    log "使用するコミット: ${GIT_SHA}（$(git -C "${REPO_DIR}" log -1 --format=%s)）"
+}
+
+# 作り直してよい検証用コピーのパスかを確認する
+check_test_project_path() {
+    local resolved
+    resolved="$(realpath -m "${TEST_PROJECT}")"
+    case "${resolved}" in
+        "${TESTS_ROOT}"/?*) ;;
+        *) fail "${EXIT_COPY}" "検証用コピーは ${TESTS_ROOT}/ 配下の専用ディレクトリにしてください: ${TEST_PROJECT}" ;;
+    esac
+    [[ "${resolved}" != "${TESTS_ROOT}" ]] || fail "${EXIT_COPY}" "検証用コピーに ${TESTS_ROOT} 自体は指定できません"
+    [[ ! -L "${TEST_PROJECT}" ]] || fail "${EXIT_COPY}" "検証用コピーのパスがシンボリックリンクです: ${TEST_PROJECT}"
+    if [[ -e "${TEST_PROJECT}" && ! -d "${TEST_PROJECT}" ]]; then
+        fail "${EXIT_COPY}" "検証用コピーのパスにファイルがあります: ${TEST_PROJECT}"
+    fi
+    # 既存ディレクトリは、Unity プロジェクトの検証用コピー（または空）である場合だけ削除する
+    if [[ -d "${TEST_PROJECT}" ]] && [[ -n "$(ls -A "${TEST_PROJECT}")" ]] \
+        && [[ ! -f "${TEST_PROJECT}/ProjectSettings/ProjectVersion.txt" ]]; then
+        fail "${EXIT_COPY}" "既存のディレクトリが Unity プロジェクトの検証用コピーに見えないため削除しません: ${TEST_PROJECT}"
+    fi
+    TEST_PROJECT="${resolved}"
+}
+
+step_copy() {
+    CURRENT_STEP="2. 検証用コピーの作成"
+    section "${CURRENT_STEP}"
+
+    check_test_project_path
+
+    if [[ -d "${TEST_PROJECT}" ]]; then
+        log "既存の検証用コピーを削除します: ${TEST_PROJECT}"
+        rm -rf -- "${TEST_PROJECT}" || fail "${EXIT_COPY}" "既存の検証用コピーを削除できません: ${TEST_PROJECT}"
+    fi
+    mkdir -p "${TEST_PROJECT}"
+
+    # Git 管理対象のファイルだけを取り出す（Library・Temp などのキャッシュや生成資産は含まれない）
+    git -C "${REPO_DIR}" archive --format=tar "${GIT_SHA}:unity" | tar -x -C "${TEST_PROJECT}" \
+        || fail "${EXIT_COPY}" "git archive による検証用コピーの作成に失敗しました"
+    [[ -f "${TEST_PROJECT}/ProjectSettings/ProjectVersion.txt" ]] \
+        || fail "${EXIT_COPY}" "検証用コピーに ProjectSettings/ProjectVersion.txt がありません"
+    log "検証用コピーを作成しました: ${TEST_PROJECT}（$(find "${TEST_PROJECT}" -type f | wc -l) ファイル、コミット ${GIT_SHA:0:7}）"
+    add_row "${CURRENT_STEP}" "成功" 0 no-metrics
+
+    # ライセンス確認: Unity を検証用コピーで起動して終了する（プロジェクトの初期化も兼ねる）
+    CURRENT_STEP="2b. Unity 起動・ライセンス確認"
+    section "${CURRENT_STEP}"
+    show_memory "Unity 起動前"
+    run_unity license_check
+    if (( LAST_STATUS != 0 )); then
+        add_row "${CURRENT_STEP}" "失敗" "${LAST_STATUS}"
+        fail "${LAST_STATUS}" "Unity の起動に失敗しました。ログ: ${RUN_LOG_DIR}/unity_license_check.log"
+    fi
+    add_row "${CURRENT_STEP}" "成功" 0
+}
+
+# ============================================================================
+# 3. Blender
+# ============================================================================
+step_blender() {
+    CURRENT_STEP="3. Blender（FBX 生成）"
+    section "${CURRENT_STEP}"
+    show_memory "Blender 実行前"
+
+    local fbx="${BLENDER_OUTPUT_DIR}/${FBX_NAME}" start
+    start="$(date +%s)"
+    log "scripts/run_blender_sample.sh を実行します（出力先: ${BLENDER_OUTPUT_DIR}）"
+    run_monitored "${RUN_LOG_DIR}/blender.stdout.log" \
+        "${REPO_DIR}/scripts/run_blender_sample.sh" \
+        --output-dir "${BLENDER_OUTPUT_DIR}" \
+        --log-dir "${RUN_LOG_DIR}/blender" \
+        --blender "${BLENDER_BIN}"
+
+    if (( LAST_STATUS != 0 )); then
+        tail -n 20 "${RUN_LOG_DIR}/blender.stdout.log" | sed 's/^/    /' | tee -a "${PIPELINE_LOG}" || true
+        add_row "${CURRENT_STEP}" "失敗" "${LAST_STATUS}"
+        fail "${EXIT_BLENDER}" "Blender の処理が失敗しました（run_blender_sample.sh の終了コード ${LAST_STATUS}）。ログ: ${RUN_LOG_DIR}/blender.stdout.log"
+    fi
+
+    # FBX の検証（存在・サイズ・今回の実行で更新されたこと）
+    if [[ ! -f "${fbx}" ]]; then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_FBX}"
+        fail "${EXIT_FBX}" "FBX が見つかりません: ${fbx}"
+    fi
+    local size mtime
+    size="$(stat -c %s "${fbx}")"; mtime="$(stat -c %Y "${fbx}")"
+    if (( size == 0 )); then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_FBX}"
+        fail "${EXIT_FBX}" "FBX のサイズが 0 バイトです: ${fbx}"
+    fi
+    if (( mtime < start )); then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_FBX}"
+        fail "${EXIT_FBX}" "FBX が今回の実行で更新されていません: ${fbx}"
+    fi
+    log "FBX: ${fbx}（${size} bytes）"
+    add_row "${CURRENT_STEP}" "成功" 0
+}
+
+# ============================================================================
+# 4. Unity シーン生成
+# ============================================================================
+step_scene() {
+    CURRENT_STEP="4. Unity（シーン生成）"
+    section "${CURRENT_STEP}"
+    show_memory "Unity 実行前"
+
+    run_unity scene \
+        -executeMethod SampleHouseBuilder.Run \
+        -sampleHouseFbx "${BLENDER_OUTPUT_DIR}/${FBX_NAME}"
+    show_unity_log_lines "${RUN_LOG_DIR}/unity_scene.log" "[SampleHouseBuilder]"
+
+    if (( LAST_STATUS != 0 )); then
+        add_row "${CURRENT_STEP}" "失敗" "${LAST_STATUS}"
+        fail "${LAST_STATUS}" "SampleHouseBuilder.Run が失敗しました。ログ: ${RUN_LOG_DIR}/unity_scene.log"
+    fi
+    add_row "${CURRENT_STEP}" "成功" 0
+}
+
+# ============================================================================
+# 5. Unity WebGL ビルド
+# ============================================================================
+step_webgl() {
+    CURRENT_STEP="5. Unity（WebGL ビルド）"
+    section "${CURRENT_STEP}"
+    show_memory "WebGL ビルド前"
+    WEBGL_STEP_START="$(date +%s)"
+
+    # 既存の正常な成果物は WebGLBuilder が保護する（一時ディレクトリにビルドし、成功時のみ入れ替える）
+    run_unity webgl \
+        -buildTarget WebGL \
+        -executeMethod WebGLBuilder.Run \
+        -webglOutput "${WEBGL_OUTPUT_DIR}"
+    show_unity_log_lines "${RUN_LOG_DIR}/unity_webgl.log" "[WebGLBuilder]"
+
+    if (( LAST_STATUS != 0 )); then
+        add_row "${CURRENT_STEP}" "失敗" "${LAST_STATUS}"
+        fail "${LAST_STATUS}" "WebGLBuilder.Run が失敗しました。ログ: ${RUN_LOG_DIR}/unity_webgl.log"
+    fi
+    add_row "${CURRENT_STEP}" "成功" 0
+}
+
+# ============================================================================
+# 6. WebGL 成果物の検証
+# ============================================================================
+step_verify_webgl() {
+    CURRENT_STEP="6. WebGL 成果物の検証"
+    section "${CURRENT_STEP}"
+
+    local name file path problems=0
+    name="$(basename "${WEBGL_OUTPUT_DIR}")"
+    for file in index.html "Build/${name}.loader.js" "Build/${name}.framework.js" "Build/${name}.data" "Build/${name}.wasm"; do
+        path="${WEBGL_OUTPUT_DIR}/${file}"
+        if [[ ! -s "${path}" ]]; then
+            err "  ${file}: 存在しないか空です"
+            problems=$((problems + 1))
+        else
+            log "  ${file}: $(stat -c %s "${path}") bytes"
+        fi
+    done
+
+    if [[ -f "${WEBGL_OUTPUT_DIR}/index.html" ]]; then
+        if (( $(stat -c %Y "${WEBGL_OUTPUT_DIR}/index.html") < WEBGL_STEP_START )); then
+            err "  index.html が今回のビルドで更新されていません"
+            problems=$((problems + 1))
+        fi
+        if ! grep -qF "${name}.loader.js" "${WEBGL_OUTPUT_DIR}/index.html"; then
+            err "  index.html が Build/${name}.loader.js を参照していません"
+            problems=$((problems + 1))
+        fi
+    fi
+
+    # 圧縮 Disabled でビルドしているため、圧縮済みファイルがあれば設定が反映されていない
+    if find "${WEBGL_OUTPUT_DIR}/Build" -type f \( -name '*.gz' -o -name '*.br' -o -name '*.unityweb' \) 2>/dev/null | grep -q .; then
+        err "  圧縮済みファイル（.gz / .br / .unityweb）があります。圧縮 Disabled の設定が反映されていない可能性があります"
+        problems=$((problems + 1))
+    fi
+
+    if (( problems > 0 )); then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_WEBGL_VERIFY}" no-metrics
+        fail "${EXIT_WEBGL_VERIFY}" "WebGL 成果物の検証に失敗しました（${problems} 件）: ${WEBGL_OUTPUT_DIR}"
+    fi
+    log "WebGL 成果物: ${WEBGL_OUTPUT_DIR}（合計 $(du -sb "${WEBGL_OUTPUT_DIR}" | awk '{print $1}') bytes）"
+    add_row "${CURRENT_STEP}" "成功" 0 no-metrics
+}
+
+# ============================================================================
+# 7. ZIP
+# ============================================================================
+step_zip() {
+    CURRENT_STEP="7. ZIP 作成"
+    section "${CURRENT_STEP}"
+
+    local zip_dir zip_tmp
+    zip_dir="$(dirname "${ZIP_PATH}")"
+    zip_tmp="${zip_dir}/.$(basename "${ZIP_PATH}").tmp"
+    mkdir -p "${zip_dir}"
+    rm -f -- "${zip_tmp}"
+
+    # 一時ファイルに作成・検証してから置き換える（失敗時に既存の ZIP を壊さない）
+    # 成果物フォルダごと格納する（展開すると <フォルダ名>/index.html になる）。
+    # シンボリックリンク、ライセンス・認証情報・ログに該当するファイルは含めない。
+    if ! python3 -I - "${WEBGL_OUTPUT_DIR}" "${zip_tmp}" >>"${PIPELINE_LOG}" 2>&1 <<'PY'
+import fnmatch, os, sys, zipfile
+
+src, dst = sys.argv[1], sys.argv[2]
+root_name = os.path.basename(os.path.normpath(src))
+excluded_patterns = ["*.ulf", "*.alf", "*.log", ".env", ".env.*", "*.pem", "*.key",
+                     "id_rsa*", "id_ed25519*", "credentials*", "secrets*"]
+added, skipped = 0, []
+with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for dirpath, dirnames, filenames in os.walk(src):
+        dirnames.sort()
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, src)
+            if os.path.islink(full) or any(fnmatch.fnmatch(name.lower(), p) for p in excluded_patterns):
+                skipped.append(rel)
+                continue
+            zf.write(full, os.path.join(root_name, rel))
+            added += 1
+print(f"zip: added {added} files, skipped {len(skipped)}: {skipped}")
+with zipfile.ZipFile(dst) as zf:
+    bad = zf.testzip()
+    if bad is not None:
+        sys.exit(f"zip: CRC error in {bad}")
+    if f"{root_name}/index.html" not in zf.namelist():
+        sys.exit(f"zip: {root_name}/index.html not found")
+print("zip: integrity OK")
+PY
+    then
+        rm -f -- "${zip_tmp}"
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_ZIP}" no-metrics
+        fail "${EXIT_ZIP}" "ZIP の作成または検証に失敗しました（詳細: ${PIPELINE_LOG}）"
+    fi
+    grep '^zip:' "${PIPELINE_LOG}" | tail -n 2 | sed 's/^/    /' || true
+
+    mv -f -- "${zip_tmp}" "${ZIP_PATH}" || fail "${EXIT_ZIP}" "ZIP を配置できません: ${ZIP_PATH}"
+
+    local size sha
+    size="$(stat -c %s "${ZIP_PATH}")"
+    sha="$(sha256sum "${ZIP_PATH}" | awk '{print $1}')"
+    log "ZIP: ${ZIP_PATH}"
+    log "  サイズ : ${size} bytes"
+    log "  SHA256 : ${sha}"
+    add_note "ZIP: ${ZIP_PATH}（${size} bytes、SHA256 ${sha}）"
+    add_row "${CURRENT_STEP}" "成功" 0 no-metrics
+}
+
+# ============================================================================
+# Unity が生成・変更した設定ファイルの確認（失敗扱いにはしない）
+# ============================================================================
+report_settings_diff() {
+    local out="${RUN_LOG_DIR}/unity_settings_diff.txt" f changed=0 added
+    {
+        echo "# 検証用コピーで Unity が変更したファイル（コミット ${GIT_SHA}）"
+        while IFS= read -r f; do
+            if ! git -C "${REPO_DIR}" show "${GIT_SHA}:unity/${f}" | cmp -s - "${TEST_PROJECT}/${f}"; then
+                echo "changed: ${f}"
+                changed=$((changed + 1))
+            fi
+        done < <(git -C "${REPO_DIR}" ls-tree -r --name-only "${GIT_SHA}:unity" | grep -E '^(ProjectSettings|Packages)/')
+        echo "# リポジトリにないファイル（キャッシュ類と生成資産を除く）"
+        diff <(git -C "${REPO_DIR}" ls-tree -r --name-only "${GIT_SHA}:unity" | sort) \
+             <(cd "${TEST_PROJECT}" && find . -type f \
+                 -not -path './Library/*' -not -path './Temp/*' -not -path './Logs/*' \
+                 -not -path './UserSettings/*' -not -path './obj/*' \
+                 -not -path './Assets/Models/*.fbx' -not -path './Assets/Models/*.fbx.meta' \
+                 -not -path './Assets/Scenes/SampleHouse.unity' -not -path './Assets/Scenes/SampleHouse.unity.meta' \
+                 | sed 's#^\./##' | sort) | grep '^>' | sed 's/^> /added: /' || true
+    } >"${out}" 2>&1 || true
+    added="$(grep -c '^added:' "${out}" 2>/dev/null || true)"
+    changed="$(grep -c '^changed:' "${out}" 2>/dev/null || true)"
+    add_note "Unity による設定ファイルの差分: 変更 ${changed:-0} 件、追加 ${added:-0} 件（${out}）"
+}
+
+# ============================================================================
+# メイン
+# ============================================================================
+main() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --pull) DO_PULL=1; shift ;;
+            --skip-fetch) DO_FETCH=0; shift ;;
+            -h|--help) usage; FINISHED=1; exit 0 ;;
+            *) printf '不明な引数: %s\n' "$1" >&2; usage >&2; FINISHED=1; exit "${EXIT_ARGS}" ;;
+        esac
+    done
+
+    mkdir -p "${RUN_LOG_DIR}"
+    log "パイプラインを開始します（実行 ID ${RUN_ID}、ログ ${RUN_LOG_DIR}）"
+
+    step_precheck
+    step_copy
+    step_blender
+    step_scene
+    step_webgl
+    step_verify_webgl
+    step_zip
+    report_settings_diff
+
+    CURRENT_STEP="8. 結果サマリー"
+    FINISHED=1
+    print_summary 0
+    log "パイプラインが正常に完了しました"
+}
+
+main "$@"

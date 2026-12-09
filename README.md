@@ -26,7 +26,8 @@ GUI に依存しないヘッドレス・バッチ実行で構築することを�
 │   └── models/         # Blender モデル関連ファイル
 ├── unity/              # Unity プロジェクト（詳細は「Unity プロジェクト」を参照）
 ├── scripts/            # 環境構築・実行用の Bash スクリプト
-│   └── run_blender_sample.sh       # サンプルの実行スクリプト
+│   ├── run_blender_sample.sh       # サンプルの実行スクリプト
+│   └── run_pipeline.sh             # Blender → Unity → WebGL → ZIP の一括実行
 ├── docs/
 │   └── environment.md  # Muse 実行環境情報
 ├── .gitattributes
@@ -573,6 +574,141 @@ Unity 設定ファイルの Git 管理:
 未検証事項:
 
 - 本リポジトリの Unity プロジェクト（`unity/`）による WebGL ビルドは未検証。以前に Muse のテスト用プロジェクト（リポジトリ外のスモークテスト用プロジェクト）で WebGL ビルドに成功した実績とは区別すること
+
+## 一括実行パイプライン（scripts/run_pipeline.sh）
+
+### 目的
+
+Muse 上で、Blender による FBX 生成から Unity の WebGL ビルド、ZIP 化までを 1 コマンドで逐次実行する。各ステップの終了コード・処理時間・メモリ使用量を記録し、失敗時はどのステップで止まったかとログの場所を示して停止する。
+
+> **注意:** このスクリプトは Muse での実行検証をまだ行っていない（Claude Code 上で、Blender・Unity を模したスタブによる動作確認のみ実施）。検証手順は「STEP 7-5 で確認する項目」を参照。
+
+### 前提条件
+
+- Muse 上で実行する（Blender `/home/hatch/bin/blender`、Unity は必ず `/home/hatch/bin/unity-run` 経由）
+- Unity のライセンスが有効であること（無効な場合は後述の手順で再認証してから実行する）
+- リポジトリ `/home/hatch/workspace/repositories/cc-muse/` が `main` ブランチで、作業ツリーがクリーンであり、`origin/main` と一致していること（既定では自動で `git pull` しない）
+- 他の Blender・Unity・run_pipeline.sh が実行中でないこと
+- 必要なコマンド: `git` `tar` `python3` `sha256sum` `setsid` `flock` `ps` `awk` `grep` `sed` `stat` `timeout` `free`（いずれも Ubuntu 標準。新たなパッケージは不要）
+
+### 実行コマンド
+
+```bash
+cd /home/hatch/workspace/repositories/cc-muse
+scripts/run_pipeline.sh
+```
+
+オプション:
+
+| オプション | 内容 |
+| --- | --- |
+| `--pull` | 実行前に `git pull --ff-only origin main` を行う |
+| `--skip-fetch` | `git fetch` による最新 main の確認を省略する（ネットワークや SSH 承認ができない場合。サマリーに未確認である旨が記録される） |
+| `-h`, `--help` | 使い方を表示する |
+
+パスは環境変数（`REPO_DIR` `BLENDER_BIN` `UNITY_RUN` `TEST_PROJECT` `BLENDER_OUTPUT_DIR` `WEBGL_OUTPUT_DIR` `ZIP_PATH` `LOG_ROOT`）で上書きできる。ただし検証用コピーは `/home/hatch/workspace/tests/cc-muse/` 配下に限定される（作り直し時に削除するため）。
+
+### 処理順序
+
+Blender と Unity は必ず逐次実行し、並列実行しない。いずれかのステップが失敗した時点で停止し、後続のステップは実行しない。
+
+| # | ステップ | 内容 |
+| --- | --- | --- |
+| 1 | 事前確認 | 必要コマンド・Blender・unity-run の存在、多重起動（ロック）、実行中の Blender/Unity の有無、メモリ・スワップ、リポジトリの状態（main・クリーン・`origin/main` と一致）を確認し、コミット SHA を記録 |
+| 2 | 検証用コピーの作成 | 専用パスであることを確認してから既存のコピーを削除し、`git archive <SHA>:unity` で作り直す（`Library`・`Temp` などのキャッシュや生成資産は含まれない） |
+| 2b | Unity 起動・ライセンス確認 | 検証用コピーで Unity を起動・終了し、ライセンスの有効性を確認する（Unity の起動にはプロジェクトが必要なため、コピー作成後に実施。プロジェクトの初期化も兼ねる） |
+| 3 | Blender | `scripts/run_blender_sample.sh` で `sample_house.fbx` を生成し、終了コード、FBX の存在・サイズ（0 バイトでないこと）・今回更新されたことを確認 |
+| 4 | Unity（シーン生成） | `SampleHouseBuilder.Run` で FBX をインポートし `SampleHouse.unity` を生成 |
+| 5 | Unity（WebGL ビルド） | `-buildTarget WebGL` を指定して `WebGLBuilder.Run` を実行 |
+| 6 | WebGL 成果物の検証 | `index.html` と `Build/` の 4 ファイルの存在・サイズ、`index.html` が今回更新され loader を参照していること、圧縮済みファイル（`.gz` `.br` `.unityweb`）がないことを確認 |
+| 7 | ZIP 作成 | 成果物フォルダごと ZIP 化し、整合性・サイズ・SHA256 を記録 |
+| 8 | 結果サマリー | ステップごとの結果・終了コード・処理時間・メモリを表示し、`summary.txt` に保存 |
+
+Unity は各ステップで次の形式で実行する（`-executeMethod` 以降はステップにより異なる）。
+
+```bash
+/home/hatch/bin/unity-run -batchmode -nographics -quit \
+  -projectPath /home/hatch/workspace/tests/cc-muse/unity-repo-test \
+  -logFile <ログディレクトリ>/unity_<名前>.log \
+  [-buildTarget WebGL] -executeMethod <クラス>.Run ...
+```
+
+各ステップの前にメモリとスワップの状況をログに出力する（MemAvailable が 600 MiB 未満の場合は警告するが、処理は継続する）。Blender・Unity の実行中は 1 秒間隔で、子プロセスを含むメモリ使用量（RSS の合計）、最小 MemAvailable、最大スワップ使用量を計測する。計測に失敗しても本体の処理は止めない。
+
+### 出力先
+
+| 種類 | パス |
+| --- | --- |
+| 検証用コピー | `/home/hatch/workspace/tests/cc-muse/unity-repo-test/` |
+| Blender 出力 | `/home/hatch/workspace/output/cc-muse/blender/sample-house/`（`sample_house.blend` / `.fbx` / `.png`） |
+| WebGL 成果物 | `/home/hatch/workspace/output/cc-muse/unity/sample-house-webgl/` |
+| ZIP | `/home/hatch/workspace/output/cc-muse/unity/sample-house-webgl.zip` |
+| ログ | `/home/hatch/workspace/logs/cc-muse/pipeline/<日時>_<PID>/` |
+
+ログディレクトリの内容:
+
+| ファイル | 内容 |
+| --- | --- |
+| `pipeline.log` | パイプライン全体のログ |
+| `summary.txt` | 結果サマリー |
+| `blender.stdout.log`、`blender/` | Blender の出力とログ |
+| `unity_license_check.log`、`unity_scene.log`、`unity_webgl.log` | Unity の `-logFile`（それぞれ `.stdout.log` に標準出力） |
+| `unity_settings_diff.txt` | 検証用コピーで Unity が変更・追加した設定ファイルの一覧（Git に反映すべき差分の確認用。差分があっても失敗にはしない） |
+
+ZIP の内容:
+
+- 展開すると `sample-house-webgl/index.html`、`sample-house-webgl/Build/...` となるようにフォルダ構造を保持する
+- シンボリックリンク、ライセンスファイル（`*.ulf` `*.alf`）、認証情報（`.env*` `*.pem` `*.key` `id_rsa*` `id_ed25519*` `credentials*` `secrets*`）、ログ（`*.log`）は含めない
+- 一時ファイルに作成して整合性（CRC）と `index.html` の存在を確認してから置き換えるため、失敗時に既存の ZIP は壊れない
+- ZIP を Muse の外へ公開する処理や外部トンネルの作成は行わない。ZIP は手動でユーザーの PC に転送し、ローカル HTTP サーバーで確認する
+
+### 失敗時の挙動
+
+- 失敗したステップ名、終了コード、ログディレクトリを表示して停止し、後続のステップは実行しない
+- 停止時にも、それまでの結果を含むサマリーを出力する
+- Unity が返した終了コード（`SampleHouseBuilder` の 1〜7、`WebGLBuilder` の 1・2・20〜26）はそのままパイプラインの終了コードになる
+- WebGL ビルドが失敗しても、既存の正常な WebGL 成果物は残る（`WebGLBuilder` が一時ディレクトリにビルドし、成功時のみ入れ替えるため）。ZIP も成功時のみ置き換える
+- SIGINT（Ctrl+C）・SIGTERM を受けた場合は、実行中の Blender・Unity をプロセスグループごと停止し（SIGTERM、15 秒後に SIGKILL）、バックグラウンドプロセスを残さずに終了する
+
+パイプライン独自の終了コード:
+
+| 終了コード | 意味 |
+| --- | --- |
+| 0 | 成功 |
+| 1〜26 | Unity（`SampleHouseBuilder` / `WebGLBuilder`）の終了コード |
+| 2 | 引数が不正 |
+| 60 | 事前確認の失敗（コマンド・ファイルがない、別のパイプラインや Blender/Unity が実行中） |
+| 61 | リポジトリの状態が不正（main でない、未コミットの変更がある、`origin/main` と一致しない、fetch/pull の失敗） |
+| 62 | 検証用コピーの作成に失敗（専用パスでない場合を含む） |
+| 63 | Blender の処理が失敗 |
+| 64 | FBX の検証に失敗（存在しない、0 バイト、今回更新されていない） |
+| 65 | WebGL 成果物の検証に失敗 |
+| 66 | ZIP の作成・検証に失敗 |
+| 130 / 143 | SIGINT / SIGTERM による中断 |
+| 198 | Unity のライセンスが無効 |
+
+### ライセンスが無効な場合
+
+Unity の終了コードが `198` の場合、またはログにライセンス無効を示すメッセージがある場合は、ライセンス無効として終了コード `198` で停止する。
+
+- VM 交換などで machine-id が変わると、ライセンスが無効になる
+- Unity CLI による正規の手順で再認証してから（ブラウザでのユーザー操作が必要）、パイプラインを再実行する
+- このスクリプトは再認証を行わず、自動で再試行もしない。machine-id の変更やライセンス認証の回避は行わない
+
+### STEP 7-5 で確認する項目
+
+Muse での初回実行時に、次の項目を確認する。
+
+1. 正常系: `scripts/run_pipeline.sh` が終了コード 0 で完了し、サマリーの全ステップが「成功」であること
+2. 各ステップの処理時間とピークメモリ（特に WebGL ビルド。以前のテスト用プロジェクトでは約 422 秒・約 964 MiB）、最小 MemAvailable、最大スワップ使用量
+3. WebGL 成果物（`index.html`、`Build/` の 4 ファイル）と ZIP のサイズ・SHA256、ZIP を展開したときのフォルダ構造
+4. ZIP をユーザーの PC に転送し、ローカル HTTP サーバーでブラウザ表示できること
+5. `unity_settings_diff.txt` の内容（Unity が設定ファイルを変更・追加した場合は Git への反映を検討する）
+6. 実行前後でリポジトリの作業ツリーがクリーンなままであること
+7. 異常系（いずれも後続ステップが実行されず、既存の WebGL 成果物と ZIP が残ること）:
+   - 作業ツリーに未コミットの変更がある状態での実行（終了コード 61）
+   - WebGL ビルド中の Ctrl+C（終了コード 130、Blender・Unity のプロセスが残らないこと）
+8. 2 回目の実行（既存の検証用コピー・成果物がある状態）でも成功すること
 
 ## 実行環境
 
