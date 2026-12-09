@@ -149,24 +149,26 @@ unity/
 │   ├── Models/                      # FBX の配置先（FBX は実行時にコピーされる。Git 管理外）
 │   └── Scenes/                      # シーンの保存先（SampleHouse.unity は実行時に生成される。Git 管理外）
 ├── Packages/
-│   └── manifest.json                # パッケージ設定（必要最小限の組み込みモジュールのみ）
+│   ├── manifest.json                # パッケージ設定（必要最小限の組み込みモジュールのみ）
+│   └── packages-lock.json           # パッケージの解決結果（Unity が生成）
 └── ProjectSettings/
-    └── ProjectVersion.txt           # Unity バージョン（6000.3.10f1）
+    ├── ProjectVersion.txt           # Unity バージョン（6000.3.10f1、リビジョン e35f0c77bd8e）
+    ├── ProjectSettings.asset など    # プロジェクト設定一式（Unity が生成）
+    └── SceneTemplateSettings.json   # シーンテンプレート設定（Unity が生成）
 ```
 
 `Assets/` 配下のフォルダとソースには、GUID を固定した `.meta` ファイルを同梱しています。
 
-Unity Editor による自動生成が必要なファイル（リポジトリには含めていません）:
+Unity Editor が生成したファイルの扱い:
 
-| ファイル | 内容 |
+| ファイル | 扱い |
 | --- | --- |
-| `ProjectSettings/*.asset` | プロジェクト設定一式。初回起動時に既定値で生成される（Built-in Render Pipeline、テキスト形式シリアライズ、`.meta` 表示が既定） |
-| `ProjectSettings/ProjectVersion.txt` の `m_EditorVersionWithRevision` 行 | リビジョン付きのバージョン。初回起動時に追記される |
-| `Packages/packages-lock.json` | パッケージの解決結果 |
-| `Library/`、`Temp/`、`Logs/`、`UserSettings/` | キャッシュ・一時ファイル（Git 管理外） |
+| `ProjectSettings/*.asset`（19 ファイル）、`ProjectSettings/SceneTemplateSettings.json` | Git 管理済み。Muse の検証用コピーで Unity Editor 6000.3.10f1 が生成したもの（Built-in Render Pipeline、テキスト形式シリアライズ、Visible Meta Files）。`ProjectSettings.asset` の `productName` は `cc-muse` に変更済み |
+| `ProjectSettings/ProjectVersion.txt` の `m_EditorVersionWithRevision` 行 | Git 管理済み（`6000.3.10f1 (e35f0c77bd8e)`） |
+| `Packages/packages-lock.json` | Git 管理済み（組み込みモジュール 3 つのみ） |
+| `Library/`、`Temp/`、`Logs/`、`obj/`、`UserSettings/` | Git 管理対象外（キャッシュ・一時ファイル・ユーザー設定） |
 
-`ProjectSettings/*.asset` と `Packages/packages-lock.json` は Git 管理対象とする予定です。
-Muse の検証用コピーで生成されたものを、Claude Code 側でコミットします（「Muse で生成された設定ファイルを Git に反映する手順」を参照）。
+Unity が設定ファイルを新たに生成・更新した場合は、Muse の検証用コピーで差分を確認し、Claude Code 側でコミットします（「Muse で生成された設定ファイルを Git に反映する手順」を参照）。
 
 ### SampleHouseBuilder.cs の役割
 
@@ -210,8 +212,8 @@ Blender で生成した `sample_house.fbx` を取り込み、サンプルシー�
 Muse では、GitHub から取得したリポジトリ内の `unity/` を直接 Unity で開きません。
 検証用コピー（`/home/hatch/workspace/tests/cc-muse/unity-repo-test/`）を作って実行します。
 
-- Git 管理中の作業ツリーを、Unity が生成するファイル（`Library/`、`ProjectSettings/*.asset` など）で汚さないため
-- Unity が生成した `ProjectSettings` や `packages-lock.json` を、リポジトリの内容と比較して確認できるようにするため
+- Git 管理中の作業ツリーを、Unity が生成するキャッシュ（`Library/` など）や設定ファイルの書き換えで汚さないため
+- Unity が新たに生成・更新した `ProjectSettings` や `packages-lock.json` を、リポジトリの内容と比較して確認できるようにするため
 - 同じプロジェクトで 2 回実行し、再実行時に重複が起きないことを確認するため
 
 Unity Editor は必ず `/home/hatch/bin/unity-run` 経由で実行します。Blender と同時に実行しないでください。
@@ -413,7 +415,7 @@ Muse 側で実施した検証（2026-12-09、検証用コピー `/home/hatch/wor
 
 Unity 設定ファイルの Git 管理:
 
-- 上記の検証で Unity Editor 6000.3.10f1 が実際に生成した `ProjectSettings/*.asset`（20 ファイル）と `Packages/packages-lock.json` を、本リポジトリの `unity/` に反映した（`ProjectVersion.txt` には `m_EditorVersionWithRevision: 6000.3.10f1 (e35f0c77bd8e)` の行が追記された。`Packages/manifest.json` は生成前後で変更なし）
+- 上記の検証で Unity Editor 6000.3.10f1 が実際に生成した `ProjectSettings/*.asset`（19 ファイル）および `ProjectSettings/SceneTemplateSettings.json`（1 ファイル）と `Packages/packages-lock.json` を、本リポジトリの `unity/` に反映した（`ProjectVersion.txt` には `m_EditorVersionWithRevision: 6000.3.10f1 (e35f0c77bd8e)` の行が追記された。`Packages/manifest.json` は生成前後で変更なし）
 - 生成資産（FBX、シーンとその `.meta`）やキャッシュ類は引き続き Git 管理対象外（「Git 管理対象と対象外」を参照）
 
 未検証事項:
@@ -443,6 +445,6 @@ Unity ライセンス運用などは [docs/environment.md](docs/environment.md) 
 | Unity ライセンス | Unity Personal 認証済み（VM 交換時は再認証が必要） |
 | Blender → Unity 連携（FBX） | 検証済み（メッシュ 7 個・マテリアル 5 種類が一致、座標系・スケール正常） |
 | WebGL ビルド・表示 | 検証済み（Windows PC の Chrome で表示を確認） |
-| Unity プロジェクト（リポジトリ） | `unity/` に雛形と `SampleHouseBuilder.cs` を作成済み（Unity Editor でのコンパイル・実行は未検証） |
+| Unity プロジェクト（リポジトリ） | `unity/` に雛形・`SampleHouseBuilder.cs`・Unity が生成した設定ファイル（`ProjectSettings` 一式、`packages-lock.json`）を反映済み。Muse の検証用コピーでコンパイル・シーン生成（正常系・異常系）を検証済み。このプロジェクトでの WebGL ビルドは未検証 |
 | Unity テスト用プロジェクト（Muse） | `/home/hatch/workspace/tests/cc-muse/` で FBX 連携・WebGL ビルドを検証済み |
 | Git LFS | 未設定 |
