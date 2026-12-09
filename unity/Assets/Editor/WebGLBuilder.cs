@@ -23,16 +23,20 @@
 //   23  ビルドターゲットを WebGL に切り替えられない
 //   24  ビルドが失敗した（BuildReport の result が Succeeded 以外）
 //   25  必要な成果物が存在しない
-//   26  成果物の配置（既存成果物との入れ替え）に失敗した
+//   26  出力先の準備、または成果物の配置（既存成果物との入れ替え）に失敗した
 //
 // 再実行・失敗時の扱い:
 //   - ビルドは出力先と同じ親ディレクトリの一時ディレクトリ（.<出力先名>.staging/<出力先名>/）に行う。
 //     成果物のファイル名（Build/<出力先名>.loader.js など）は出力先のフォルダ名から決まるため、
 //     一時ディレクトリでも最終的な出力先と同じフォルダ名でビルドする。
-//   - ビルドと成果物の確認が成功した場合だけ、既存の出力先を .<出力先名>.previous に退避してから入れ替え、
-//     入れ替えに成功したら退避したものを削除する。失敗した場合は既存の成果物をそのまま残す。
-//   - 一時ディレクトリと退避ディレクトリは名前が固定で、実行のたびに作り直し・削除するため、残骸は増えない。
-//   - ビルド設定（PlayerSettings.WebGL）は実行時に API で設定し、ビルド後に元の値へ戻す（ProjectSettings を書き換えたままにしない）。
+//   - ビルドの失敗・例外、成果物の検証失敗、配置の失敗のいずれでも一時ディレクトリを削除し、既存の成果物は変更しない。
+//   - 成功時は既存の出力先を .<出力先名>.previous に退避してから新しい成果物を配置する。
+//     配置に失敗した場合は退避した成果物を元に戻す。配置後に退避ディレクトリを削除できなかった場合は
+//     警告のみとし（新しい成果物は保持）、次回の実行開始時に削除する。
+//   - 削除するのは上記の一時ディレクトリと退避ディレクトリだけで、シンボリックリンクは削除しない。
+//     名前が固定のため、実行を繰り返しても残骸は増えない。
+//   - 後片付け（一時ディレクトリの削除、WebGL 設定の復元）の失敗は警告としてログに出し、元のエラーを上書きしない。
+//   - ビルド設定（PlayerSettings.WebGL）は実行時に API で設定し、ビルドの成否にかかわらず元の値へ戻す。
 
 using System;
 using System.IO;
@@ -82,6 +86,39 @@ public static class WebGLBuilder
         public bool DecompressionFallback;
     }
 
+    /// <summary>出力先と、このスクリプトが管理する一時ディレクトリ・退避ディレクトリのパス。</summary>
+    sealed class OutputPaths
+    {
+        public string Output;        // 例: .../sample-house-webgl
+        public string Parent;        // 例: .../unity
+        public string Name;          // 例: sample-house-webgl
+        public string StagingRoot;   // 例: .../.sample-house-webgl.staging
+        public string StagingOutput; // 例: .../.sample-house-webgl.staging/sample-house-webgl
+        public string Backup;        // 例: .../.sample-house-webgl.previous
+
+        public static OutputPaths For(string outputPath)
+        {
+            string name = Path.GetFileName(outputPath);
+            string parent = Path.GetDirectoryName(outputPath);
+            string stagingRoot = Path.Combine(parent, "." + name + ".staging");
+            return new OutputPaths
+            {
+                Output = outputPath,
+                Parent = parent,
+                Name = name,
+                StagingRoot = stagingRoot,
+                StagingOutput = Path.Combine(stagingRoot, name),
+                Backup = Path.Combine(parent, "." + name + ".previous"),
+            };
+        }
+
+        /// <summary>削除してよいディレクトリ（一時ディレクトリと退避ディレクトリ）か。</summary>
+        public bool IsManaged(string path)
+        {
+            return path == StagingRoot || path == Backup;
+        }
+    }
+
     /// <summary>
     /// -executeMethod WebGLBuilder.Run から呼び出すエントリポイント。
     /// バッチモードでは処理結果に応じた終了コードで Editor を終了する。
@@ -128,33 +165,89 @@ public static class WebGLBuilder
         // 2. WebGL Build Support の確認とビルドターゲットの切り替え
         EnsureWebGLTarget();
 
-        // 3. 一時ディレクトリを用意（前回の残骸があれば削除）
-        string outputName = Path.GetFileName(outputPath);
-        string parent = Path.GetDirectoryName(outputPath);
-        string stagingRoot = Path.Combine(parent, "." + outputName + ".staging");
-        string stagingOutput = Path.Combine(stagingRoot, outputName);
-        string backupPath = Path.Combine(parent, "." + outputName + ".previous");
+        // 3〜5. 一時ディレクトリへのビルド・検証と、成果物の配置
+        BuildAndPlace(outputPath);
+    }
 
-        Directory.CreateDirectory(parent);
-        RestoreOrRemoveLeftoverBackup(outputPath, backupPath);
-        DeleteDirectoryIfExists(stagingRoot, "前回の一時ディレクトリ");
-        Directory.CreateDirectory(stagingRoot);
-
-        // 4. ビルド（WebGL 設定はビルド中だけ変更し、終わったら元に戻す）
-        SavedWebGLSettings saved = ApplyWebGLSettings();
-        BuildReport report;
+    /// <summary>
+    /// 出力先の準備、一時ディレクトリへのビルドと検証、成果物の配置を行う。
+    /// 一時ディレクトリは成否にかかわらず最後に削除する（成功時は配置済みのため空）。
+    /// </summary>
+    static void BuildAndPlace(string outputPath)
+    {
+        OutputPaths paths = OutputPaths.For(outputPath);
+        PrepareOutputLocation(paths);
         try
         {
-            report = RunBuildPlayer(stagingOutput);
+            BuildIntoStaging(paths);
+            ReplaceOutput(paths);
         }
         finally
         {
-            RestoreWebGLSettings(saved);
+            // 失敗しても警告のみ（元のエラーを上書きしない）。残った場合は次回の実行開始時に削除する
+            TryDeleteManagedDirectory(paths, paths.StagingRoot, "一時ディレクトリ");
         }
 
-        // 5. 結果の確認（失敗時は一時ディレクトリを削除し、既存の成果物には触れない）
+        LogDirectorySize("成果物", paths.Output);
+    }
+
+    /// <summary>
+    /// 前回の実行の残骸を処理し、空の一時ディレクトリを用意する。
+    /// 退避ディレクトリだけが残っている場合（前回の入れ替え途中で中断）は、以前の成果物を出力先に戻す。
+    /// </summary>
+    static void PrepareOutputLocation(OutputPaths paths)
+    {
+        Directory.CreateDirectory(paths.Parent);
+
+        foreach (string managed in new[] { paths.StagingRoot, paths.Backup })
+        {
+            if (File.Exists(managed))
+            {
+                throw new BuildException(ExitOutputReplaceFailed,
+                    "作業用のパスにファイルが存在します。内容を確認して手動で削除してください: " + managed);
+            }
+        }
+
+        if (Directory.Exists(paths.Backup))
+        {
+            if (!Directory.Exists(paths.Output))
+            {
+                try
+                {
+                    Directory.Move(paths.Backup, paths.Output);
+                }
+                catch (Exception e)
+                {
+                    throw new BuildException(ExitOutputReplaceFailed,
+                        "前回の実行で退避したままの成果物を出力先に戻せませんでした: " + paths.Backup + ": " + e.Message);
+                }
+                LogWarning("前回の実行で退避したままの成果物を出力先に戻しました: " + paths.Output);
+            }
+            else if (!TryDeleteManagedDirectory(paths, paths.Backup, "前回の実行で残った退避ディレクトリ"))
+            {
+                throw new BuildException(ExitOutputReplaceFailed,
+                    "前回の実行で残った退避ディレクトリを削除できません。内容を確認して手動で削除してください: " + paths.Backup);
+            }
+        }
+
+        if (!TryDeleteManagedDirectory(paths, paths.StagingRoot, "前回の実行で残った一時ディレクトリ"))
+        {
+            throw new BuildException(ExitOutputReplaceFailed,
+                "前回の実行で残った一時ディレクトリを削除できません。内容を確認して手動で削除してください: " + paths.StagingRoot);
+        }
+
+        Directory.CreateDirectory(paths.StagingRoot);
+    }
+
+    /// <summary>
+    /// 一時ディレクトリにビルドし、BuildReport と成果物を検証する。
+    /// 失敗・例外時は一時ディレクトリを削除して元の例外をそのまま送出する（既存の出力先には触れない）。
+    /// </summary>
+    static void BuildIntoStaging(OutputPaths paths)
+    {
         try
         {
+            BuildReport report = BuildWithTemporarySettings(paths.StagingOutput);
             LogReport(report);
             if (report.summary.result != BuildResult.Succeeded)
             {
@@ -162,19 +255,28 @@ public static class WebGLBuilder
                     "WebGL ビルドが失敗しました（result " + report.summary.result + "）。既存の成果物は変更していません");
             }
 
-            VerifyArtifacts(stagingOutput, outputName);
+            VerifyArtifacts(paths.StagingOutput, paths.Name);
         }
         catch
         {
-            DeleteDirectoryIfExists(stagingRoot, "失敗したビルドの一時ディレクトリ");
+            TryDeleteManagedDirectory(paths, paths.StagingRoot, "失敗したビルドの一時ディレクトリ");
             throw;
         }
+    }
 
-        // 6. 既存の成果物と入れ替え
-        ReplaceOutput(stagingOutput, outputPath, backupPath);
-        DeleteDirectoryIfExists(stagingRoot, "一時ディレクトリ");
-
-        LogDirectorySize("成果物", outputPath);
+    /// <summary>WebGL 設定をビルド中だけ適用し、成否・例外にかかわらず元の値に戻す。</summary>
+    static BuildReport BuildWithTemporarySettings(string locationPath)
+    {
+        SavedWebGLSettings saved = SaveWebGLSettings();
+        try
+        {
+            ApplyWebGLSettings();
+            return RunBuildPlayer(locationPath);
+        }
+        finally
+        {
+            RestoreWebGLSettings(saved);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -311,16 +413,19 @@ public static class WebGLBuilder
     // ビルド設定
     // ------------------------------------------------------------------
 
-    static SavedWebGLSettings ApplyWebGLSettings()
+    static SavedWebGLSettings SaveWebGLSettings()
     {
-        var saved = new SavedWebGLSettings
+        return new SavedWebGLSettings
         {
             ThreadsSupport = PlayerSettings.WebGL.threadsSupport,
             CompressionFormat = PlayerSettings.WebGL.compressionFormat,
             LinkerTarget = PlayerSettings.WebGL.linkerTarget,
             DecompressionFallback = PlayerSettings.WebGL.decompressionFallback,
         };
+    }
 
+    static void ApplyWebGLSettings()
+    {
         PlayerSettings.WebGL.threadsSupport = false;
         PlayerSettings.WebGL.compressionFormat = WebGLCompressionFormat.Disabled;
         PlayerSettings.WebGL.linkerTarget = WebGLLinkerTarget.Wasm;
@@ -331,16 +436,23 @@ public static class WebGLBuilder
             + "、linkerTarget " + PlayerSettings.WebGL.linkerTarget
             + "、decompressionFallback " + PlayerSettings.WebGL.decompressionFallback
             + "、Development Build 無効、Profiler 無効");
-        return saved;
     }
 
+    /// <summary>finally から呼ぶため例外を送出しない（元のエラーを上書きしない）。失敗した場合は警告を出す。</summary>
     static void RestoreWebGLSettings(SavedWebGLSettings saved)
     {
-        PlayerSettings.WebGL.threadsSupport = saved.ThreadsSupport;
-        PlayerSettings.WebGL.compressionFormat = saved.CompressionFormat;
-        PlayerSettings.WebGL.linkerTarget = saved.LinkerTarget;
-        PlayerSettings.WebGL.decompressionFallback = saved.DecompressionFallback;
-        Log("WebGL 設定をビルド前の値に戻しました");
+        try
+        {
+            PlayerSettings.WebGL.threadsSupport = saved.ThreadsSupport;
+            PlayerSettings.WebGL.compressionFormat = saved.CompressionFormat;
+            PlayerSettings.WebGL.linkerTarget = saved.LinkerTarget;
+            PlayerSettings.WebGL.decompressionFallback = saved.DecompressionFallback;
+            Log("WebGL 設定をビルド前の値に戻しました");
+        }
+        catch (Exception e)
+        {
+            LogWarning("WebGL 設定をビルド前の値に戻せませんでした。ProjectSettings の差分を確認してください: " + e.Message);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -360,7 +472,16 @@ public static class WebGLBuilder
         };
 
         Log("BuildPipeline.BuildPlayer を開始します: " + locationPath);
-        BuildReport report = BuildPipeline.BuildPlayer(options);
+        BuildReport report;
+        try
+        {
+            report = BuildPipeline.BuildPlayer(options);
+        }
+        catch (Exception e)
+        {
+            throw new BuildException(ExitBuildFailed,
+                "BuildPipeline.BuildPlayer で例外が発生しました。既存の成果物は変更していません: " + e.GetType().Name + ": " + e.Message);
+        }
         if (report == null)
         {
             throw new BuildException(ExitBuildFailed, "BuildPipeline.BuildPlayer が BuildReport を返しませんでした");
@@ -430,70 +551,99 @@ public static class WebGLBuilder
     }
 
     /// <summary>
-    /// 一時ディレクトリの成果物を出力先へ移す。既存の出力先は退避し、成功したら削除する。
-    /// 移動に失敗した場合は退避した成果物を元に戻す。
+    /// 一時ディレクトリの成果物を出力先に配置する。
+    /// 1. 既存の出力先を退避（失敗した場合は何も変更せずにエラー）
+    /// 2. 新しい成果物を配置（失敗した場合は退避した成果物を元に戻してエラー）
+    /// 3. 退避した成果物を削除（失敗した場合は警告のみ。新しい成果物は保持し、次回の実行開始時に削除）
     /// </summary>
-    static void ReplaceOutput(string stagingOutput, string outputPath, string backupPath)
+    static void ReplaceOutput(OutputPaths paths)
     {
-        bool hadPrevious = Directory.Exists(outputPath);
+        bool hadPrevious = Directory.Exists(paths.Output);
+        if (hadPrevious)
+        {
+            try
+            {
+                Directory.Move(paths.Output, paths.Backup);
+            }
+            catch (Exception e)
+            {
+                throw new BuildException(ExitOutputReplaceFailed,
+                    "既存の成果物を退避できませんでした（既存の成果物は変更していません）: " + paths.Output + ": " + e.Message);
+            }
+            Log("既存の成果物を退避しました: " + paths.Backup);
+        }
+
         try
         {
-            if (hadPrevious)
-            {
-                Directory.Move(outputPath, backupPath);
-                Log("既存の成果物を退避しました: " + backupPath);
-            }
-            Directory.Move(stagingOutput, outputPath);
+            Directory.Move(paths.StagingOutput, paths.Output);
         }
         catch (Exception e)
         {
-            if (hadPrevious && !Directory.Exists(outputPath) && Directory.Exists(backupPath))
+            string restored = hadPrevious ? RestoreBackup(paths) : "以前の成果物はありません";
+            throw new BuildException(ExitOutputReplaceFailed,
+                "新しい成果物を出力先に配置できませんでした（" + restored + "）: " + paths.Output + ": " + e.Message);
+        }
+        Log("新しい成果物を配置しました: " + paths.Output);
+
+        if (hadPrevious && !TryDeleteManagedDirectory(paths, paths.Backup, "退避した以前の成果物"))
+        {
+            LogWarning("新しい成果物は配置済みです。退避した以前の成果物は次回の実行開始時に削除します: " + paths.Backup);
+        }
+    }
+
+    /// <summary>配置に失敗したときに、退避した成果物を出力先に戻す。結果を説明する文字列を返す（例外は送出しない）。</summary>
+    static string RestoreBackup(OutputPaths paths)
+    {
+        try
+        {
+            if (Directory.Exists(paths.Output))
             {
-                try
-                {
-                    Directory.Move(backupPath, outputPath);
-                    Log("退避した既存の成果物を元に戻しました: " + outputPath);
-                }
-                catch (Exception restoreError)
-                {
-                    LogError("退避した既存の成果物を元に戻せませんでした（" + backupPath + " に残っています）: " + restoreError.Message);
-                }
+                return "出力先が既に存在するため、以前の成果物は " + paths.Backup + " に残しています";
             }
-            throw new BuildException(ExitOutputReplaceFailed, "成果物を出力先に配置できませんでした: " + outputPath + ": " + e.Message);
+            Directory.Move(paths.Backup, paths.Output);
+            Log("退避した以前の成果物を元に戻しました: " + paths.Output);
+            return "以前の成果物を元に戻しました";
         }
-
-        if (hadPrevious)
+        catch (Exception e)
         {
-            DeleteDirectoryIfExists(backupPath, "退避した以前の成果物");
-        }
-    }
-
-    /// <summary>前回の実行が入れ替え途中で中断した場合に残る退避ディレクトリを処理する。</summary>
-    static void RestoreOrRemoveLeftoverBackup(string outputPath, string backupPath)
-    {
-        if (!Directory.Exists(backupPath))
-        {
-            return;
-        }
-
-        if (!Directory.Exists(outputPath))
-        {
-            // 出力先がなく退避だけが残っている: 以前の成果物を出力先に戻す
-            Directory.Move(backupPath, outputPath);
-            LogWarning("前回の実行で退避したままの成果物を出力先に戻しました: " + outputPath);
-        }
-        else
-        {
-            DeleteDirectoryIfExists(backupPath, "前回の実行で残った退避ディレクトリ");
+            LogError("退避した以前の成果物を元に戻せませんでした: " + e.Message);
+            return "以前の成果物を元に戻せませんでした。" + paths.Backup + " に残っており、次回の実行開始時に出力先へ戻します";
         }
     }
 
-    static void DeleteDirectoryIfExists(string path, string label)
+    /// <summary>
+    /// 一時ディレクトリまたは退避ディレクトリを削除する。削除できた（または存在しない）場合は true。
+    /// それ以外のパスとシンボリックリンクは削除しない。例外は送出せず、失敗時は警告を出して false を返す。
+    /// </summary>
+    static bool TryDeleteManagedDirectory(OutputPaths paths, string path, string label)
     {
-        if (Directory.Exists(path))
+        if (!paths.IsManaged(path))
         {
+            LogError("管理対象外のパスは削除しません: " + path);
+            return false;
+        }
+
+        if (!Directory.Exists(path))
+        {
+            return true;
+        }
+
+        try
+        {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            {
+                LogWarning(label + "がシンボリックリンクのため削除しません: " + path);
+                return false;
+            }
+
             Directory.Delete(path, true);
             Log(label + "を削除しました: " + path);
+            return true;
+        }
+        catch (Exception e)
+        {
+            LogWarning(label + "を削除できませんでした: " + path + ": " + e.Message);
+            return false;
         }
     }
 
