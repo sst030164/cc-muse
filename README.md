@@ -24,7 +24,7 @@ GUI に依存しないヘッドレス・バッチ実行で構築することを�
 │   ├── scripts/        # Blender 用 Python（bpy）スクリプト
 │   │   └── create_sample_house.py  # 動作確認用サンプル（ローポリの家）
 │   └── models/         # Blender モデル関連ファイル
-├── unity/              # Unity プロジェクト（リポジトリには未作成）
+├── unity/              # Unity プロジェクト（詳細は「Unity プロジェクト」を参照）
 ├── scripts/            # 環境構築・実行用の Bash スクリプト
 │   └── run_blender_sample.sh       # サンプルの実行スクリプト
 ├── docs/
@@ -134,6 +134,270 @@ Muse のメモリ制約を考慮し、以下の軽量な設定にしています
 
 生成物とログはリポジトリ外（`/home/hatch/workspace/` 配下）に出力され、Git 管理しません。
 
+## Unity プロジェクト
+
+`unity/` が Unity プロジェクトのルートです（Unity 6000.3.10f1 / Unity 6.3 LTS、Built-in Render Pipeline）。
+GUI 操作を前提とせず、Editor スクリプトを `-executeMethod` で呼び出して処理します。
+
+### ディレクトリ構成
+
+```
+unity/
+├── Assets/
+│   ├── Editor/
+│   │   └── SampleHouseBuilder.cs    # FBX 取り込み・サンプルシーン生成（Editor スクリプト）
+│   ├── Models/                      # FBX の配置先（FBX は実行時にコピーされる。Git 管理外）
+│   └── Scenes/                      # シーンの保存先（SampleHouse.unity は実行時に生成される。Git 管理外）
+├── Packages/
+│   └── manifest.json                # パッケージ設定（必要最小限の組み込みモジュールのみ）
+└── ProjectSettings/
+    └── ProjectVersion.txt           # Unity バージョン（6000.3.10f1）
+```
+
+`Assets/` 配下のフォルダとソースには、GUID を固定した `.meta` ファイルを同梱しています。
+
+Unity Editor による自動生成が必要なファイル（リポジトリには含めていません）:
+
+| ファイル | 内容 |
+| --- | --- |
+| `ProjectSettings/*.asset` | プロジェクト設定一式。初回起動時に既定値で生成される（Built-in Render Pipeline、テキスト形式シリアライズ、`.meta` 表示が既定） |
+| `ProjectSettings/ProjectVersion.txt` の `m_EditorVersionWithRevision` 行 | リビジョン付きのバージョン。初回起動時に追記される |
+| `Packages/packages-lock.json` | パッケージの解決結果 |
+| `Library/`、`Temp/`、`Logs/`、`UserSettings/` | キャッシュ・一時ファイル（Git 管理外） |
+
+`ProjectSettings/*.asset` と `Packages/packages-lock.json` は Git 管理対象とする予定です。
+Muse の検証用コピーで生成されたものを、Claude Code 側でコミットします（「Muse で生成された設定ファイルを Git に反映する手順」を参照）。
+
+### SampleHouseBuilder.cs の役割
+
+Blender で生成した `sample_house.fbx` を取り込み、サンプルシーンを自動生成します。
+呼び出し名は `SampleHouseBuilder.Run`（`-executeMethod` で指定）です。
+
+1. コマンドライン引数（または環境変数）から FBX の入力パスを受け取り、存在を確認する
+2. FBX を `Assets/Models/sample_house.fbx` に上書きコピーし、AssetDatabase でインポートする
+   （インポート設定はスクリプト内の `SampleHouseModelPostprocessor` で毎回適用: スケール 1、軸変換なし、
+   マテリアルは Unity 既定の Material Description 方式で FBX 内に埋め込み、カメラ・ライト・アニメーション・コライダーは取り込まない）。
+   上書きコピー前後の FBX の GUID をログに出力し、再実行時に GUID が維持されたかを確認できる
+3. メッシュ数・メッシュ名・頂点数・三角形数・Bounds、マテリアル数・マテリアル名・色をログに出力する
+4. 空の新規シーンを作成し、モデル（`SampleHouse`）を原点に配置する
+5. モデルの Bounds から、入口（Door）側の斜め上にカメラ（`Main Camera`）を自動配置する
+6. Directional Light（`Directional Light`）を配置する
+7. `Assets/Scenes/SampleHouse.unity` として保存する
+8. 保存したシーンを再読み込みし、Unity の標準 API で以下を検証する（シーンファイルの YAML は解析しない）
+   - ルートオブジェクトがモデル・カメラ・ライトの 3 つだけで、重複がないこと
+   - モデルが `Assets/Models/sample_house.fbx` の Prefab インスタンスとして接続されていること（Missing Prefab でないこと）
+   - FBX の GUID がインポート時から変わっていないこと
+   - すべての MeshFilter がメッシュを持ち、そのメッシュが FBX 内のアセットであること。メッシュ名がインポート時と一致すること
+   - Renderer のマテリアルスロットに空きがなく、シェーダーが有効で、マテリアル数がインポート時と一致すること
+   - Missing Script のコンポーネントがないこと
+   - シーンの依存アセット（`AssetDatabase.GetDependencies`）に FBX が含まれていること
+
+ログはすべて `[SampleHouseBuilder]` で始まり、エラーは `[SampleHouseBuilder] ERROR:` で始まります。
+
+繰り返し実行しても、シーンは毎回空のシーンから作り直して上書き保存するため、モデル・カメラ・ライトは重複しません。
+
+### FBX 入力パスの指定方法
+
+| 方法 | 指定例 |
+| --- | --- |
+| コマンドライン引数（優先） | `-sampleHouseFbx /home/hatch/workspace/output/cc-muse/blender/sample-house/sample_house.fbx` |
+| 環境変数 | `SAMPLE_HOUSE_FBX=/home/hatch/workspace/output/cc-muse/blender/sample-house/sample_house.fbx` |
+
+絶対パスで指定してください（`~` は展開されません）。
+
+### Muse での実行方法（検証用コピー）
+
+Muse では、GitHub から取得したリポジトリ内の `unity/` を直接 Unity で開きません。
+検証用コピー（`/home/hatch/workspace/tests/cc-muse/unity-repo-test/`）を作って実行します。
+
+- Git 管理中の作業ツリーを、Unity が生成するファイル（`Library/`、`ProjectSettings/*.asset` など）で汚さないため
+- Unity が生成した `ProjectSettings` や `packages-lock.json` を、リポジトリの内容と比較して確認できるようにするため
+- 同じプロジェクトで 2 回実行し、再実行時に重複が起きないことを確認するため
+
+Unity Editor は必ず `/home/hatch/bin/unity-run` 経由で実行します。Blender と同時に実行しないでください。
+以下のコマンドは、同じシェルで上から順に実行してください。
+
+#### 1. 変数の設定とリポジトリの更新
+
+```bash
+REPO=/home/hatch/workspace/repositories/cc-muse; TEST=/home/hatch/workspace/tests/cc-muse/unity-repo-test; LOG_DIR=/home/hatch/workspace/logs/cc-muse/unity; FBX=/home/hatch/workspace/output/cc-muse/blender/sample-house/sample_house.fbx
+```
+
+```bash
+git -C "$REPO" pull && git -C "$REPO" status --short
+```
+
+`git status --short` が何も表示しない（作業ツリーがクリーンである）ことを確認します。
+
+#### 2. 検証用コピーの作成
+
+既存の検証用コピーがあれば削除し、`unity/` の Git 管理対象ファイルだけを取り出します。
+`git archive` はコミット済みのファイルだけを出力するため、`Library/`、`Temp/`、`Logs/` などのキャッシュや、
+生成された FBX・シーンはコピーされません。
+
+```bash
+rm -rf /home/hatch/workspace/tests/cc-muse/unity-repo-test
+```
+
+```bash
+mkdir -p "$TEST" "$LOG_DIR" && git -C "$REPO" archive --format=tar HEAD:unity | tar -x -C "$TEST" && ls -A "$TEST"
+```
+
+`Assets`、`Packages`、`ProjectSettings` だけが表示されることを確認します。
+
+#### 3. 1 回目の実行
+
+```bash
+free -h
+```
+
+```bash
+/home/hatch/bin/unity-run -batchmode -nographics -quit \
+  -projectPath "$TEST" \
+  -logFile "$LOG_DIR/sample_house_builder_run1.log" \
+  -executeMethod SampleHouseBuilder.Run \
+  -sampleHouseFbx "$FBX"; echo "exit code: $?"
+```
+
+```bash
+grep '\[SampleHouseBuilder\]' "$LOG_DIR/sample_house_builder_run1.log"
+```
+
+#### 4. 2 回目の実行（同じ検証用コピーで再実行）
+
+```bash
+/home/hatch/bin/unity-run -batchmode -nographics -quit \
+  -projectPath "$TEST" \
+  -logFile "$LOG_DIR/sample_house_builder_run2.log" \
+  -executeMethod SampleHouseBuilder.Run \
+  -sampleHouseFbx "$FBX"; echo "exit code: $?"
+```
+
+```bash
+grep '\[SampleHouseBuilder\]' "$LOG_DIR/sample_house_builder_run2.log"
+```
+
+ログに `FBX の GUID: 前回から維持されています` と `再読み込み検証 OK` が出力されることを確認します。
+
+#### 5. 異常系の確認
+
+FBX のパスを指定しない場合（終了コード 2）:
+
+```bash
+/home/hatch/bin/unity-run -batchmode -nographics -quit -projectPath "$TEST" -logFile "$LOG_DIR/sample_house_builder_noarg.log" -executeMethod SampleHouseBuilder.Run; echo "exit code: $?"
+```
+
+存在しないパスを指定した場合（終了コード 3）:
+
+```bash
+/home/hatch/bin/unity-run -batchmode -nographics -quit -projectPath "$TEST" -logFile "$LOG_DIR/sample_house_builder_notfound.log" -executeMethod SampleHouseBuilder.Run -sampleHouseFbx /home/hatch/workspace/output/cc-muse/not_exist.fbx; echo "exit code: $?"
+```
+
+#### 6. Unity が生成したファイルの確認
+
+リポジトリにないファイル（`>` の行）を一覧表示します。キャッシュ類は除外しています。
+
+```bash
+diff <(git -C "$REPO" ls-tree -r --name-only HEAD:unity | sort) <(cd "$TEST" && find . -type f -not -path './Library/*' -not -path './Temp/*' -not -path './Logs/*' -not -path './UserSettings/*' | sed 's#^\./##' | sort)
+```
+
+リポジトリにあるファイルのうち、Unity が書き換えたものを確認します。
+
+```bash
+for f in ProjectSettings/ProjectVersion.txt Packages/manifest.json; do echo "== $f"; diff <(git -C "$REPO" show "HEAD:unity/$f") "$TEST/$f"; done
+```
+
+最後に、リポジトリの作業ツリーが汚れていないことを確認します（何も表示されなければ OK）。
+
+```bash
+git -C "$REPO" status --short
+```
+
+#### 終了コード
+
+| コード | 意味 |
+| --- | --- |
+| 0 | 成功 |
+| 1 | 想定外のエラー（スクリプトのコンパイルエラーなどで Unity 自体がエラー終了した場合も 1 になることがある） |
+| 2 | FBX の入力パスが未指定、または拡張子が `.fbx` ではない |
+| 3 | FBX ファイルが存在しない |
+| 4 | FBX のインポートに失敗した |
+| 5 | FBX にメッシュが存在しない |
+| 6 | シーンの保存に失敗した |
+| 7 | 保存したシーンの再読み込み・参照の検証に失敗した |
+| 198 | Unity のライセンスが無効（VM 交換後など。docs/environment.md を参照） |
+
+### 生成されるシーン
+
+`Assets/Scenes/SampleHouse.unity`（検証用コピー内に生成されます）
+
+| ルートオブジェクト | 内容 |
+| --- | --- |
+| `SampleHouse` | `Assets/Models/sample_house.fbx` のインスタンス（原点、スケール 1） |
+| `Main Camera` | Bounds 全体が収まる距離に自動配置（縦画角 40°、16:9 想定） |
+| `Directional Light` | 回転 (50, -30, 0)、ソフトシャドウ |
+
+### Muse で生成された設定ファイルを Git に反映する手順
+
+Muse は GitHub に対して Read-only のため、Muse で生成されたファイルは Claude Code 側でコミットします。
+
+反映の対象:
+
+| 対象 | 対象外 |
+| --- | --- |
+| `ProjectSettings/*.asset` | `Library/`、`Temp/`、`Logs/`、`UserSettings/` |
+| `ProjectSettings/ProjectVersion.txt`（リビジョン行が追記された場合） | `Assets/Models/*.fbx`、`Assets/Scenes/SampleHouse.unity` とその `.meta` |
+| `Packages/packages-lock.json` | ライセンスファイル・認証情報 |
+| `Packages/manifest.json`（Unity が書き換えた場合） | |
+
+1. Muse: 上記「6. Unity が生成したファイルの確認」の結果を記録し、対象のファイルを 1 つのアーカイブにまとめる。
+
+   ```bash
+   mkdir -p /home/hatch/workspace/output/cc-muse/unity && cd "$TEST" && tar -czf /home/hatch/workspace/output/cc-muse/unity/unity-generated-settings.tar.gz ProjectSettings Packages && tar -tzf /home/hatch/workspace/output/cc-muse/unity/unity-generated-settings.tar.gz
+   ```
+
+2. Muse: アーカイブ内に認証情報などが含まれていないことを確認し、ダウンロードリンクをユーザーに提供する。
+3. ユーザー: アーカイブを Claude Code のセッションに渡す（ファイルのアップロード、またはファイル内容の貼り付け）。
+4. Claude Code: main から作業ブランチを作成し、`unity/ProjectSettings/` と `unity/Packages/` に反映して、差分を確認のうえ Pull Request を作成する。
+5. レビュー・マージ後、Muse: `git pull` し、検証用コピーを作り直して再実行する。
+   「6. Unity が生成したファイルの確認」で、新たに生成されるファイルがほぼなくなることを確認する。
+
+### Git 管理対象と対象外
+
+| Git 管理対象 | Git 管理対象外 |
+| --- | --- |
+| C# ソースコード（`Assets/Editor/*.cs`） | `Library/`、`Temp/`、`Logs/`、`obj/`、`UserSettings/` |
+| ソース資産・フォルダの `.meta`（`Editor.meta`、`Models.meta`、`Scenes.meta`、`SampleHouseBuilder.cs.meta`） | ビルド成果物（`Build/`、`Builds/`） |
+| プロジェクト設定（`ProjectSettings/`） | 実行時にコピーされる FBX（`Assets/Models/*.fbx`）とその `.meta` |
+| パッケージ設定（`Packages/manifest.json`、`packages-lock.json`） | 実行時に生成されるシーン（`Assets/Scenes/SampleHouse.unity`）とその `.meta` |
+| | Unity のライセンスファイル（`*.ulf`、`*.alf`）、認証情報 |
+
+生成資産の `.meta` を Git 管理しないため、`.meta` が失われると FBX の GUID が変わります。
+ただしシーンは毎回その時点の FBX を参照して作り直し、インポート設定もコードで毎回適用するため、参照切れや設定の喪失は起きません。
+
+### 検証状況
+
+Claude Code 側で実施した検証:
+
+| 項目 | 結果 |
+| --- | --- |
+| C# の構文チェック（.NET SDK 8 / C# 9） | 構文エラーなし |
+| 使用している Unity API のシグネチャを最小限のスタブで再現したうえでのコンパイル | エラー・警告なし（スタブは Unity のドキュメントに基づく手書きのため、実際の Unity 6000.3.10f1 の API との一致は未確認） |
+| `.gitignore` の判定（`git check-ignore`） | 生成 FBX・生成シーンとその `.meta`、`Library` 等、`*.ulf` が除外され、ソースとフォルダの `.meta` が除外されないことを確認 |
+
+Unity Editor での実行は行っていないため、Unity 上でのコンパイルと動作は未確認です。
+
+Muse 側で実施が必要な検証（「Muse での実行方法（検証用コピー）」の手順）:
+
+1. 検証用コピーでプロジェクトが初期化され、`SampleHouseBuilder.cs` がコンパイルできること
+2. 1 回目の実行が終了コード 0 で終了し、ログにメッシュ 7 個・マテリアル 5 種類・Bounds・カメラ位置が出力されること
+3. 2 回目の実行も終了コード 0 で、FBX の GUID が維持され、オブジェクトが重複しないこと
+4. FBX のパスを未指定・存在しないパスにした場合に、それぞれ終了コード 2・3 になること
+5. マテリアルの色が Blender の設定と一致すること（ログの色の値で確認）
+6. Unity が生成した `ProjectSettings/*.asset`、`Packages/packages-lock.json` と、書き換えられたファイルの差分
+7. リポジトリの作業ツリーが汚れていないこと（`git status --short` が空）
+8. ピークメモリと処理時間
+
 ## 実行環境
 
 Muse の OS・ハードウェア・ストレージ・ディレクトリ配置、Blender・Unity の詳細、WebGL ビルド設定、
@@ -157,5 +421,6 @@ Unity ライセンス運用などは [docs/environment.md](docs/environment.md) 
 | Unity ライセンス | Unity Personal 認証済み（VM 交換時は再認証が必要） |
 | Blender → Unity 連携（FBX） | 検証済み（メッシュ 7 個・マテリアル 5 種類が一致、座標系・スケール正常） |
 | WebGL ビルド・表示 | 検証済み（Windows PC の Chrome で表示を確認） |
-| Unity プロジェクト | Muse のテスト用プロジェクト（`/home/hatch/workspace/tests/cc-muse/`）で検証済み。リポジトリには未作成 |
+| Unity プロジェクト（リポジトリ） | `unity/` に雛形と `SampleHouseBuilder.cs` を作成済み（Unity Editor でのコンパイル・実行は未検証） |
+| Unity テスト用プロジェクト（Muse） | `/home/hatch/workspace/tests/cc-muse/` で FBX 連携・WebGL ビルドを検証済み |
 | Git LFS | 未設定 |

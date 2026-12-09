@@ -32,6 +32,15 @@ ExportedObj/
 .consulo/
 # 注意: Unity の .meta ファイルは Git 管理対象（除外しない）
 
+# Unity: 実行時に生成・コピーされる資産とその .meta（SampleHouseBuilder が毎回再生成する）
+# - Assets/Models/ の FBX は Blender の出力を実行時にコピーしたもの
+# - Assets/Scenes/SampleHouse.unity は FBX から自動生成されるサンプルシーン
+# フォルダ自体（Models.meta / Scenes.meta / .gitkeep）は Git 管理する
+/unity/Assets/Models/*.[Ff][Bb][Xx]
+/unity/Assets/Models/*.[Ff][Bb][Xx].meta
+/unity/Assets/Scenes/SampleHouse.unity
+/unity/Assets/Scenes/SampleHouse.unity.meta
+
 # ===== Blender =====
 *.blend1
 *.blend2
