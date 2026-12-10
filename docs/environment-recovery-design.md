@@ -536,8 +536,14 @@ URL が 30 秒以内に現れない場合は、監視プロセスに CLI の停�
 3. `unity-cli license status`（タイムアウト 60 秒）の出力に `Unity Personal` と `Assigned` が含まれることを確認（U6）
 4. 成功で `activated`。失敗は終了コード 85（activate 失敗）・86（status 不一致）
 
-`activate` と `status` は短時間で終わり、標準出力を待てるため、スクリプトの直接の子として起動する（`setsid`。出力は許可リストで絞って記録）。
-認証ブローカーを新たに起動した場合に備え、実行前後で 8.8 の確認を行い、追跡外のブローカーが増えていれば報告する。
+`activate` と `status` も `auth login` と同じく、**セッション監視プロセスの直接の子**として起動する（STEP 9-3b-3 で方式を統一。7.11）。
+依頼は 7.4 と同じ `supervisor/request`（`action=activate`・`status`）で行い、結果は `supervisor/activate-result`・`supervisor/status-result` に原子的に書かれる。
+出力は監視プロセスがパイプで受け取り、許可リストに一致する定型文だけを残す。`status` の出力から `Unity Personal`・`Assigned` の有無だけを結果ファイルに記録する。
+これにより、`activate` 中に CLI が認証ブローカーを起動した場合も監視プロセスが起動時から追跡でき（subreaper）、スクリプトの中断・終了の影響を受けない。
+`status` の表示と `cleanup` では 8.8 の確認を行い、追跡外のブローカーがあれば報告する。
+
+`activate` の成否が不明（タイムアウト・中断・監視プロセスの消失）の場合は状態ファイルに `activate_state=unknown` を記録し、
+次の `activate` は `license activate` を再実行せずに先に `license status` を確認する（Personal / Assigned なら `activated`、そうでなければ 86 で停止し再実行しない）。
 
 `--accept-eula` は Unity Personal の利用規約への同意を意味する。ユーザーは本プロジェクトの初期段階で Unity Personal の規約に同意済みである。
 規約の改定などで追加の同意が必要な旨が表示された場合は、自動で進めず報告する。
@@ -577,7 +583,7 @@ URL が 30 秒以内に現れない場合は、監視プロセスに CLI の停�
 ### 7.10 実装状況（STEP 9-3b-2）
 
 `scripts/restore_unity_license.sh` の `prepare`・`status`・`cleanup`・`--help` と、セッション監視プロセス `scripts/lib/license_supervisor.py` を実装した。
-`login`・`login-wait`・`activate`・`verify`・`run` は未実装で、指定した場合は未実装である旨を表示して終了コード 2 で停止する。Unity CLI は起動しない。
+`login`・`login-wait`・`activate`・`verify`・`run` は STEP 9-3b-2 の時点では未実装で（指定すると終了コード 2）、STEP 9-3b-3 で実装した（7.11）。
 使い方は [README](../README.md) の「Unity ライセンス復旧セッションの準備」を参照。
 
 **実装した範囲**: 7.2（1〜8。7.2.1 を含む）、7.7、6 章（6.2〜6.8）、8.1〜8.5・8.7（認証ブローカー・ログイン CLI に関わる部分を除く）、10.1〜10.6 のうち prepare・status・cleanup に関わるもの、
@@ -629,6 +635,73 @@ apt・dpkg はスタブ）。Muse の実機では上記を確認した。
 - 開始前から存在する読み取り不能なプロセスが、後から読み取り不能な形で隔離ディレクトリを参照した場合は検出できない（制約）
 - 開始後に出現した読み取り不能なプロセスが cleanup の呼び出し元の祖先でない場合は、安全側で 88 になる可能性がある
 
+### 7.11 実装状況（STEP 9-3b-3）
+
+`restore_unity_license.sh` の `login --user-ready [--detach]`・`login-wait`・`activate`・`verify`・`run` を実装し、`prepare`・`status`・`cleanup` と監視プロセス
+（`license_supervisor.py`）を拡張した。`restore_environment.sh` からの呼び出しは STEP 9-3b-4 で実装する。
+
+**方式の統一: Unity CLI はすべて監視プロセスの直接の子**。7.5 の当初の設計（`activate`・`status` はスクリプトの直接の子）を改め、`auth login`・`license activate`・`license status` の
+いずれも監視プロセスが起動する（7.5・8.2 を更新）。理由: (1) `activate` が認証ブローカーを起動した場合も、subreaper の監視プロセスが起動時から追跡できる（スクリプトの子だと、
+スクリプトの終了でブローカーが init に引き取られ追跡が途切れる）、(2) 終了コードの受け取り・タイムアウト・出力の許可リスト・結果ファイルの書き方を 1 か所にまとめられる、
+(3) スクリプトの中断・別の実行セッションからの呼び出しの影響を受けない。
+
+**監視プロセスとの受け渡し**
+
+| ファイル（`<隔離>/supervisor/`） | 書く側 | 内容 |
+| --- | --- | --- |
+| `request` | スクリプト（一時ファイルからの置き換え。送信後に pidfd で SIGUSR1） | `session_id`・`boot_id`・`request_id`・`action`（`stop`・`login`・`activate`・`status`・`cancel`）・`job`・`attempt` |
+| `response` | 監視プロセス | 依頼の受理（`accepted yes/no`）と理由（`job_running`・`previous_cli_still_running`・`invalid_attempt` など）。スクリプトは 15 秒待つ |
+| `login-result`・`activate-result`・`status-result` | 監視プロセス（7.4 の原子的な置き換え） | 7.4 の項目に `job`・`request_id`・`reason`・`cli_exited`・`url_issued`・`url_at`・`messages`（件数）を追加。`status-result` には `personal`・`assigned`（yes/no）だけを加える。`running` の間は 5 秒ごとに `heartbeat_at` を更新する。URL・トークン・CLI の出力は含めない |
+| `<隔離>/login/url`・`login/messages` | 監視プロセス（0600） | URL（表示直後にスクリプトが削除）と、許可リストに一致した定型文（ログへ転記した後に削除） |
+
+スクリプトは結果ファイルを、通常のファイル・所有者が実行ユーザー・0600 で、`session_id`・`boot_id`・`job`・`attempt`・`request_id` が状態ファイルと一致する場合だけ使う
+（以前の試行・別セッションの結果は使わない）。CLI の実行中も監視プロセスのメインループ（0.2 秒間隔の子孫の走査・heartbeat・依頼の処理）は止まらない。出力は非ブロッキングのパイプで読み、
+CLI の終了は `waitpid`（subreaper の回収処理）で受け取る（`Popen.wait` は使わない）。同時に実行できる CLI は 1 つで、前の CLI が終了を確認できない間は新しい依頼を拒否する。
+
+**出力の扱い**: 1 行ごとに、URL（`https://` で始まる語）は最初の 1 件だけを `login/url` に書き、それ以外の行は「`://`・`@`・24 文字以上のトークン状の文字列・制御文字を含まず、
+許可リストの語（success・logged in・error・timeout・license・personal・assigned・activat・limit など）を含む」場合だけ、200 文字までを `login/messages` に残す。
+残りは破棄する。監視プロセスのログには「URL を発行した」ことと期限だけを書く。
+
+**状態遷移（STEP 9-3b-3 で使うもの）**
+
+```
+prepared ─login（URL 表示）→ login_started ─login-wait（exit 0）→ logged_in ─activate（Personal・Assigned）→ activated ─cleanup→ cleaned ─verify（有効）→ verified
+ ↑   │                        │                                  │
+ │   └ URL が出ない・失敗（84）  ├ 失敗・timed_out・cancelled（84）→ prepared   ├ activate 失敗（85）・status 不一致（86）→ logged_in のまま
+ │                            ├ 期限 + 30 秒で未確定（89）→ prepared       └ 成否不明 → activate_state=unknown（次回は status を先に確認）
+ └────────────────────────────┤ 監視プロセスの消失（89）→ cleanup_pending
+                              └ heartbeat の途絶・結果ファイルの不正（89）→ 状態は変えない
+login・activate 直前の隔離の再確認の失敗（83）→ 後片付け → aborted（未完了なら cleanup_pending）
+cleanup: activated（または activate_state=ok）からは cleaned、それより前は aborted、未完了は cleanup_pending（88）
+verify: 無効（198）→ 87、判定不能 → 90（いずれも cleaned のまま。再実行できる）
+```
+
+状態ファイルに `login_request_id`・`login_url_at`・`login_deadline`・`activate_attempts`・`activate_request_id`・`activate_job`・`activate_state`（空・`unknown`・`failed`・`ok`）を追加した。
+
+**設計からの具体化・変更点**
+
+| 項目 | 設計 | 実装と理由 |
+| --- | --- | --- |
+| `activate`・`status` の起動者 | 7.5・8.2: スクリプトの直接の子 | 監視プロセスの直接の子（上記「方式の統一」） |
+| `verify` の判定不能 | 11.2 に該当なし（87 は無効のみ） | 終了コード 90 を追加した。判定できない場合に 87（無効）として案内すると、不要な再認証を促すため |
+| 認証ブローカーの識別 | 8.3: 起動時から追跡した子孫 | 所有の根拠は従来どおり継続追跡だけで、役割（表示・停止順）の判定にだけ、コマンドラインに `--internal-auth-broker-serve` を含むかを使う（記録はしない）。開始後に現れた追跡外のブローカー（同じ引数）は `inspect` で `untracked_broker` として報告するだけで、シグナルを送らない |
+| exec 後の識別情報 | 8.4 | fork 直後に記録した子孫が後から exec した場合、pidfd が終了しておらず starttime が一致するときに限り、実行ファイル・役割を更新する |
+| PID の再利用 | 8.4 | 走査で、記録済みの PID が終了済み、または starttime が異なる場合は、別の記録として追加する（古い記録は終了済みにする） |
+| 追跡記録の件数 | 8.3 | 終了済み・pidfd を閉じた記録が 300 件を超えた場合、古いものから追跡記録から外す（停止処理の間は外さない）。CLI のスタブ・実際の CLI が短命のプロセスを多数起動しても記録が増え続けないようにするため |
+| login-wait の heartbeat 途絶 | 7.4 の表に明記なし | 結果ファイル・監視プロセスの heartbeat が 30 秒を超えて途絶えた場合は、状態を変えずに 89（再実行で判定できる） |
+| URL 表示前の login の中断 | 10.3: CLI の停止を依頼、`prepared` | 同じ。試行回数は依頼の前に加算しているため 1 回分を消費する（自動で再試行しないため、URL を受け取れなかった試行も数える） |
+| activate の中断 | 10.3: 直接の子に SIGTERM | 監視プロセスに停止（`cancel`）を依頼する。`activate_state=unknown` とし、次回は status を先に確認する |
+| activate の成否不明の扱い | 7.5・7.6 | タイムアウト・中断・監視プロセスの消失は `unknown`。次の `activate` は `license activate` を再実行せず、`license status` が Personal・Assigned なら `activated`、そうでなければ 86 で停止する（自動で activate を再実行しない） |
+| run のロック | 7.9 | `run` は最初に 1 回だけロックを取り、各フェーズはロックを取らない内部関数として呼ぶ（二重ロックによるデッドロックの回避）。標準入力・標準出力が端末でない場合は、分割モードの手順を表示して 80 で停止する（ユーザー操作を自動化しない） |
+| verify の前提 | 7.8 | 状態 `cleaned`・`verified` に加え、隔離ディレクトリがなく、復旧セッションのプロセス（監視プロセス・追跡記録）が残っていないこと。ライセンス判定は `license_probe.sh`（`restore_environment.sh` と共通）を使い、最小プロジェクト以外の Unity プロジェクトは変更しない |
+| Bash 5.2 の不具合の回避 | — | Bash 5.2.21 で、`[[ ]]`・`case` の中のコマンド置換の実行中に SIGINT を受けると、trap の実行が構文エラーになり終了コードが 2 になることがある（コンテナで再現。後片付けは実行される）。中断され得る箇所では、コマンド置換の結果を先に変数へ代入してから比較する形に書き換えた（動作は同じ） |
+
+**検証状況**: 開発環境で `scripts/tests/test_restore_unity_license.sh` を実行した（Unity CLI・`unity-run` はスタブ。実際の `dbus-daemon`・`gnome-keyring-daemon`・`secret-tool` を使用）。
+Muse での実機確認（14.2 の M4・M6・M7・M8）は未実施。
+
+**残る未検証事項**: 実際の Unity CLI の出力形式（URL の行・成功・失敗の文言。U5〜U7）、実際の認証ブローカーの起動方法・終了（U2）、Unity CLI から隔離キーリングへのアクセス（U18）、
+有効化上限に達した場合の出力（U4）、Muse の標準入力での `run`（U3）、分割実行の間の結果ファイルの受け渡し（U16 の Unity CLI を含む部分）。
+
 ## 8. 認証ブローカーと所有プロセスの管理
 
 ### 8.1 原則
@@ -646,7 +719,8 @@ apt・dpkg はスタブ）。Muse の実機では上記を確認した。
 | 区分 | 扱い |
 | --- | --- |
 | 監視プロセスが起動時から追跡したプロセス（8.3） | 所有。8.5 の確認後に SIGTERM |
-| スクリプトが直接起動した短時間のプロセス（`license activate`・`status`、`secret-tool`、`dbus-send`） | 所有（直接の子、`$!` と識別情報を起動直後に記録）。終了を `wait` で待つ |
+| Unity CLI（`auth login`・`license activate`・`license status`） | **すべて監視プロセスの直接の子**として起動する（STEP 9-3b-3。7.11）。監視プロセスが `Popen` 直後に PID・starttime・boot_id・uid・exe を記録して pidfd を取得し、子孫（ブローカー）は subreaper として引き取って追跡する。終了は監視プロセスが `waitpid` で受け取り、結果ファイルに書く |
+| `verify` が直接起動する短時間のプロセス（`secret-tool`、`dbus-send`。`license_supervisor.py verify` の子） | 所有（直接の子、起動直後に pidfd を取得）。終了を待つ。タイムアウト時は SIGTERM のみ |
 | 復旧処理の開始前から存在したプロセス | 対象外。開始時に Unity CLI・`dbus-daemon`・`gnome-keyring-daemon` に該当し得るプロセスの PID・starttime を記録し、照合で除外する（記録は除外のためだけに使い、所有の判定には使わない） |
 | 他の復旧セッションのプロセス | 対象外。状態ファイル・結果ファイルはセッション ID と boot_id で区別し、一致しない記録に基づく操作は行わない |
 | 追跡外のブローカー（開始前から存在、別セッション、追跡が途切れて新たに見つかったもの） | 対象外。存在と、補強材料（専用 D-Bus への接続、SID）から推定される関係を報告するだけ |
@@ -782,7 +856,8 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 | `login`（URL 表示前） | 監視プロセスに CLI の停止を依頼 | `prepared` |
 | `login --detach`（URL 表示後に終了した後） | 対象外（CLI と監視プロセスは意図的に動作を続ける） | `login_started` |
 | `login-wait` | 何もしない（待機をやめるだけ。再実行で判定できる） | 変更なし |
-| `activate` | 実行中の `unity-cli` に SIGTERM（直接の子）。有効化の成否は不明として `license status` の確認を案内 | `logged_in` |
+| `activate` | 監視プロセスに実行中の `unity-cli` の停止（SIGTERM）を依頼する。有効化の成否は不明として `activate_state=unknown` を記録し、次回は `license status` を先に確認する | `logged_in` |
+| `run` | 実行中のフェーズの中断処理の後、`cleanup` を行う | `aborted`・`cleaned`（`activate` 成功後）・`cleanup_pending` |
 | `cleanup` | 中断した時点までの結果を記録。再実行で続きから行う | `cleanup_pending` |
 | `verify` | Unity Editor のプロセスグループを停止（`run_pipeline.sh` と同じ） | `cleaned` |
 
@@ -805,6 +880,7 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 | `login-wait` の待機 | 期限（URL 発行 + 330 秒）+ 30 秒 |
 | 監視プロセスの heartbeat の途絶 | 30 秒 |
 | `license activate` / `license status` | 120 秒 / 60 秒 |
+| 監視プロセスへの Unity CLI の依頼の応答（`supervisor/response`） | 15 秒 |
 | SIGTERM 後の終了待ち | 15 秒 |
 | 監視プロセスへの停止依頼の応答 | 60 秒（追跡プロセスの終了待ちを含む） |
 | 監視プロセスの寿命の上限 | 3 時間 |
@@ -892,9 +968,10 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 | 82 | D-Bus・キーリング・監視プロセスの起動失敗（`dbus-daemon`・`python3` がない、subreaper・pidfd が使えない場合を含む） |
 | 83 | 隔離の検証の失敗（6.7 の I1〜I8。`secret-tool` による確認の失敗を含む）。Unity CLI は起動していない |
 | 84 | ユーザーの準備未完了、URL が出力されない、サインインの失敗・タイムアウト・中止、試行回数超過 |
-| 85 | `license activate` の失敗（有効化上限の可能性を含む） |
-| 86 | `license status` が Unity Personal / Assigned でない、または判定できない |
+| 85 | `license activate` の失敗（有効化上限の可能性を含む）・タイムアウト。activate 中の監視プロセスの消失（`cleanup_pending`） |
+| 86 | `license status` が Unity Personal / Assigned でない、または判定できない（成否不明の activate の後の確認を含む） |
 | 87 | コールド状態での Unity Editor 起動確認でライセンス無効（198） |
+| 90 | コールド状態での Unity Editor 起動確認で判定できない（タイムアウト・その他の失敗。STEP 9-3b-3 で追加。7.11） |
 | 88 | 後片付けの未完了（識別できない・終了しないプロセス、削除できないディレクトリ） |
 | 89 | ログインの結果不明（監視プロセスの消失、結果ファイルの欠落・不一致、期限超過） |
 | 130 / 143 | SIGINT / SIGTERM による中断 |

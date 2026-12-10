@@ -84,7 +84,9 @@ ensure_private_dir() {
     if [[ ! -d "${dir}" ]]; then
         mkdir -p -- "${dir}" 2>/dev/null || { err "ディレクトリを作成できません: ${dir}"; return 1; }
     fi
-    if [[ "$(stat -c '%u' -- "${dir}" 2>/dev/null)" != "$(id -u)" ]]; then
+    local owner me
+    owner="$(stat -c '%u' -- "${dir}" 2>/dev/null || true)"; me="$(id -u)"
+    if [[ "${owner}" != "${me}" ]]; then
         err "所有者が実行ユーザーではないため使用しません: ${dir}"
         return 1
     fi
@@ -124,9 +126,11 @@ cleanup_state_tmp() {
 # 状態ファイルからキーの値を読む（eval を使わない）。所有者が自分で、グループ・その他に書き込み権限がない通常ファイルのみ
 #   $1: ファイル $2: キー
 read_state_value() {
-    local file="$1" want="$2" key value
+    # Bash 5.2 では [[ ]] 内のコマンド置換中の SIGINT で trap が壊れることがあるため、先に変数へ代入する
+    local file="$1" want="$2" key value owner me
     [[ -f "${file}" && ! -L "${file}" ]] || return 1
-    [[ "$(stat -c '%u' -- "${file}")" == "$(id -u)" ]] || return 1
+    owner="$(stat -c '%u' -- "${file}")"; me="$(id -u)"
+    [[ "${owner}" == "${me}" ]] || return 1
     (( (8#$(stat -c '%a' -- "${file}")) & 8#022 )) && return 1
     while IFS=$'\t' read -r key value; do
         if [[ "${key}" == "${want}" ]]; then
