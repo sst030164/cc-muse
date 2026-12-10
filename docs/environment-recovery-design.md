@@ -57,21 +57,23 @@ VM 交換後に次の作業を、再現可能かつ安全に行えるように�
 
 | ID | 事項 | 本書での扱い |
 | --- | --- | --- |
-| U1 | **一時キーリングの完全隔離**（`XDG_DATA_HOME`・`XDG_RUNTIME_DIR`・`--control-directory`・専用 D-Bus アドレスで、既存キーリング・既存 D-Bus に一切触れないこと） | 6 章の方式を第一案とし、実機テストで検証する。検証できなかった場合は実測済みの方式（環境変数を変えない作成・削除）に戻す選択肢を残す |
-| U2 | **認証ブローカーの自動追跡・終了** | 8 章の方式で所有権を判定し、確実に識別できた場合のみ SIGTERM を送る。識別できない場合は終了せず報告する |
-| U3 | **Muse での対話的な標準入力** | 対話モードと分割モード（7.4）の両方を用意する。分割モードを既定の推奨とする |
+| U1 | **一時キーリングの完全隔離**。特に、`XDG_DATA_HOME`・`XDG_RUNTIME_DIR`・`--control-directory`・専用 D-Bus アドレスの指定で、キーリングの保存先・制御ソケット・D-Bus ソケットが隔離ディレクトリ内に収まり、既存のキーリング・D-Bus・認証情報に一切触れないこと（`XDG_DATA_HOME` 等でキーリングの保存先が変わること自体が未検証） | 6 章の隔離方式を第一案とし、毎回の実行で隔離の成立を検証する（6.7）。**検証できなければ停止し、既存のキーリングに影響し得る方式へ自動でフォールバックしない**。STEP 9-3 の最初の作業として Muse で事前検証する（13.4） |
+| U2 | **認証ブローカーの自動追跡・終了**。監視プロセスを子プロセスの引き取り役（subreaper）にすることで、ブローカーが二重 fork・`setsid` しても監視プロセスの子孫として起動時から追跡できること | 8 章の方式で、起動時から継続して追跡できたプロセスだけを終了対象とする。追跡できなかったブローカーは終了せず、手動対応を案内する |
+| U3 | **Muse での対話的な標準入力** | 対話モードと分割モード（7.4）の両方を用意し、分割モードを既定の推奨とする |
 | U4 | **ライセンス有効化上限に達した場合の対応** | 自動対応しない。失敗として報告し、ユーザーの手動対応を案内する（7.6） |
-| U5 | `unity-cli auth login` が標準入力を必要とせず、URL を標準出力に表示した後、サインイン完了まで待機して終了する | 出力の捕捉方法を 7.4 で設計。実機で確認する |
+| U5 | `unity-cli auth login` が標準入力を必要とせず、URL を出力した後、サインイン完了まで待機して終了コードで結果を返す | 監視プロセスが出力を受け取り、終了コードを結果ファイルに記録する（7.4）。実機で確認する |
 | U6 | `unity-cli license status` の出力に `Unity Personal`・`Assigned` が含まれる形式 | 文字列の照合で判定。形式が異なれば「判定不能」として停止する |
 | U7 | Unity CLI がトークンを Secret Service（D-Bus 経由のキーリング）に保存し、それ以外の秘密情報を `HOME` 配下に書き込まない | 実機で、実行前後の `~/.config`・`~/.local/share`・`~/.cache` の変更ファイル一覧（内容は読まない）を記録して確認する |
-| U8 | Unity Editor のライセンス権利ファイルの場所は `XDG_DATA_HOME`・`XDG_RUNTIME_DIR` の変更の影響を受けない | Unity CLI・Editor には `XDG_*` を変更した環境を渡さない設計で回避する（6.3） |
+| U8 | Unity Editor のライセンス権利ファイルの場所は `HOME` で決まり、`XDG_*` の変更を Unity CLI・Editor に渡さなければ影響を受けない | Unity CLI・Editor には `HOME`・`XDG_*` を変更した環境を渡さない（6.3） |
 | U9 | `dbus-daemon` は Muse の基本イメージに含まれる | 欠落時は報告のみ（パッケージ名を推測して追加しない） |
-| U10 | `gnome-keyring-daemon --control-directory` と `dbus-daemon --address=unix:path=...` が Ubuntu 24.04 の版で期待どおり動く | 実機テストで確認 |
-| U11 | Muse のカーネルで `pidfd_open`（Linux 5.3 以降）と `pidfd_send_signal` が利用できる | 実行時に判定し、利用できない場合は starttime による検証のみで送信する（8.5） |
+| U10 | `gnome-keyring-daemon --control-directory` と `dbus-daemon --address=unix:path=...` が Ubuntu 24.04 の版で期待どおり動く | 6.7 の検証に含める。動かなければ停止する |
+| U11 | Muse のカーネル・Python で `pidfd_open`・`pidfd_send_signal`・`prctl(PR_SET_CHILD_SUBREAPER)` が利用できる | 監視プロセスの起動時に判定する。subreaper が使えない場合は所有権の追跡が成立しないため、ログインを開始せずに停止する（8.6） |
 | U12 | 空の依存関係の最小 Unity プロジェクトでの起動確認は、フルプロジェクトより短時間・低メモリで済む | 実機で計測する |
 | U13 | 最小プロジェクトでもライセンス無効時は終了コード `198` またはログのライセンスエラーになる | 次回の VM 交換時に確認する |
 | U14 | WebGL Build Support の有無は `Editor/Data/PlaybackEngines/WebGLSupport/` の存在で判定できる | 実機で配置を確認する |
-| U15 | `/tmp` が VM 交換で消える（隔離ディレクトリの置き場所として妥当） | キーリングは隔離ディレクトリ内でもパスワードで暗号化されるため、仮定が外れても平文の秘密は残らない |
+| U15 | `/tmp` が VM 交換で消える（隔離ディレクトリの置き場所として妥当） | キーリングはパスワードで暗号化されるため、仮定が外れても平文の秘密は残らない |
+| U16 | 監視プロセス（`python3 -I` の補助処理）が、別の呼び出し（`login --detach` の終了後）でも動き続け、結果ファイルを書けること | 7.4 の結果ファイル方式で設計。監視プロセスの消失は「終了コード不明」として安全側で停止する |
+| U17 | 監視プロセスは子孫プロセスの祖先であるため、`ptrace_scope=1` の下でも子孫の `/proc/PID/exe` を取得できる | 取得できない子孫は識別情報が揃わないため、終了対象にしない（8.7） |
 
 ## 4. 全体構成
 
@@ -93,10 +95,11 @@ VM 交換後に次の作業を、再現可能かつ安全に行えるように�
 
 ### 4.2 スクリプトの役割
 
-| スクリプト | 役割 | 環境の変更 |
+| スクリプト・プロセス | 役割 | 環境の変更 |
 | --- | --- | --- |
 | `scripts/restore_environment.sh` | VM 交換後の入口。環境を確認し、ライセンス無効時のみ `restore_unity_license.sh` を呼ぶ | `--check-only` ではなし（ログ・状態記録と、ライセンス確認用プロジェクトの `Library` 作成のみ）。通常モードでもライセンス以外は確認のみ |
 | `scripts/restore_unity_license.sh` | 4.1 の手順をフェーズに分けて実行する | OS パッケージの導入、隔離ディレクトリ・D-Bus・キーリングの作成と削除、Unity CLI による認証・有効化 |
+| セッション監視プロセス（`restore_unity_license.sh` が起動する `python3 -I` の補助処理） | 復旧セッションで起動するプロセス（D-Bus、キーリング、Unity CLI、認証ブローカー）の親・引き取り役（subreaper）となり、起動時から追跡・記録し、結果ファイルを書き、後片付けを行う（8 章） | なし（自身が起動したプロセスの管理のみ） |
 | `scripts/run_pipeline.sh`（既存） | Blender → Unity → WebGL → ZIP | 変更しない（12 章） |
 
 共通処理（ログ、ロック、プロセス判定、所有プロセスの記録と停止）は `scripts/lib/` 配下のライブラリに置く案とする（13.1）。
@@ -116,13 +119,16 @@ restore_environment.sh [--check-only]
   └─ 4. 状態記録とサマリー
 
 restore_unity_license.sh <フェーズ>
-  prepare  : パッケージ確認・導入 → 隔離ディレクトリ → D-Bus → キーリング → secret-tool 確認
-  login    : ユーザーの準備完了を確認 → サインイン URL を発行 → 完了を待つ（タイムアウトあり）
-  activate : license activate → license status の確認
-  cleanup  : 所有するプロセス（ブローカー・キーリング・D-Bus）の停止 → 隔離ディレクトリの削除
-  verify   : コールド状態で最小プロジェクトの Unity Editor 起動を確認
-  run      : prepare → login → activate → cleanup → verify を対話的に連続実行
-  status   : 復旧セッションの状態を表示（変更なし）
+  prepare    : パッケージ確認・導入 → 隔離ディレクトリ → セッション監視プロセスの起動
+               → 監視プロセスが D-Bus・キーリングを起動 → 隔離の検証（6.7。失敗なら停止・後片付け）
+  login      : 隔離の再確認 → ユーザーの準備完了を確認 → 監視プロセスが Unity CLI を起動して URL を発行
+               （--detach: URL を表示して戻る／既定: そのまま login-wait と同じ待機を行う）
+  login-wait : 監視プロセスが書いた結果ファイルを読み、サインインの成否を判定（7.4）
+  activate   : 隔離の再確認 → license activate → license status の確認
+  cleanup    : 監視プロセスに停止を依頼し、追跡したプロセスの停止を確認 → 隔離ディレクトリの削除
+  verify     : コールド状態で最小プロジェクトの Unity Editor 起動を確認
+  run        : prepare → login → activate → cleanup → verify を対話的に連続実行
+  status     : 復旧セッションの状態を表示（変更なし）
 ```
 
 ## 5. restore_environment.sh
@@ -221,7 +227,7 @@ machine-id の変化だけでライセンス無効と断定せず、Unity Editor
 | モード | 動作 | 終了コード |
 | --- | --- | --- |
 | `--check-only` / `none` | 無効であること、machine-id の変化の有無、復旧コマンドを表示 | 74 |
-| `split`（標準入力が端末でない場合の既定） | `restore_unity_license.sh prepare` を実行し、成功したら次に実行すべきコマンド（`login` 以降）を表示して終了 | prepare 成功時 77（ユーザー操作待ち）、失敗時 76 |
+| `split`（標準入力が端末でない場合の既定） | `restore_unity_license.sh prepare` を実行し、成功したら次に実行すべきコマンド（`login --user-ready --detach`、`login-wait`、`activate`、`cleanup`、`verify`）を表示して終了。prepare が隔離の検証で失敗した場合（83）は、後片付けの結果と手動対応を表示する | prepare 成功時 77（ユーザー操作待ち）、失敗時 76 |
 | `interactive` | `restore_unity_license.sh run` を実行し、成功後に 5.4 を再実行して有効を確認 | 成功 0、失敗 76 |
 
 `restore_unity_license.sh` の終了コードはサマリーと状態ファイルに記録する。
@@ -236,27 +242,36 @@ machine-id の変化だけでライセンス無効と断定せず、Unity Editor
 
 ### 6.1 方針
 
-- 復旧処理専用の隔離ディレクトリを作り、D-Bus・キーリングのファイル・ソケットをその中に閉じ込める
-- 既存のキーリング（`~/.local/share/keyrings` など）、既存の D-Bus セッション、既存の認証情報は読み書き・削除しない
-- 隔離の範囲は「D-Bus デーモンとキーリングデーモン」に限定し、Unity CLI・Unity Editor には `XDG_*` を変更した環境を渡さない（U8）
+- 第一案は「専用 D-Bus・専用キーリング・専用ディレクトリ」への隔離とする。D-Bus デーモンとキーリングデーモンは復旧セッション専用に起動し、
+  ソケット・キーリングファイル・制御ディレクトリを隔離ディレクトリ内に置く
+- `XDG_DATA_HOME` 等の指定でキーリングの保存先が隔離ディレクトリ内に変わることは**未検証**である（U1）。そのため、毎回の実行で隔離が成立したことを検証し（6.7）、
+  成立を確認できた場合だけ Unity CLI の認証に進む
+- **隔離の成立を確認できない場合は停止する。既存のキーリングに影響し得る方式（`XDG_*` や D-Bus アドレスを指定しない方式、既定のセッションバスの利用など）へ自動でフォールバックしない**。
+  停止時は原因と必要な手動対応を報告する（6.8）
+- 既存の D-Bus セッション、既存のキーリング（ファイル・デーモン）、既存の認証情報を読み書き・変更・削除しない
+- `HOME` は変更しない。`XDG_*` を変更するのは D-Bus デーモンとキーリングデーモンだけで、Unity CLI・Unity Editor には渡さない。これにより `HOME` 配下にある Unity ライセンス権利ファイルの保存場所を変えない（U8）
+- 実機テストで隔離の成立を確認するまで、本方式は未検証として扱う。事前検証を STEP 9-3 の最初の作業とする（13.4）
+
+> 補足: 実測済みの手順（4.1）は、環境変数を変えずに一時キーリングを作成・削除する方式である。本設計はこれを既定の動作としては採用しない。
+> 隔離方式が Muse で成立しないと分かった場合の代替方式は、STEP 9-3 の事前検証の結果を踏まえて改めて設計し、ユーザーの判断を得てから採用する。
 
 ### 6.2 隔離ディレクトリ
 
 | 項目 | 内容 |
 | --- | --- |
-| 作成 | `mktemp -d /tmp/cc-muse-license.XXXXXXXX`（モード 0700、所有者は実行ユーザー） |
-| 構成 | `runtime/`（0700、`XDG_RUNTIME_DIR`）、`runtime/bus`（D-Bus ソケット）、`runtime/keyring/`（キーリングの制御ディレクトリ）、`data/`（0700、`XDG_DATA_HOME`。キーリングファイルは `data/keyrings/`）、`login/`（0700、サインイン URL を一時的に置く。7.4） |
+| 作成 | `mktemp -d /tmp/cc-muse-license.XXXXXXXX`（モード 0700、所有者は実行ユーザー）。`umask 077` の下で作成する |
+| 構成 | `runtime/`（0700、`XDG_RUNTIME_DIR`）、`runtime/bus`（D-Bus ソケット）、`runtime/keyring/`（キーリングの制御ディレクトリ）、`data/`（0700、`XDG_DATA_HOME`。キーリングファイルは `data/keyrings/` に作られる想定）、`supervisor/`（0700、監視プロセスの状態・結果ファイル。7.4・8 章）、`login/`（0700、サインイン URL の一時ファイル。7.4） |
 | 目印 | `.cc-muse-license-session`（復旧セッション ID と boot_id） |
 | 置き場所 | `/tmp`（VM 交換で消える想定。U15）。永続領域には置かない |
-| 削除 | `cleanup` フェーズで、所有するプロセスがすべて終了したことを確認してから、目印・パターン（`/tmp/cc-muse-license.*`）・シンボリックリンクでないことを確認して削除する |
+| 削除 | `cleanup` フェーズで、監視プロセスと追跡したプロセスがすべて終了したことを確認してから、目印（セッション ID・boot_id の一致）・パターン（`/tmp/cc-muse-license.*`）・シンボリックリンクでないことを確認して削除する |
 
 ### 6.3 プロセスごとの環境
 
 | プロセス | 渡す環境 |
 | --- | --- |
-| `dbus-daemon` | `env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=<隔離>/runtime XDG_DATA_HOME=<隔離>/data` |
+| `dbus-daemon` | 既存の `DBUS_SESSION_BUS_ADDRESS` を外し、`XDG_RUNTIME_DIR=<隔離>/runtime`、`XDG_DATA_HOME=<隔離>/data` |
 | `gnome-keyring-daemon` | 上記に加え `DBUS_SESSION_BUS_ADDRESS=unix:path=<隔離>/runtime/bus` |
-| `secret-tool` | `DBUS_SESSION_BUS_ADDRESS=unix:path=<隔離>/runtime/bus` のみ変更 |
+| `secret-tool`、隔離の検証で使う `dbus-send` | `DBUS_SESSION_BUS_ADDRESS=unix:path=<隔離>/runtime/bus` のみ変更 |
 | `unity-cli`（認証ブローカーを含む） | `DBUS_SESSION_BUS_ADDRESS=unix:path=<隔離>/runtime/bus` のみ変更。`HOME`・`XDG_*` は変更しない |
 | Unity Editor（verify） | 復旧セッションの環境を一切渡さない（`DBUS_SESSION_BUS_ADDRESS` を外したコールド状態） |
 
@@ -265,38 +280,61 @@ machine-id の変化だけでライセンス無効と断定せず、Unity Editor
 
 ### 6.4 D-Bus
 
-- 第一案: `dbus-daemon --session --fork --print-address=1 --print-pid=1 --address=unix:path=<隔離>/runtime/bus`
+- 監視プロセス（8 章）が `dbus-daemon --session --fork --print-address=1 --print-pid=1 --address=unix:path=<隔離>/runtime/bus` を起動する
   （実測済みの方式に `--address` を加えたもの。U10）
-- `--address` が使えない場合: 実測済みの方式（`--address` なし）に戻す。この場合ソケットの場所は D-Bus の既定になるため、
-  隔離は「専用のデーモンで、アドレスを知っているのはこの処理だけ」という水準になる（U1 として記録）
-- 出力されたアドレスと PID を受け取り、直ちに 8.3 の識別情報を記録する
-- 起動確認: `dbus-send --bus=<アドレス> --dest=org.freedesktop.DBus --print-reply / org.freedesktop.DBus.GetId`（タイムアウト 10 秒）
+- `--fork` で分離したデーモンは、監視プロセスが subreaper であるため監視プロセスの子として引き取られ、起動時から追跡できる（8.3）。`--print-pid` の出力は補強材料として突き合わせる
+- `--address` が受け付けられない、または出力されたアドレスが `unix:path=<隔離>/runtime/bus` でない場合は**停止する**（既定アドレスでの起動にはフォールバックしない）
+- 起動確認: `dbus-send --bus=unix:path=<隔離>/runtime/bus --dest=org.freedesktop.DBus --print-reply / org.freedesktop.DBus.GetId`（タイムアウト 10 秒）
 
 ### 6.5 キーリング
 
-- パスワードは `head -c 32 /dev/urandom | base64` の出力をシェル変数に保持する（ファイル・引数・ログに出さない）
-- `printf '%s' "$password" | gnome-keyring-daemon --unlock --components=secrets --control-directory=<隔離>/runtime/keyring`
-  （`printf` は bash の組み込みのため、パスワードがプロセスのコマンドラインに現れない。実測済みの方式に `--control-directory` を加えたもの。U10）
-- 起動後、パスワード変数を `unset` する。以降のフェーズではパスワードを使わない（キーリングは解錠されたまま残る）
-- キーリングデーモンの PID は、専用 D-Bus 上で `org.freedesktop.secrets` を所有するプロセスの PID
-  （`org.freedesktop.DBus.GetConnectionUnixProcessID`）として取得する。専用 D-Bus のアドレスを知っているのはこの処理だけなので、
-  所有権の根拠になる（8.2）
-- 確認（実測済みの手順 6）: 復旧セッション ID を属性に持つテスト用の項目を `secret-tool store`（値は乱数を標準入力で渡す）→
-  `lookup`（結果はメモリ上で比較し、表示・記録しない）→ `clear` の順に実行する
+- パスワードは監視プロセスが `os.urandom(32)` から生成し、自身のメモリ上にだけ保持する。シェル変数・ファイル・コマンドライン引数・ログには現れない
+- 監視プロセスが `gnome-keyring-daemon --unlock --components=secrets --control-directory=<隔離>/runtime/keyring` を起動し、パスワードをパイプ（標準入力）で渡して直ちにパイプを閉じ、変数を破棄する
+  （実測済みの方式に `--control-directory` を加えたもの。U10）
+- 分離したデーモンは監視プロセスに引き取られ、起動時から追跡される（8.3）
+- 以降のフェーズではパスワードを使わない（キーリングは解錠されたまま残る）
 
-### 6.6 隔離の検証（実機テストで行う。U1）
+### 6.6 キーリングの動作確認（実測済みの手順 6）
 
-- 実行前後で `~/.local/share/keyrings/` のファイル一覧・更新時刻・サイズが変わらないこと（内容は読まない）
-- 既存の D-Bus セッション（あれば）に `org.freedesktop.secrets` の所有者の変化がないこと
-- `cleanup` 後に隔離ディレクトリが残らず、復旧セッションの D-Bus・キーリングのプロセスが残らないこと
+復旧セッション ID を属性に持つテスト用の項目を `secret-tool store`（値は乱数を標準入力で渡す）→ `lookup`（結果はメモリ上で比較し、表示・記録しない）→ `clear` の順に実行する。
+この確認は 6.7 の検証の一部として行う。
+
+### 6.7 隔離の検証（毎回の prepare と、login・activate の直前）
+
+**prepare での検証**（すべて満たす場合だけ `prepared` とする）
+
+| 項目 | 確認内容 |
+| --- | --- |
+| I1. 専用 D-Bus | D-Bus ソケットが `<隔離>/runtime/bus` に存在し、ソケットの所有者が実行ユーザー、親ディレクトリが 0700 |
+| I2. D-Bus デーモンの所有 | ソケットを提供している `dbus-daemon` が、監視プロセスが起動時から追跡しているプロセスである（8.3） |
+| I3. Secret Service の提供者 | 専用 D-Bus 上の `org.freedesktop.secrets` の所有者 PID（`GetConnectionUnixProcessID`）が、監視プロセスが追跡しているキーリングデーモンである |
+| I4. キーリングの保存先 | 6.6 の `store` の後、`<隔離>/data/keyrings/` にキーリングファイルが作られる・更新されている |
+| I5. 制御ディレクトリ | `<隔離>/runtime/keyring/` に制御ソケットがある |
+| I6. 既存キーリングの不変 | 既定の保存先の候補（`$HOME/.local/share/keyrings/`、`/root/.local/share/keyrings/`、`/home/hatch/.local/share/keyrings/` のうち存在するもの）について、prepare 開始前と検証時でファイル一覧・サイズ・更新時刻が一致する（内容は読まない） |
+| I7. 既存 D-Bus の不変 | 呼び出し元に既存のセッションバスがある場合、その `org.freedesktop.secrets` の所有者 PID が開始前と同じ（なければ「なし」のまま） |
+| I8. 動作確認 | 6.6 の `store`・`lookup`・`clear` が成功する |
+
+**login・activate の直前の再確認**: I1〜I3 と I6 を再確認する（別の呼び出しになるため。7.4）。
+
+### 6.8 隔離に失敗した場合
+
+1. Unity CLI を起動せずに停止する（終了コード 83。D-Bus・キーリングの起動自体の失敗は 82）
+2. 監視プロセスに後片付けを依頼し、復旧セッションで起動したプロセスを停止し、隔離ディレクトリを削除する（7.7 と同じ手順）。後片付けが完了しない場合は状態を `cleanup_pending` として残す。
+   `login`・`activate` の直前の再確認で失敗した場合も同じ扱いとする（そのフェーズの Unity CLI は起動しない。`activate` 前の失敗のため状態は `aborted`）
+3. 既存のキーリング・D-Bus には何もしない。I6・I7 で変化を検出した場合も、元に戻す操作は行わない（意図しない削除を避けるため）
+4. 報告内容: 失敗した検証項目（I1〜I8）、観測値（パス、所有者 PID の一致・不一致、変化したファイル名と更新時刻。内容は含めない）、後片付けの結果、
+   次の手動対応の案内:
+   - I6・I7 で変化を検出した場合: 変化したファイルをユーザーが確認すること（スクリプトは変更・削除しない）
+   - I1〜I5 の場合: `gnome-keyring-daemon`・`dbus-daemon` の版と対応オプションの確認、STEP 9-3 の事前検証の結果に基づく方式の見直し
+   - いずれの場合も、ライセンスの再有効化はこのスクリプトでは続行しない
 
 ## 7. restore_unity_license.sh
 
 ### 7.1 使い方
 
 ```
-scripts/restore_unity_license.sh prepare  [--yes]
-scripts/restore_unity_license.sh login    --user-ready [--detach]
+scripts/restore_unity_license.sh prepare
+scripts/restore_unity_license.sh login --user-ready [--detach]
 scripts/restore_unity_license.sh login-wait
 scripts/restore_unity_license.sh activate
 scripts/restore_unity_license.sh cleanup
@@ -308,19 +346,33 @@ scripts/restore_unity_license.sh status
 各フェーズは状態ファイル（10.6）の `phase` を確認し、順序に従わない呼び出しは終了コード 80 で拒否する
 （例外: `cleanup` と `status` はどの状態からでも実行できる）。
 
+フェーズの遷移:
+
+```
+(なし) ─prepare→ prepared ─login→ login_started ─login-wait→ logged_in ─activate→ activated ─cleanup→ cleaned ─verify→ verified
+                    │              │                 │
+                    │              └─(タイムアウト・失敗・結果不明)→ prepared（login_attempts を加算）
+                    └─(どの状態からでも) cleanup → cleaned（activated 前なら aborted）
+prepare の失敗（隔離失敗を含む）→ aborted（後片付け未完了なら cleanup_pending）
+```
+
 ### 7.2 prepare
 
-1. 前提確認: root であること、ロック（10.2）、`restore_environment.sh` と同じプロセス確認（5.3）、boot_id の記録
-2. 既存の復旧セッションの確認: 同じ boot_id で `prepared` 以降の状態が残っていれば、所有プロセスの識別情報（8.3）を再確認し、
-   すべて生存・一致していれば再利用する（冪等）。一致しないものがあれば `cleanup` を案内して終了する
+1. 前提確認: root であること、ロック（10.2）、`restore_environment.sh` と同じプロセス確認（5.3）、boot_id の記録、
+   Unity CLI・D-Bus・キーリング関連の既存プロセスの PID・starttime の記録（開始前から存在するプロセスとして除外するため。8.2）
+2. 既存の復旧セッションの確認:
+   - 同じ boot_id で `prepared` 以降の状態が残っていて、監視プロセスが生存し識別情報が一致（8.5 の再確認）し、6.7 の再確認に合格すれば再利用する（冪等）
+   - 一致しない、または `cleanup_pending` の場合は `cleanup` を案内して終了する（終了コード 80）
+   - boot_id が異なる記録は VM 交換前のものとして履歴に移し、プロセスには何もしない
 3. パッケージ確認: `dpkg-query -W -f='${Status}' gnome-keyring libsecret-1-0 libsecret-tools`。すべて導入済みなら apt を実行しない
 4. 不足時のみ導入: `apt-get update` → `apt-get install -y --no-install-recommends gnome-keyring libsecret-1-0 libsecret-tools`
    - `DEBIAN_FRONTEND=noninteractive`、`-o Dpkg::Lock::Timeout=120`、全体を `timeout 900`（実績最大約 10 分）
    - 出力は `apt.log` に保存（秘密情報を含まない）
    - 失敗・タイムアウト時は終了コード 81。部分的に導入されたパッケージは削除しない（次回の再実行で補完される）
-5. `dbus-daemon` の存在確認（U9）。なければ終了コード 82（パッケージ名を推測して導入しない）
-6. 隔離ディレクトリ作成（6.2）→ D-Bus 起動（6.4）→ キーリング起動（6.5）→ `secret-tool` による確認
-7. 状態を `prepared` にして、次のコマンドを表示する
+5. `dbus-daemon`・`python3` の存在確認（U9）。なければ終了コード 82（パッケージ名を推測して導入しない）
+6. 隔離ディレクトリ作成（6.2）→ セッション監視プロセスの起動（8.3）→ 監視プロセスが D-Bus（6.4）・キーリング（6.5）を起動
+7. 隔離の検証（6.7）。失敗した場合は 6.8 に従い停止・後片付け（終了コード 83）
+8. 状態を `prepared` にして、次のコマンドを表示する
 
 ### 7.3 サインインのタイミング
 
@@ -330,32 +382,79 @@ scripts/restore_unity_license.sh status
 2. ユーザーの準備完了を確認する
    - 対話モード（`run`）: 「ブラウザでサインインできる状態か」を表示し、`yes` の入力を待つ（タイムアウト 30 分。超えたら URL を発行せずに終了）
    - 分割モード: `login --user-ready` の指定をもって準備完了とする（ユーザーが準備できたことを Muse 上の操作者に伝えてから実行する運用）
-3. その後に `unity-cli auth login` を起動して URL を発行する
+3. その後に URL を発行する（7.4）
 4. タイムアウト（既定 330 秒。URL の有効時間 約 5 分 + 余裕）で打ち切る。**自動では再試行しない**
 5. 再試行はユーザーが `login --user-ready` を再実行した場合のみ。同じ復旧セッションでの試行回数を記録し、3 回を超えたら拒否する
    （`cleanup` からやり直す）
 
-### 7.4 login（URL の発行と完了待ち）
+### 7.4 login と login-wait（ログイン完了の判定）
 
-`unity-cli auth login` は、URL を表示してサインイン完了まで待機する想定（U5）。Muse で長時間のコマンド出力を逐次表示できない可能性（U3）に備え、2 方式を用意する。
+#### 前提
 
-| 方式 | 動作 | 用途 |
+- `login --detach` と `login-wait` は**別のプロセス（別の呼び出し）として実行される**。`login-wait` は Unity CLI の親ではないため、`wait` で終了コードを取得できない。
+  そのため、`login-wait` で `wait` を使う設計にはしない
+- Unity CLI はセッション監視プロセスの子として起動する。監視プロセスが CLI の終了を `waitpid` で受け取り、終了コードを**結果ファイル**に書き込む
+- 既定（`--detach` なし）の `login` も同じ方式で URL を発行し、同じ呼び出しの中で `login-wait` と同じ判定処理を行う（方式を 1 つにする）
+
+#### URL の発行（`login --user-ready [--detach]`）
+
+1. 状態が `prepared` であること、試行回数が上限未満であることを確認し、隔離を再確認する（6.7）
+2. 監視プロセスにログイン開始を依頼する。依頼は `<隔離>/supervisor/request` を一時ファイルから原子的に置き換えて書き、監視プロセスへ SIGUSR1 を送る
+   （送信前に監視プロセスの識別情報を 8.5 の手順で再確認する）。依頼にはセッション ID・boot_id・試行番号を含める
+3. 監視プロセスは、依頼のセッション ID・boot_id を確認したうえで `unity-cli auth login` を子として起動する（`DBUS_SESSION_BUS_ADDRESS` のみ専用 D-Bus に変更）。
+   CLI の標準出力・標準エラーはパイプで監視プロセスが受け取り、ファイルには書かない
+4. 監視プロセスは、出力から URL の行を見つけたら、URL だけを `<隔離>/login/url`（0600）に一時ファイルからの置き換えで書く。それ以外の出力は、
+   許可リストに一致する定型文（成功・失敗を示す行）だけを `<隔離>/login/messages`（0600）に残し、残りは破棄する
+5. `login` は `login/url` が現れるまで最大 30 秒待ち、URL を**端末（標準出力）にだけ**表示した直後に `login/url` を削除する。ログには「URL を表示した」ことと時刻だけを記録する
+6. 状態を `login_started`（試行番号、発行時刻、期限 = 発行時刻 + 330 秒）にする
+7. `--detach` の場合はここで終了する（終了コード 0）。既定の場合は続けて「完了の判定」を行う
+
+URL が 30 秒以内に現れない場合は、監視プロセスに CLI の停止を依頼し、終了コード 84 とする。
+
+#### 結果ファイル
+
+| 項目 | 内容 |
+| --- | --- |
+| パス | `<隔離>/supervisor/login-result`（隔離ディレクトリ内。0600、ディレクトリ 0700） |
+| 書き込み | 監視プロセスだけが書く。同じディレクトリの一時ファイル（`umask 077`、`O_EXCL`）に書いて `fsync` した後、`rename` で原子的に置き換える |
+| 内容 | `session_id`、`boot_id`、`attempt`、`supervisor_pid`・`supervisor_starttime`、`cli_pid`・`cli_starttime`、`state`（`running`・`exited`・`timed_out`・`cancelled`）、`exit_code`（`exited` のときのみ）、`started_at`・`deadline`・`finished_at`、`heartbeat_at`（`running` の間、5 秒ごとに更新） |
+| 含めないもの | URL、トークン、CLI の出力 |
+| 読み取り | `login-wait` は、`session_id`・`boot_id`・`attempt` が状態ファイルと一致し、ファイルの所有者が実行ユーザー・モードが 0600 であることを確認してから使う。一致しなければ使わない |
+
+#### 完了の判定（`login-wait`）
+
+1. 状態が `login_started` であることを確認する
+2. 結果ファイルを読み、次の表で判定する。`running` の間は 2 秒間隔で再読み込みし、期限 + 30 秒まで待つ
+
+| 結果ファイル・監視プロセスの状態 | 判定 | 遷移・終了コード |
 | --- | --- | --- |
-| フォアグラウンド（既定） | `setsid` で新しいセッションとして `unity-cli auth login` を起動し、出力を逐次表示しながら完了（またはタイムアウト）を待つ | 出力が逐次表示される端末 |
-| `--detach` | 同様に起動して出力を隔離ディレクトリの `login/output`（0600）に書き、URL の行が現れたら（最大 30 秒）URL を表示してコマンドは終了する。ログインプロセスは動作し続ける。その後 `login-wait` で完了・タイムアウトを確認する | コマンドの終了まで出力が表示されない環境 |
+| `exited` かつ `exit_code=0` | サインイン成功 | `logged_in`、0 |
+| `exited` かつ `exit_code≠0` | サインイン失敗 | `prepared`、84 |
+| `timed_out`・`cancelled` | タイムアウト・中止 | `prepared`、84 |
+| `running` で、監視プロセスが生存・識別情報一致・`heartbeat_at` が 30 秒以内 | 待機を続ける | — |
+| `running` のまま期限 + 30 秒を過ぎた | 結果不明 | 監視プロセスに CLI の停止を依頼、`prepared`、89 |
+| 監視プロセスが消失（8.5 の再確認で一致しない・存在しない）し、最終結果がない | **終了コード不明**。安全側で停止 | `cleanup_pending`、89 |
+| 結果ファイルがない・読めない・セッション ID や boot_id が一致しない | 結果不明 | 状態は変えずに 89 |
 
-- URL はサインイン用の一時的な情報を含む可能性があるため、**端末（標準出力）にのみ表示し、ログ・状態ファイルには書かない**
-- `login/output` には URL が含まれるため、`login-wait` の完了時と `cleanup` で削除する。ログには「URL を表示した」ことと時刻だけを記録する
-- ログインプロセスは 8 章の方式で追跡する（このときに起動される認証ブローカーを含む）
-- `login-wait`: ログインプロセスの終了を最大で「発行時刻 + 330 秒」まで待つ。終了コード 0 なら `logged_in`、それ以外・タイムアウトなら終了コード 84（タイムアウト時はログインプロセスに SIGTERM。8.4）
-- `unity-cli` の出力のうち、ログに残すのは許可リストに一致する行（成功・失敗を示す定型文）だけとする。それ以外は記録しない
+3. いずれの場合も、ログに残すのは判定結果・時刻・終了コードだけ。`login/messages` は判定後に削除する
+
+#### タイムアウト・中断・後片付け
+
+- タイムアウトは監視プロセスが管理する。期限を過ぎたら CLI に SIGTERM を送り（8.5）、15 秒で終了しなければ報告して `state=timed_out` を書く（SIGKILL は送らない）
+- `login`（URL 表示前）の中断: 監視プロセスに CLI の停止を依頼してから終了する（状態は `prepared`）
+- `login --detach` の終了後・`login-wait` の中断: CLI と監視プロセスは動作を続ける。`login-wait` を再実行して判定できる
+- 監視プロセスの消失: 監視プロセスが起動時から追跡していたプロセスの記録（8.3）は残るため、`cleanup` はその記録に基づいて 8.5 の確認を行う。確認できないものは終了させず報告する
+- URL の一時ファイルは、表示直後・判定後・`cleanup` のいずれかで必ず削除する
 
 ### 7.5 activate
 
-1. 状態が `logged_in` であることを確認
+1. 状態が `logged_in` であることを確認し、隔離を再確認する（6.7）
 2. `unity-cli license activate --personal --accept-eula`（タイムアウト 120 秒。`DBUS_SESSION_BUS_ADDRESS` のみ専用 D-Bus に変更）
 3. `unity-cli license status`（タイムアウト 60 秒）の出力に `Unity Personal` と `Assigned` が含まれることを確認（U6）
 4. 成功で `activated`。失敗は終了コード 85（activate 失敗）・86（status 不一致）
+
+`activate` と `status` は短時間で終わり、標準出力を待てるため、スクリプトの直接の子として起動する（`setsid`。出力は許可リストで絞って記録）。
+認証ブローカーを新たに起動した場合に備え、実行前後で 8.8 の確認を行い、追跡外のブローカーが増えていれば報告する。
 
 `--accept-eula` は Unity Personal の利用規約への同意を意味する。ユーザーは本プロジェクトの初期段階で Unity Personal の規約に同意済みである。
 規約の改定などで追加の同意が必要な旨が表示された場合は、自動で進めず報告する。
@@ -370,92 +469,129 @@ scripts/restore_unity_license.sh status
 
 ### 7.7 cleanup
 
-1. 所有するプロセスを 8 章の手順で停止する（認証ブローカー → ログインプロセスの残り → キーリング → D-Bus の順）
-2. 停止を確認できたら隔離ディレクトリを削除する（6.2）
-3. 識別できないプロセス・SIGTERM で終了しないプロセスがあれば、削除せずに報告し終了コード 88（隔離ディレクトリは残す。D-Bus のソケットを消すと
-   残ったプロセスの状態が分からなくなるため）
-4. 状態を `cleaned` にする。`activated` を経ずに `cleanup` した場合は `aborted` とする
+1. 監視プロセスの識別情報を再確認し（8.5）、停止を依頼する（`supervisor/request` に `stop` を書いて SIGUSR1。応答がなければ SIGTERM）
+2. 監視プロセスは、自身が起動時から追跡しているプロセスを 8.5 の手順で停止する（認証ブローカー → ログイン CLI の残り → キーリング → D-Bus の順）。
+   結果（停止したもの、終了しなかったもの、識別できなかったもの）を `supervisor/stop-result` に原子的に書いて終了する
+3. 監視プロセスが消失している場合は、状態ファイルと `supervisor/tracked`（8.3）の記録に基づき、スクリプト自身が 8.5 の確認を行って停止する
+4. すべての停止を確認できたら、URL・結果ファイルを含む隔離ディレクトリを削除する（6.2）
+5. 識別できない・SIGTERM で終了しないプロセスがあれば、隔離ディレクトリを削除せずに報告し、終了コード 88・状態 `cleanup_pending` とする
+   （D-Bus のソケットを消すと、残ったプロセスの状態が分からなくなるため）
+6. 状態を `cleaned` にする。`activated` を経ずに `cleanup` した場合は `aborted` とする
 
-既存の認証ブローカー（復旧処理の開始前から存在したもの）には一切シグナルを送らない。
+復旧処理の開始前から存在したプロセス、他の復旧セッションのプロセス、追跡できなかったブローカーには、一切シグナルを送らない（8.2）。
 
 ### 7.8 verify
 
-1. 復旧セッションのプロセスが残っていないこと（状態 `cleaned`）を確認
+1. 状態が `cleaned` であること（復旧セッションのプロセスが残っていないこと）を確認
 2. `DBUS_SESSION_BUS_ADDRESS` などを外したコールド状態で、5.4 と同じ最小プロジェクトの起動確認を行う
 3. 有効なら `verified`（終了コード 0）、`198` なら終了コード 87
 
 ### 7.9 run（対話モード）
 
-`prepare` → 準備完了の確認 → `login`（フォアグラウンド）→ `activate` → `cleanup` → `verify` を連続して行う。
+`prepare` → 準備完了の確認 → `login`（既定の方式）→ `activate` → `cleanup` → `verify` を連続して行う。
 途中で失敗した場合も `cleanup` を実行してから終了する（`activate` に成功していれば、その結果は保持される）。
 
 ## 8. 認証ブローカーと所有プロセスの管理
 
 ### 8.1 原則
 
-- 復旧処理の開始前から存在するプロセスは終了しない（開始時に、Unity CLI・D-Bus・キーリング関連のプロセスの PID と starttime を記録し、除外する）
-- 終了させてよいのは、復旧処理が起動し、起動中から追跡して識別情報を記録したプロセスだけ
-- argv[0]・コマンドライン・PID 集合の差分は、所有権の根拠にしない（識別の補助にのみ使う）
-- 確実に識別できない場合は、終了させず PID・判定理由を報告する
+- **所有権判定の原則は「復旧処理によって起動されたプロセスを、起動時から継続して追跡していること」**とする。終了させてよいのは、その追跡によって識別情報を記録したプロセスだけである
+- 専用 D-Bus への接続や SID（セッション ID）は、復旧処理が起動したことの証明にならない（専用 D-Bus のアドレスやセッションに、追跡外のプロセスが加わる可能性を否定できない）。これらは**補強材料**としてのみ使う
+- argv[0]・コマンドライン・PID 集合の差分は、所有権の根拠にしない
+- 復旧処理の開始前から存在するプロセス、他の復旧セッションのプロセスにはシグナルを送らない
+- 追跡できなかったブローカーは自動で終了させず、PID・判定理由を報告して手動対応を案内する
 - シグナルは SIGTERM のみ。猶予（既定 15 秒）内に終了しなければ SIGKILL は送らずに報告する
-  （例外: 5.4 のライセンス確認の Unity Editor はスクリプトの直接の子プロセスグループであり、`run_pipeline.sh` と同じく SIGKILL まで行う）
+  （例外: 5.4・7.8 のライセンス確認の Unity Editor はスクリプトの直接の子プロセスグループであり、`run_pipeline.sh` と同じく SIGKILL まで行う）
 
-### 8.2 所有権の根拠
+### 8.2 追跡対象と対象外
 
-次のいずれか 1 つ以上を満たし、かつ 8.3 の識別情報が一致する場合に「所有」と判定する。
+| 区分 | 扱い |
+| --- | --- |
+| 監視プロセスが起動時から追跡したプロセス（8.3） | 所有。8.5 の確認後に SIGTERM |
+| スクリプトが直接起動した短時間のプロセス（`license activate`・`status`、`secret-tool`、`dbus-send`） | 所有（直接の子、`$!` と識別情報を起動直後に記録）。終了を `wait` で待つ |
+| 復旧処理の開始前から存在したプロセス | 対象外。開始時に Unity CLI・`dbus-daemon`・`gnome-keyring-daemon` に該当し得るプロセスの PID・starttime を記録し、照合で除外する（記録は除外のためだけに使い、所有の判定には使わない） |
+| 他の復旧セッションのプロセス | 対象外。状態ファイル・結果ファイルはセッション ID と boot_id で区別し、一致しない記録に基づく操作は行わない |
+| 追跡外のブローカー（開始前から存在、別セッション、追跡が途切れて新たに見つかったもの） | 対象外。存在と、補強材料（専用 D-Bus への接続、SID）から推定される関係を報告するだけ |
 
-| 根拠 | 内容 | 想定する対象 |
-| --- | --- | --- |
-| A. 直接の子 | スクリプトが起動し、`$!` で PID を得たプロセス | `unity-cli auth login`（`setsid` で起動）、Unity Editor |
-| B. 復旧セッションの SID | `setsid` で作ったセッション（SID = 起動したプロセスの PID）に属するプロセス。init へ reparent されても SID は変わらない。セッション ID は、そのセッションのプロセスが 1 つでも存在する間は再利用されない | ログインプロセスが起動した認証ブローカー（ブローカー自身が `setsid` しない場合） |
-| C. 専用 D-Bus への接続 | 専用 D-Bus 上の接続名の所有者 PID（`ListNames` → `GetConnectionUnixProcessID`）。アドレスを知っているのは復旧処理だけ | キーリングデーモン、認証ブローカー（D-Bus 接続を保持している場合） |
-| D. 起動時の自己申告 | `dbus-daemon --print-pid` が出力した PID を、出力直後に識別情報とともに記録したもの | D-Bus デーモン |
-| E. 子孫の追跡記録 | ログインプロセスの実行中に 0.5 秒間隔で子孫（`/proc/PID/stat` の ppid を辿る）を走査し、まだ子孫である間に識別情報を記録したもの | 認証ブローカー（自身で `setsid` して B が使えない場合） |
+### 8.3 セッション監視プロセスによる継続追跡
 
-いずれにも当たらない認証ブローカー（開始前から存在したもの、別セッションのもの）は対象外とし、存在だけを報告する。
+監視プロセスは `restore_unity_license.sh prepare` が `setsid` で起動する `python3 -I` の補助処理で、復旧セッションの間（`cleanup` まで）動き続ける。
 
-### 8.3 識別情報
+**起動時の記録**: `prepare` は監視プロセスを直接の子として起動し、`$!` と同時に識別情報（8.4）を記録する。監視プロセス自身は、自分の識別情報と
+セッション ID・boot_id を `supervisor/self`（0600、原子的な置き換え）に書き、`prepare` はそれが自分の記録と一致することを確認する。
 
-所有と判定した時点（実行ファイルのパスを確認できる段階）で、次を状態ファイルに記録する。
+**子孫の継続追跡**:
+
+1. 起動直後に `prctl(PR_SET_CHILD_SUBREAPER, 1)` を設定する。これにより、監視プロセスの子孫が二重 fork・`setsid` しても、親を失ったプロセスは init ではなく監視プロセスに引き取られ、
+   **常に監視プロセスの子孫のまま**となる（U2・U11）
+2. D-Bus・キーリング・Unity CLI は監視プロセスが自ら起動する（直接の子）。起動直後に `pidfd_open` で pidfd を取得し、識別情報を記録する
+3. 0.2 秒間隔で自身の子孫（`/proc/<自身>/task/*/children` を辿る。使えない場合は全プロセスの ppid から子孫を求める）を走査し、新たに現れた子孫について、
+   **その時点で親子関係が自身につながっていること**を確認したうえで、直ちに pidfd を取得し、識別情報を記録する
+4. 親を失った子孫は監視プロセスの直接の子になるため、走査の間隔より短い間に親が終了しても、追跡は途切れない
+5. 記録は `supervisor/tracked`（0600、原子的な置き換え）に書く。各プロセスの `role` は、実行ファイル（`dbus-daemon`・`gnome-keyring-daemon`・Unity CLI の実体パス）と
+   起動の文脈（D-Bus 起動中・キーリング起動中・ログイン中）から決める。ブローカーは「Unity CLI の実行ファイルで、引数が `--internal-auth-broker-serve` のもの」とし、
+   引数は判定にだけ使って記録しない
+6. 終了した子孫は `waitpid` で回収し（ゾンビを残さない）、記録に終了時刻と終了コードを書く
+
+**監視プロセスの寿命**: `cleanup` の依頼（7.7）で、追跡中のプロセスを停止してから終了する。上限（既定 3 時間）を超えた場合も同様に後片付けを行って終了し、
+`supervisor/stop-result` に `expired` と記録する（放置されたキーリング・ブローカーを残さないため）。
+
+**監視プロセスが使えない場合**: `PR_SET_CHILD_SUBREAPER` を設定できない、または `pidfd_open` が使えない場合は、継続追跡が成立しないため `prepare` を終了コード 82 で停止する
+（ブローカーの追跡を諦めて続行する方式は採らない）。
+
+### 8.4 識別情報
 
 | 項目 | 取得元 |
 | --- | --- |
 | `pid` | — |
-| `starttime` | `/proc/PID/stat` の 22 番目のフィールド（起動からのクロック数）。コマンド名に空白・括弧を含む場合に備え、最後の `)` 以降を分割する |
+| `starttime` | `/proc/PID/stat` の 22 番目のフィールド。コマンド名に空白・括弧を含む場合に備え、最後の `)` 以降を分割する |
 | `boot_id` | `/proc/sys/kernel/random/boot_id` |
-| `sid`・`pgid` | `/proc/PID/stat` の 6・5 番目 |
-| `exe` | `/proc/PID/exe` の実体パス（取得できた場合） |
-| `uid` | `/proc/PID/status` の `Uid` |
-| `role` | `dbus`・`keyring`・`login`・`broker` |
-| `evidence` | 8.2 の A〜E のどれで判定したか |
+| `uid` | `/proc/PID/status` の `Uid`（実・実効） |
+| `exe` | `/proc/PID/exe` の実体パス |
+| `ppid`（記録時） | 親子関係の確認に使う |
+| `sid`・`pgid` | `/proc/PID/stat` の 6・5 番目（補強材料） |
+| `role`、`session_id`、`recorded_at` | 8.3 |
 
-コマンドライン引数は記録しない（ブローカーの判定に使った場合も、判定結果だけを記録する）。
+- コマンドライン引数は記録しない
+- `exe` を取得できないプロセスは識別情報が揃わないため、記録はしても「終了対象外」の印を付ける（8.7）
 
-### 8.4 終了の手順
+### 8.5 終了の手順
 
-1. 状態ファイルの `boot_id` が現在と一致することを確認（VM 交換・再起動後の古い記録では何もしない）
-2. 8.5 の方法で対象プロセスへのハンドルを得て、`starttime`・`uid`・`exe`（記録がある場合。現在取得できない場合は不一致として扱う）を再確認する。
-   `role=broker` は、さらにコマンドラインが `unity --internal-auth-broker-serve` であること（補助的な確認）
-3. すべて一致した場合だけ SIGTERM を送る
-4. 15 秒待って終了を確認する。終了しなければ PID・役割を報告し、`cleanup` を終了コード 88 で終える
-5. 一致しない場合はシグナルを送らず、「PID が再利用されたか、別のプロセスに置き換わった可能性」として報告する
+1. 状態ファイル・`supervisor/tracked` の `session_id`・`boot_id` が現在の復旧セッション・起動と一致することを確認（VM 交換・再起動後の古い記録、他のセッションの記録では何もしない）
+2. 監視プロセスが生存している場合は、監視プロセスが保持している pidfd を使う。監視プロセスが消失している場合は、スクリプトが `pidfd_open` で pidfd を取得する
+3. pidfd の取得後に、`starttime`・`uid`・`exe`・`boot_id` を再確認する。`role=broker` は補助的にコマンドラインも確認する。
+   pidfd を取得した後に `starttime` が一致すれば、その pidfd は記録したプロセスを指すため、確認と送信の間の PID 再利用の競合がない
+4. すべて一致した場合だけ `pidfd_send_signal` で SIGTERM を送る
+5. 15 秒待って終了を確認する（監視プロセスの子なら `waitpid`、そうでなければ pidfd のポーリング）。終了しなければ PID・役割を報告する（SIGKILL は送らない）
+6. 一致しない、または `pidfd_open` が `EPERM`・`ESRCH` で失敗する場合は、シグナルを送らず「既に終了した」「PID が再利用された」「権限がない」のいずれかとして報告する
 
-### 8.5 PID 再利用対策（pidfd の検討）
+### 8.6 補強材料（専用 D-Bus・SID）の使い方
 
-| 方式 | 内容 | 判断 |
+| 材料 | 使い方 | 所有権の根拠にしない理由 |
 | --- | --- | --- |
-| PID + starttime + boot_id の再確認のみ | 確認とシグナル送信の間に再利用される競合が理論上残る | 最低限の方式（pidfd が使えない場合） |
-| pidfd | `python3 -I` の小さな補助処理で `os.pidfd_open(pid)` → `/proc/PID/stat` の starttime を再確認 → 一致すれば `signal.pidfd_send_signal(fd, SIGTERM)`。pidfd を開いた後に starttime が一致すれば、その pidfd は記録したプロセスを指すため、送信までの競合がない | **採用**（システムの Python 3.12.3 は対応。カーネルの対応は実行時に判定する。U11） |
-| bash だけでの pidfd | bash には pidfd を保持する手段がない | 不採用 |
-| フェーズをまたいだ pidfd の保持 | 分割モードではプロセスが別の呼び出しになるため保持できない | 不採用（フェーズごとに 8.4 の再確認を行う） |
+| 専用 D-Bus への接続（`ListNames` → `GetConnectionUnixProcessID`） | 6.7 の I2・I3 で、追跡しているデーモンがソケット・`org.freedesktop.secrets` を提供していることの照合。追跡外の接続者がいれば報告する | アドレスを知り得るのは復旧処理だけという前提は、同じユーザーのプロセスがソケットを探索できる以上、証明にならない |
+| SID・PGID | 追跡しているプロセスの記録に添え、報告時に「同じセッションに属する追跡外のプロセス」を示す | プロセスは自身で `setsid` できる。また、セッションの全メンバーが終了すると SID の番号は再利用され得る |
+| `dbus-daemon --print-pid` の出力 | 追跡で記録した D-Bus デーモンの PID との突き合わせ | デーモンの自己申告であり、起動時からの追跡ではない |
 
-`pidfd_open` が `EPERM` などで失敗する場合（別ユーザーのプロセスなど）は、シグナルを送らずに報告する。
+補強材料が追跡の記録と矛盾する場合（例: 追跡している D-Bus デーモンとソケットの提供者が異なる）は、隔離の失敗として扱う（6.8）。
 
-### 8.6 ptrace_scope と別セッションのブローカー
+### 8.7 ptrace_scope と exe を確認できない場合
 
 - `ptrace_scope` は変更しない
-- 復旧処理が起動したプロセス（同じユーザー・子孫）の `/proc/PID/exe` は取得できる想定。取得できない場合は識別情報が揃わないため、終了させずに報告する
-- 開始前から存在する別セッションのブローカーは、実行ファイルを取得できなくても対象外として扱う（5.3 の報告のみ）
+- 監視プロセスは追跡対象の祖先（subreaper）であるため、`ptrace_scope=1` の下でも子孫の `/proc/PID/exe` を取得できる想定である（U17）
+- 監視プロセスが消失した後の `cleanup` で、スクリプトから `exe` を取得できない場合は、識別情報が揃わないため終了させずに報告する
+- 別セッションのブローカーは root でも `exe` を取得できない場合がある（実測済み）。これらは追跡外であり、5.3 と同様に報告のみとする
+
+### 8.8 追跡外のブローカーの報告と手動対応
+
+各フェーズの終了時と `cleanup` の前後に、Unity CLI のブローカーに該当し得るプロセス（実行ファイルが確認できれば Unity CLI の実体パス、確認できなければプロセス名 `unity`）を列挙し、
+追跡記録・開始前の記録と照合する。追跡外のものは次の情報だけを報告する（コマンドライン引数は出さない）。
+
+- PID、プロセス名、実行ファイル（取得できた場合）、uid、起動時刻、開始前から存在したか、専用 D-Bus に接続しているか、SID
+- 案内: 「復旧処理が起動したと確認できないため、自動では終了しません。不要であることを確認したうえで、`kill -TERM <PID>` で終了してください」
+
+`run_pipeline.sh` は、実行ファイルとコマンドラインで確認できるブローカーを許可するため、追跡外のブローカーが残っていてもパイプラインは実行できる
+（実行ファイルを確認できないブローカーは `run_pipeline.sh` でも停止対象になるため、その場合は手動対応が必要）。
 
 ## 9. GitHub 接続の確認
 
@@ -480,25 +616,39 @@ scripts/restore_unity_license.sh status
 | 確認（5.2） | 毎回同じ確認を行う。状態の変更なし |
 | ライセンス確認用プロジェクト | 既存を再利用（目印を確認） |
 | パッケージ | 導入済みならスキップ |
-| 隔離ディレクトリ・D-Bus・キーリング | 同じ boot_id の生存中の復旧セッションがあれば再利用、なければ新規作成 |
-| login | `logged_in` 以降なら何もしない |
+| 隔離ディレクトリ・監視プロセス・D-Bus・キーリング | 同じ boot_id の復旧セッションがあり、監視プロセスの識別情報が一致し、6.7 の再確認に合格すれば再利用。そうでなければ `cleanup` を案内して停止（自動で作り直さない） |
+| login | `logged_in` 以降なら何もしない。`login_started` なら `login-wait` を案内 |
+| login-wait | 結果ファイルが確定していれば同じ判定を返す |
 | activate | `activated` 以降なら status の確認のみ |
-| cleanup | 所有プロセスがなく、隔離ディレクトリもなければ何もしない |
+| cleanup | 監視プロセス・追跡プロセスがなく、隔離ディレクトリもなければ何もしない |
 
 ### 10.2 多重起動防止
 
 - `flock -n` によるロック: `/home/hatch/workspace/state/cc-muse/.restore.lock`（両スクリプトで共有）
 - `restore_environment.sh` から `restore_unity_license.sh` を呼ぶ場合は、ロック用のファイル記述子を引き継ぎ、子側は「親がロックを保持している」ことを環境変数ではなく引数（内部用オプション）で受け取る
 - `run_pipeline.sh` のロック（`/home/hatch/workspace/logs/cc-muse/pipeline/.run_pipeline.lock`）も非ブロッキングで取得を試み、取得できなければ終了する（パイプラインの実行中に復旧しない）
-- 逆方向（復旧中にパイプラインを実行しない）は、`run_pipeline.sh` への小さな追加変更として別 PR で行う（12 章）
+- ロックは各呼び出しの間だけ保持する。セッション監視プロセスはロックのファイル記述子を引き継がない（`run_pipeline.sh` と同じく閉じてから起動する）
+- 分割モードでは呼び出しの間にロックが解放されるため、復旧セッションが進行中（`current.state` の `phase` が `prepared`〜`activated`、または `cleanup_pending`）であること自体を排他の印とし、
+  別の `prepare` は拒否する（終了コード 80）。同じセッションの次のフェーズだけを受け付ける
+- 逆方向（復旧中・復旧セッションの進行中にパイプラインを実行しない）は、`run_pipeline.sh` への小さな追加変更として別 PR で行う（12 章）
 
 ### 10.3 中断時の後片付け
 
-- SIGINT・SIGTERM・ERR で、現在の呼び出しが起動してまだ状態ファイルに引き渡していないプロセスを 8.4 の手順で停止する
-- `prepare` の途中で中断した場合: その呼び出しで起動した D-Bus・キーリングを停止し、隔離ディレクトリを削除する（状態は `aborted`）
-- `login` の途中で中断した場合: ログインプロセスと、そのとき追跡したブローカーを停止する（状態は `prepared` に戻す）
-- `--detach` で起動したログインプロセスは、呼び出しの終了後も意図的に残すため、中断時の停止対象から外す（`login-wait`・`cleanup` で扱う）
-- 後片付けで識別できないものが残った場合は報告し、`cleanup` の再実行を案内する
+SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後片付けを行う。後片付けで識別できないものが残った場合は報告し、状態を `cleanup_pending` として `cleanup` の再実行を案内する。
+
+| フェーズ | 中断時の動作 | 状態 |
+| --- | --- | --- |
+| `prepare`（監視プロセス起動前） | 作成した隔離ディレクトリを削除 | `aborted` |
+| `prepare`（監視プロセス起動後） | 監視プロセスに停止を依頼（7.7 の手順）し、完了を確認できれば隔離ディレクトリを削除 | `aborted`（未完了なら `cleanup_pending`） |
+| `prepare`（隔離の検証の失敗） | 6.8 と同じ | 同上 |
+| `login`（URL 表示前） | 監視プロセスに CLI の停止を依頼 | `prepared` |
+| `login --detach`（URL 表示後に終了した後） | 対象外（CLI と監視プロセスは意図的に動作を続ける） | `login_started` |
+| `login-wait` | 何もしない（待機をやめるだけ。再実行で判定できる） | 変更なし |
+| `activate` | 実行中の `unity-cli` に SIGTERM（直接の子）。有効化の成否は不明として `license status` の確認を案内 | `logged_in` |
+| `cleanup` | 中断した時点までの結果を記録。再実行で続きから行う | `cleanup_pending` |
+| `verify` | Unity Editor のプロセスグループを停止（`run_pipeline.sh` と同じ） | `cleaned` |
+
+監視プロセスは呼び出し元の中断の影響を受けない（`setsid` で独立したセッション）。監視プロセス自身が SIGTERM を受けた場合は、7.7 の停止処理を行ってから終了する。
 
 ### 10.4 タイムアウト
 
@@ -508,12 +658,17 @@ scripts/restore_unity_license.sh status
 | `git ls-remote` | 60 秒 |
 | ライセンス確認の Unity Editor 起動 | 600 秒 |
 | `apt-get update` + `install` | 900 秒（ロック待ち 120 秒を含む） |
-| D-Bus・キーリングの起動確認 | 各 10 秒 |
+| 監視プロセスの起動確認（`supervisor/self` の出現） | 10 秒 |
+| D-Bus・キーリングの起動確認、隔離の検証 | 各 10 秒 |
 | ユーザーの準備完了の待機（対話） | 30 分 |
-| `auth login`（URL 発行から） | 330 秒 |
-| `--detach` で URL が出力されるまで | 30 秒 |
+| URL の出現（`login/url`） | 30 秒 |
+| `auth login`（URL 発行から。監視プロセスが管理） | 330 秒 |
+| `login-wait` の待機 | 期限（URL 発行 + 330 秒）+ 30 秒 |
+| 監視プロセスの heartbeat の途絶 | 30 秒 |
 | `license activate` / `license status` | 120 秒 / 60 秒 |
 | SIGTERM 後の終了待ち | 15 秒 |
+| 監視プロセスへの停止依頼の応答 | 60 秒（追跡プロセスの終了待ちを含む） |
+| 監視プロセスの寿命の上限 | 3 時間 |
 
 ### 10.5 ログ
 
@@ -521,7 +676,8 @@ scripts/restore_unity_license.sh status
 | --- | --- |
 | 出力先 | `/home/hatch/workspace/logs/cc-muse/restore/<YYYYmmdd_HHMMSS>_<PID>/`（呼び出しごと） |
 | ファイル | `restore.log`（全体）、`summary.txt`、`unity_license_probe.log`（Editor の `-logFile`）、`apt.log`、`unity_cli.log`（許可リストで絞った行のみ） |
-| 出力しないもの | キーリングのパスワード、トークン、サインイン URL、`secret-tool lookup` の結果、コマンドライン引数（ブローカー判定時）、SSH 秘密鍵の内容、Git 設定の値（`user.*` 以外） |
+| 出力しないもの | キーリングのパスワード、トークン、サインイン URL、Unity CLI の出力（許可リストの定型文以外）、`secret-tool lookup` の結果、コマンドライン引数（ブローカー判定時）、SSH 秘密鍵の内容、Git 設定の値（`user.*` 以外） |
+| URL の一時保持 | 隔離ディレクトリ内の `login/url`（0600）に限る。表示直後・判定後・`cleanup` で削除する（7.4） |
 | machine-id | 全体は状態ファイル（0600）にのみ記録し、ログには SHA-256 の先頭 12 文字を出力する |
 | 権限 | ログディレクトリ 0700、ファイル 0600 |
 | シェルの設定 | `set -x` を使わない。秘密を扱う関数ではデバッグ出力を行わない |
@@ -532,17 +688,37 @@ scripts/restore_unity_license.sh status
 | --- | --- |
 | `/home/hatch/workspace/state/cc-muse/environment-status.tsv` | 最新の確認結果（時刻、boot_id、machine-id、各項目の結果、ライセンス判定、Unity 起動の時間・メモリ） |
 | `/home/hatch/workspace/state/cc-muse/machine-id-history.tsv` | 時刻、machine-id、boot_id、ライセンス判定（有効・無効・未確認）、復旧の有無。追記のみ |
-| `/home/hatch/workspace/state/cc-muse/license-restore/current.state` | 復旧セッション: セッション ID、`phase`（`prepared`・`logged_in`・`activated`・`cleaned`・`verified`・`aborted`）、boot_id、隔離ディレクトリ、所有プロセスの識別情報（8.3）、login の試行回数・時刻、直近の終了コード |
+| `/home/hatch/workspace/state/cc-muse/license-restore/current.state` | 復旧セッション: セッション ID、`phase`（7.1）、boot_id、隔離ディレクトリ、監視プロセスの識別情報、login の試行回数・発行時刻・期限、開始前から存在したプロセスの記録、直近の終了コード |
+| `<隔離>/supervisor/self` | 監視プロセス自身の識別情報、セッション ID、boot_id（監視プロセスが書く） |
+| `<隔離>/supervisor/tracked` | 監視プロセスが起動時から追跡したプロセスの識別情報（8.3・8.4） |
+| `<隔離>/supervisor/login-result` | ログインの結果（7.4） |
+| `<隔離>/supervisor/request`・`stop-result` | 監視プロセスへの依頼と、停止の結果 |
+| `<隔離>/login/url`・`messages` | URL（表示直後に削除）、許可リストで絞った CLI の定型文（判定後に削除） |
+
+**共通の扱い**
 
 - 形式は `キー<TAB>値` の行とし、読み込みは `eval` を使わずに行ごとに解析する
-- 書き込みは一時ファイルに書いてから `mv` で置き換える
-- ディレクトリ 0700、ファイル 0600。Git 管理しない（リポジトリ外）
+- 書き込みは同じディレクトリの一時ファイルに書いて `fsync` した後、`rename` で原子的に置き換える。書き手は 1 ファイルにつき 1 者（スクリプトまたは監視プロセス）に限る
+- ディレクトリ 0700、ファイル 0600。読む側は所有者・モードを確認する。Git 管理しない（リポジトリ外）
+- すべてのファイルにセッション ID と boot_id を含め、読む側は状態ファイルと一致しない記録を使わない
 - boot_id が現在と異なる `current.state` は「VM 交換・再起動前の記録」とみなし、プロセスに対する操作を一切行わない（記録を `history/` に移す）
+
+**分割モードでの状態の引き継ぎ**
+
+| 引き継ぐ情報 | 保持場所 | 次のフェーズでの確認 |
+| --- | --- | --- |
+| フェーズ・試行回数・期限 | `current.state` | フェーズの順序（7.1）、boot_id |
+| 監視プロセスの識別情報 | `current.state`（`prepare` が起動時に記録）と `supervisor/self`（監視プロセスが記録） | 両者の一致と、8.5 の再確認（pidfd → starttime・uid・exe） |
+| 隔離ディレクトリ | `current.state` | 目印のセッション ID・boot_id、6.7 の再確認 |
+| 追跡プロセス | `supervisor/tracked` | セッション ID・boot_id、8.5 の再確認 |
+| ログインの結果 | `supervisor/login-result` | セッション ID・boot_id・試行番号 |
+
+監視プロセスの識別が一致しない、隔離の再確認に失敗した、などで引き継ぎが成立しない場合、そのフェーズは処理を行わずに停止する（隔離の失敗は 83、それ以外は 80。ログインの結果不明は 89）。
 
 ### 10.7 --check-only の動作
 
 - 行うこと: 5.2 の全項目の確認、ライセンス確認（Unity Editor の起動。`--skip-unity` で省略可）、ログと状態の記録
-- 行わないこと: パッケージの導入（`apt-get` を呼ばない）、D-Bus・キーリングの作成、`unity-cli` の認証・有効化、プロセスの終了、
+- 行わないこと: パッケージの導入（`apt-get` を呼ばない）、監視プロセス・D-Bus・キーリングの作成、`unity-cli` の認証・有効化、プロセスの終了、
   Git・SSH の設定変更、既存プロジェクト・成果物の変更
 - 唯一の書き込み先: ログ・状態ディレクトリと、ライセンス確認用プロジェクト（初回作成と `Library`）
 
@@ -570,17 +746,18 @@ scripts/restore_unity_license.sh status
 
 | コード | 意味 |
 | --- | --- |
-| 0 | フェーズ成功 |
+| 0 | フェーズ成功（`login --detach` は URL を表示した時点で 0） |
 | 2 | 引数が不正 |
-| 80 | 前提・順序の不正（root でない、ロック、状態ファイルの不整合、フェーズの順序違反、boot_id 不一致） |
+| 80 | 前提・順序の不正（root でない、ロック、状態ファイルの不整合、フェーズの順序違反、boot_id 不一致、監視プロセスの識別不一致、`cleanup_pending` からの再開） |
 | 81 | パッケージ導入の失敗・タイムアウト |
-| 82 | D-Bus・キーリングの起動失敗（`dbus-daemon` がない場合を含む） |
-| 83 | `secret-tool` による確認の失敗 |
-| 84 | ユーザーの準備未完了、サインインのタイムアウト・失敗、試行回数超過 |
+| 82 | D-Bus・キーリング・監視プロセスの起動失敗（`dbus-daemon`・`python3` がない、subreaper・pidfd が使えない場合を含む） |
+| 83 | 隔離の検証の失敗（6.7 の I1〜I8。`secret-tool` による確認の失敗を含む）。Unity CLI は起動していない |
+| 84 | ユーザーの準備未完了、URL が出力されない、サインインの失敗・タイムアウト・中止、試行回数超過 |
 | 85 | `license activate` の失敗（有効化上限の可能性を含む） |
 | 86 | `license status` が Unity Personal / Assigned でない、または判定できない |
 | 87 | コールド状態での Unity Editor 起動確認でライセンス無効（198） |
 | 88 | 後片付けの未完了（識別できない・終了しないプロセス、削除できないディレクトリ） |
+| 89 | ログインの結果不明（監視プロセスの消失、結果ファイルの欠落・不一致、期限超過） |
 | 130 / 143 | SIGINT / SIGTERM による中断 |
 
 ## 12. run_pipeline.sh との役割分担
@@ -590,10 +767,10 @@ scripts/restore_unity_license.sh status
 | 実行のタイミング | VM 交換後、またはパイプラインが 198・60 で止まったとき | 通常の作業時 |
 | ライセンス確認 | 最小プロジェクトで確認し、無効なら復旧を案内・実行 | 検証用コピーで起動確認し、無効なら 198 で停止（復旧しない） |
 | 環境の変更 | ライセンス復旧時のみ（パッケージ、一時的な D-Bus・キーリング） | なし（成果物・ログ・検証用コピーのみ） |
-| プロセスの扱い | 自身が起動したものだけを、識別できた場合に SIGTERM | 自身が起動したプロセスグループのみ停止。ブローカー・Licensing Client は許可 |
+| プロセスの扱い | 監視プロセスが起動時から継続して追跡したものだけを、識別情報を再確認して SIGTERM | 自身が起動したプロセスグループのみ停止。ブローカー・Licensing Client は許可 |
 
 - `run_pipeline.sh` は本設計では変更しない。実装段階で次の小さな変更を別 PR として提案する
-  - 復旧のロック（10.2）を確認し、復旧中は事前確認で停止する
+  - 復旧のロックと復旧セッションの進行中の状態（10.2）を確認し、該当すれば事前確認で停止する
   - プロセス判定関数を共通ライブラリに移す（動作は変えない）
   - `git fetch` で `GIT_SSH_COMMAND` が未設定の場合に `ssh -F /home/hatch/.ssh/config` を使う（`core.sshCommand` が除去された場合への備え。要検討）
 - 推奨運用: VM 交換後は `restore_environment.sh --check-only` → 必要なら `restore_environment.sh`（または `restore_unity_license.sh` の各フェーズ）→ `run_pipeline.sh`
@@ -606,9 +783,10 @@ scripts/restore_unity_license.sh status
 | --- | --- |
 | `scripts/restore_environment.sh` | 5 章 |
 | `scripts/restore_unity_license.sh` | 7 章 |
-| `scripts/lib/common.sh` | ログ、ロック、状態ファイルの読み書き、タイムアウト付き実行 |
+| `scripts/lib/common.sh` | ログ、ロック、状態ファイルの読み書き（原子的な置き換え）、タイムアウト付き実行 |
 | `scripts/lib/process_check.sh` | 実行中のプロセスの判定（`run_pipeline.sh` から移す） |
-| `scripts/lib/owned_process.sh` | 所有プロセスの識別情報の記録・再確認・停止（8 章）。pidfd の補助処理（`python3 -I -c`）を含む |
+| `scripts/lib/license_supervisor.py` | セッション監視プロセス（8.3）。`python3 -I` で実行し、標準ライブラリだけを使う（`os.pidfd_open`、`signal.pidfd_send_signal`、`ctypes` による `prctl`）。新たなパッケージは追加しない |
+| `scripts/lib/owned_process.sh` | スクリプト側での識別情報の再確認と停止（8.5。監視プロセスが消失した場合用）。pidfd の操作は短い `python3 -I -c` で行う |
 
 ### 13.2 Muse の承認操作が必要な箇所
 
@@ -617,6 +795,7 @@ scripts/restore_unity_license.sh status
 | `apt-get update` / `install` | root 権限での OS 変更と外部通信 |
 | `git ls-remote` | SSH 接続（承認が必要な場合がある。environment.md） |
 | `unity-cli auth login` / `license activate` | Unity のサーバーとの通信、利用規約への同意（`--accept-eula`） |
+| `prepare` での監視プロセスの起動 | 復旧セッションの間動き続けるバックグラウンドプロセスの起動 |
 | `cleanup` でのプロセス終了 | プロセスへのシグナル送信 |
 | ライセンス確認の Unity Editor 起動 | `unity-run`（root 権限への切り替え）の実行 |
 
@@ -629,37 +808,55 @@ scripts/restore_unity_license.sh status
 - 規約改定などによる追加の同意
 - Muse の承認操作（13.2）
 
+### 13.4 STEP 9-3 の進め方（隔離方式の事前検証を最初に行う）
+
+隔離（U1）と継続追跡（U2・U11・U17）が Muse で成立しなければ、本設計の前提が崩れる。そのため STEP 9-3 は次の順で進める。
+
+1. **事前検証（最初の作業）**: `prepare` と `cleanup` のうち、パッケージ確認、隔離ディレクトリ、監視プロセス、D-Bus・キーリングの起動、6.7 の検証（I1〜I8）、
+   後片付けだけを実装し、Muse で実行する。Unity CLI は起動しない（ライセンスに影響しない）。確認する事項:
+   - `XDG_DATA_HOME` 等で、キーリングファイル・制御ソケット・D-Bus ソケットが隔離ディレクトリ内に作られるか
+   - 既存のキーリング・D-Bus に変化がないか（I6・I7）
+   - `PR_SET_CHILD_SUBREAPER`・`pidfd_open`・`pidfd_send_signal` が使えるか、`--fork` した D-Bus・キーリングのデーモンを監視プロセスが引き取り、`exe` を取得できるか
+   - `cleanup` で監視プロセス・デーモン・隔離ディレクトリが残らないか
+2. 事前検証が成立しなかった場合は、実装を進めずに結果を報告し、方式を見直す（自動フォールバックを実装しない）
+3. 成立した場合に、`login`・`login-wait`・`activate`・`verify` と `restore_environment.sh` を実装し、14 章のテストを行う
+
 ## 14. テスト計画
 
 ### 14.1 スタブ・コンテナでのテスト（Claude Code 上）
 
 | 区分 | 内容 |
 | --- | --- |
-| 静的検証 | `bash -n`、`shellcheck` |
+| 静的検証 | `bash -n`、`shellcheck`、Python の構文確認（`python3 -I -m py_compile`） |
 | 環境確認 | 擬似の `/etc/os-release`・`/proc/meminfo`・インストール先（ルートディレクトリを差し替えられるテスト用の内部変数）で、OK・WARN・NG の各判定 |
 | ライセンス確認 | `unity-run` のスタブ（終了コード 0・198・1、ライセンスエラーのログ、タイムアウト）で有効・無効・判定不能。最小プロジェクトの作成・再利用・目印のない既存ディレクトリの保護 |
 | パッケージ | `dpkg-query`・`apt-get` のスタブ（導入済み、不足、失敗、タイムアウト）。導入済みで apt を呼ばないこと |
-| D-Bus・キーリング | コンテナに実際の `dbus-daemon`・`gnome-keyring-daemon`・`secret-tool` を導入して実行（テスト環境のみ）。隔離ディレクトリ外のファイルが変わらないこと、既存のキーリングディレクトリ（テスト用に作成）が変わらないこと |
-| 秘密情報 | テスト中に `ps -eo args` を繰り返し取得し、パスワード・テスト用トークンが現れないこと。ログ・状態ファイル・`/proc/PID/environ`（自身の子）に現れないこと |
-| サインイン | `unity-cli` のスタブ（URL を出力して待機、ブローカーを起動）。フォアグラウンド・`--detach`・`login-wait`・タイムアウト・試行回数超過・URL がログに残らないこと |
-| ブローカーの追跡 | スタブのブローカーを (1) 同じセッションのまま、(2) 二重 fork で init へ reparent、(3) 自身で `setsid`、(4) 専用 D-Bus に接続、の各パターンで起動し、所有と判定されて SIGTERM で終了すること |
-| 既存プロセスの保護 | 開始前から動いているブローカー（同じコマンドライン・同じ実行ファイル）にシグナルが送られないこと。argv[0] だけを偽装したプロセスが所有と判定されないこと |
-| PID 再利用 | 擬似 `/proc` で starttime・boot_id が異なる記録に対してシグナルを送らないこと。pidfd が使えない場合の代替動作 |
-| SIGTERM で終了しない | TERM を無視するスタブで、SIGKILL を送らずに 88 で報告すること |
-| 中断 | 各フェーズでの SIGINT・SIGTERM。`prepare` 途中の後片付け、`--detach` のログインプロセスが残ること |
+| 隔離（成功） | コンテナに実際の `dbus-daemon`・`gnome-keyring-daemon`・`secret-tool` を導入して実行（テスト環境のみ）。I1〜I8 がすべて成立し、テスト用に作成した既存のキーリングディレクトリ・既存のセッションバスに変化がないこと |
+| 隔離（失敗） | (1) `--address` を受け付けない `dbus-daemon` のスタブ、(2) キーリングファイルを既定の場所に作るスタブ、(3) 既存のキーリングディレクトリのファイルを途中で変更するテスト、(4) `org.freedesktop.secrets` を別のプロセスが所有する状態、の各場合に 83 で停止し、Unity CLI のスタブが起動されないこと、フォールバックしないこと、後片付けされること、既存のファイルを変更・削除しないこと |
+| 継続追跡 | ブローカーのスタブを (1) 直接の子、(2) 二重 fork、(3) `setsid` してから二重 fork、(4) 親が直ちに終了、の各パターンで起動し、監視プロセスが引き取って追跡・記録し、`cleanup` で SIGTERM により終了すること |
+| 補強材料の扱い | 専用 D-Bus のソケットに接続しただけの追跡外のプロセス、同じ SID を名乗る（`setsid` で同じ番号にはできないため、擬似 `/proc` で再現）追跡外のプロセスが、所有と判定されず報告だけされること |
+| 既存・他セッションのプロセスの保護 | 開始前から動いているブローカー（同じコマンドライン・同じ実行ファイル）、別の復旧セッション（別のセッション ID）の監視プロセス・ブローカーにシグナルが送られないこと。argv[0] だけを偽装したプロセスが所有と判定されないこと |
+| PID 再利用 | 擬似 `/proc` で starttime・boot_id・uid・exe が異なる記録に対してシグナルを送らないこと。pidfd の取得後に starttime を確認する順序であること |
+| exe を確認できない | 別ユーザー（uid 65534 など）から見て `exe` を取得できないプロセスを終了対象にしないこと |
+| SIGTERM で終了しない | TERM を無視するスタブで、SIGKILL を送らずに 88 で報告し、隔離ディレクトリを残すこと |
+| 秘密情報 | テスト中に `ps -eo args` を繰り返し取得し、パスワード・テスト用トークン・URL が現れないこと。ログ・状態ファイル・結果ファイル・`supervisor/tracked` に現れないこと。URL の一時ファイルが表示直後に削除されること |
+| ログイン（分割モード） | `unity-cli` のスタブ（URL を出力して待機、終了コード 0・1、ブローカーを起動）で、`login --detach` → 別プロセスの `login-wait` が結果ファイルから判定すること。結果ファイルの原子的な置き換え（書き込み途中のファイルを読まないこと）、モード 0600、セッション ID・boot_id・試行番号の不一致を使わないこと |
+| ログイン（異常） | URL が出ない（84）、期限切れ（監視プロセスが SIGTERM、`timed_out`、84）、監視プロセスを外部から SIGKILL して消失させた場合（89、`cleanup_pending`、その後の `cleanup` が記録に基づいて停止すること）、heartbeat の途絶（89）、試行回数超過（84） |
+| 中断 | 10.3 の各フェーズでの SIGINT・SIGTERM。`login --detach` の後も CLI と監視プロセスが残ること、`login-wait` の中断で何も停止されないこと |
 | 冪等性・多重起動 | 各フェーズの再実行、ロック中の起動、パイプラインのロック中の起動 |
-| 状態ファイル | boot_id 不一致の記録で何もしないこと、壊れた状態ファイルで 80 になること |
+| 状態ファイル | boot_id 不一致の記録で何もしないこと、壊れた状態ファイルで 80 になること、`cleanup_pending` からの `prepare` が拒否されること |
 
 ### 14.2 Muse での実機テスト
 
 | 段階 | 内容 | 前提 |
 | --- | --- | --- |
+| M0 | **隔離・継続追跡の事前検証**（13.4 の 1。Unity CLI は起動しない）。U1・U10・U11・U17 を確認 | STEP 9-3 の最初。いつでも可 |
 | M1 | `restore_environment.sh --check-only`（ライセンス有効な状態）。全項目 OK、最小プロジェクトでの起動時間・メモリの計測（U12）、WebGL Build Support の配置（U14）、`unity-cli --version` の出力形式 | いつでも可 |
 | M2 | `--check-only --skip-network --skip-unity` が環境を変更しないこと（実行前後の `dpkg -l`・プロセス一覧の比較） | いつでも可 |
 | M3 | VM 交換直後の `--check-only` で、ライセンス無効（74）と machine-id の変化を記録できること（U13） | 次回の VM 交換 |
-| M4 | 分割モードでの復旧: `prepare` → `login --user-ready --detach` → ブラウザでサインイン → `login-wait` → `activate` → `cleanup` → `verify`。各フェーズの時間を記録。U1・U5・U6・U7・U10・U11 を確認 | 次回の VM 交換 |
+| M4 | 分割モードでの復旧: `prepare` → `login --user-ready --detach` → ブラウザでサインイン → `login-wait` → `activate` → `cleanup` → `verify`。各フェーズの時間を記録。U5・U6・U7・U16 を確認 | M0 成立後、次回の VM 交換 |
 | M5 | M4 の後に `restore_environment.sh`（終了コード 0）と `run_pipeline.sh` の正常系 | M4 の後 |
-| M6 | ブローカーの自動追跡・終了（U2）: M4 で生成されたブローカーが `cleanup` で終了し、開始前から存在したブローカーが残ること | M4 と同時 |
+| M6 | 認証ブローカーの継続追跡と終了（U2）: M4 で起動されたブローカーが監視プロセスに追跡・記録され、`cleanup` で終了し、開始前から存在したブローカーが残ること | M4 と同時 |
 | M7 | 対話モード（`run`）が Muse の標準入力で使えるか（U3） | 次々回の VM 交換など |
 | M8 | サインインのタイムアウト（URL を使わずに 330 秒経過）で 84 になり、再試行されないこと | M4 と別の機会 |
 
@@ -667,10 +864,11 @@ scripts/restore_unity_license.sh status
 
 ## 15. 未検証事項のまとめ
 
-- **一時キーリングの完全隔離**（U1・U10）
-- **認証ブローカーの自動追跡・終了**（U2・U11）
+- **一時キーリングの完全隔離**（U1・U10）: `XDG_DATA_HOME` 等でキーリングの保存先が隔離ディレクトリ内に変わること自体が未検証。成立を確認できなければ停止する（フォールバックしない）。STEP 9-3 の最初に事前検証（M0）を行う
+- **認証ブローカーの自動追跡・終了**（U2・U11・U17）: subreaper と pidfd による継続追跡が Muse で成立するか、子孫の `exe` を取得できるか
 - **Muse での対話的な標準入力**（U3）
 - **ライセンス有効化上限に達した場合の対応**（U4）
+- 分割モードでの監視プロセスの継続動作と結果ファイルの受け渡し（U16）
 - `unity-cli` の出力形式と動作（U5・U6・U7）
 - 最小プロジェクトでのライセンス確認の妥当性と所要時間（U12・U13）
 - WebGL Build Support の配置（U14）、`dbus-daemon` の有無（U9）、`/tmp` の扱い（U15）
