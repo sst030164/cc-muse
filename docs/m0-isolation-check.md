@@ -1,0 +1,241 @@
+# M0 事前検証（隔離・継続追跡）の手順
+
+[環境復旧スクリプトの設計](environment-recovery-design.md) 13.4 の **M0 事前検証**を行う検証プログラム
+`scripts/tests/m0_isolation_check.py` の使い方・確認項目・期待される出力・失敗時の対応をまとめる。
+
+> **状態: M0 は Muse で未実施。** 本書の作成時点で、Claude Code の作業コンテナでの検証（後述の 7 章）だけを行った。
+> コンテナでの結果は Muse で隔離・継続追跡が成立することを示すものではない。設計の U1・U10・U11・U17 は、Muse で M0 を実行するまで未検証のままである。
+
+## 1. 目的
+
+本番の復旧スクリプト（`restore_unity_license.sh` など。未実装）を作る前に、設計の前提が Muse で成立するかを確認する。
+
+- `XDG_RUNTIME_DIR`・`XDG_DATA_HOME`・`--control-directory`・`--address` の指定で、キーリングファイル・制御ソケット・D-Bus ソケットが隔離ディレクトリ内に作られるか（U1・U10）
+- 既存のキーリング・既存の D-Bus に変化がないか（I6・I7）
+- `PR_SET_CHILD_SUBREAPER`・`pidfd_open`・`pidfd_send_signal` が使えるか。`--fork` した D-Bus・キーリングのデーモンを引き取り、`/proc/PID/exe` を取得できるか（U11・U17）
+- 後片付けで、起動したプロセス・隔離ディレクトリが残らないか
+
+検証プログラムは本番スクリプトから独立している（共通のコードを持たない）。検証の結果が本番の実装の誤りに引きずられないようにするためである。
+
+## 2. 安全上の制約
+
+検証プログラムは次を守る。
+
+| 制約 | 実装 |
+| --- | --- |
+| Unity CLI・Unity Editor を起動しない。ライセンスの認証・返却を行わない | 起動するのは `dbus-daemon`・`gnome-keyring-daemon`・`secret-tool`・`dbus-send`・`dpkg-query`（と `--install-packages` 指定時の `apt-get`）だけ |
+| 既存の D-Bus・キーリング・認証ブローカーを終了しない | シグナルを送るのは自身の子孫だけ（後述の T2）。既存のセッションバスには `NameHasOwner`・`GetNameOwner`・`GetConnectionUnixProcessID` の問い合わせだけを行う（サービスの起動を伴わない） |
+| OS のセキュリティ設定を変更しない | `ptrace_scope` は読むだけ（結果に記録） |
+| 既存のキーリングファイルを削除しない | 既存のキーリングディレクトリは、ファイル名・種類・サイズ・更新時刻・inode だけを見る（内容を読まない）。変化を検出しても戻さない |
+| 秘密情報をログに出さない | キーリングのパスワード（`os.urandom(32)`）とテスト用の値（`os.urandom(24)`）はメモリ上にだけ置き、標準入力でだけ渡す。結果を書く前に、ログ・結果・要約に含まれないことを自ら確認する（S1） |
+| 処理対象は自身が起動したプロセスだけ | 自身を subreaper にし、子孫（`/proc` の親子関係で自身につながるもの）だけを対象にする。停止は pidfd を取得し、取得後に starttime・uid・exe・boot_id を再確認してから `pidfd_send_signal(SIGTERM)` で行う。**SIGKILL は送らない** |
+| 成立しなければ停止する。自動フォールバックしない | subreaper・pidfd・隔離（C1〜C3・D0・I1〜I5・T1）のいずれかが成立しなければ、以降の処理を行わずに後片付けして失敗を報告する。既定のアドレス・既定の保存先での再試行はしない |
+
+`--install-packages` を指定した場合だけ、OS パッケージ（`gnome-keyring`・`libsecret-1-0`・`libsecret-tools`）を `apt-get` で導入する（設計 4.1 の実測済みの手順 2・3）。既定では導入せず、不足していれば終了コード 3 で止まる。
+
+## 3. 前提
+
+- Muse（Ubuntu 24.04）で、これまでの作業と同じユーザー（root）で実行する
+- `python3`（3.9 以上。`os.pidfd_open` を使う）
+- `dbus-daemon`・`dbus-send`（`dbus` パッケージ）、`gnome-keyring-daemon`（`gnome-keyring`）、`secret-tool`（`libsecret-tools`）
+- Unity・Blender・パイプラインを実行していないとき（メモリの余裕のため。検証プログラム自体は数十 MiB 程度）
+
+## 4. 実行手順（Muse）
+
+本 PR は main にマージしていないため、作業ブランチから検証プログラムだけを取り出して実行する（リポジトリの作業ツリーは変更しない）。
+
+```bash
+REPO=/home/hatch/workspace/repositories/cc-muse; M0DIR=/home/hatch/workspace/tests/cc-muse/m0; git -C "$REPO" fetch origin test/m0-isolation-check && mkdir -p "$M0DIR" && git -C "$REPO" archive FETCH_HEAD scripts/tests/m0_isolation_check.py | tar -x -C "$M0DIR" && ls -l "$M0DIR/scripts/tests/m0_isolation_check.py"
+```
+
+パッケージの有無を確認する（導入済みなら 3 行とも `install ok installed`）。
+
+```bash
+dpkg-query -W -f='${Package} ${Status}\n' gnome-keyring libsecret-1-0 libsecret-tools
+```
+
+M0 を実行する（パッケージが導入済みの場合）。
+
+```bash
+python3 -I /home/hatch/workspace/tests/cc-muse/m0/scripts/tests/m0_isolation_check.py; echo "exit=$?"
+```
+
+パッケージが不足している場合（終了コード 3、P0 が FAIL）は、導入を承認したうえで `--install-packages` を付けて実行する。
+
+```bash
+python3 -I /home/hatch/workspace/tests/cc-muse/m0/scripts/tests/m0_isolation_check.py --install-packages; echo "exit=$?"
+```
+
+実行後、結果を報告する（パスワード・テスト用の値は含まれない）。
+
+```bash
+D=$(ls -1d /home/hatch/workspace/logs/cc-muse/m0/*_* | tail -n 1); cat "$D/summary.txt"; cat "$D/result.json"
+```
+
+`result.json` には、プロセスの識別情報（PID・starttime・exe・ppid・sid・pgid・祖先のプロセス名）、`boot_id`、`ptrace_scope` の値、
+既存のキーリングディレクトリのファイル名が含まれる。報告にはこれらをそのまま使ってよい（秘密情報は含まない）。
+
+### オプション
+
+| オプション | 内容 |
+| --- | --- |
+| `--install-packages` | 不足しているパッケージを `apt-get update` → `apt-get install -y --no-install-recommends gnome-keyring libsecret-1-0 libsecret-tools` で導入する（root のみ。各 900 秒で SIGTERM） |
+| `--log-root DIR` | ログの親ディレクトリ（既定: `/home/hatch/workspace/logs/cc-muse/m0`） |
+
+テスト用の内部オプション（`--test-pause-at`・`--test-bin-dir`）はヘルプに表示しない。`--test-bin-dir` を使った実行は結果に `TEST MODE` と表示され、M0 の結果としては無効である。
+
+## 5. 処理の流れと確認項目
+
+| 順 | 処理 | 確認項目 |
+| --- | --- | --- |
+| 1 | ロック（`<log-root>/.m0.lock`）、開始前の D-Bus・キーリング・Unity 関連のプロセス（PID・starttime）の記録、**`prctl(PR_SET_CHILD_SUBREAPER)` の設定（子プロセスを 1 つも起動しないうちに行う）**、以前の実行の隔離ディレクトリの確認（警告のみ。削除しない） | C1（設定できなければ停止） |
+| 2 | パッケージ・コマンドの確認。続けて、既存のキーリングディレクトリ・既存のセッションバスの `org.freedesktop.secrets` の所有者を記録 | P0 |
+| 3 | プローブ（sleep だけを行う子孫）を 4 通り（直接の子、二重 fork、`setsid` して二重 fork、中間の親が直ちに終了）で作る | C1・C3 |
+| 4 | プローブを pidfd で SIGTERM し、終了・回収を確認 | C2 |
+| 5 | 隔離ディレクトリ `/tmp/cc-muse-m0.XXXXXXXX`（0700）と `runtime/`・`runtime/keyring/`・`data/`・`supervisor/`・`login/`、目印 `.cc-muse-m0-session` を作成 | D0 |
+| 6 | `dbus-daemon --session --fork --print-address=1 --print-pid=1 --address=unix:path=<隔離>/runtime/bus`（`XDG_RUNTIME_DIR`・`XDG_DATA_HOME` を隔離ディレクトリに、既存の `DBUS_SESSION_BUS_ADDRESS` などを外す） | I1・I2・T1 |
+| 7 | `gnome-keyring-daemon --unlock --components=secrets --control-directory=<隔離>/runtime/keyring`（パスワードは標準入力で渡して直ちに閉じる） | T1・I5・I3・S1 |
+| 8 | `secret-tool store`（値は標準入力）→ `lookup`（メモリ上で比較）→ `clear` → `lookup`（無いこと） | I4・I8・S1 |
+| 9 | 補強材料: 専用 D-Bus の全接続の PID を確認し、自身の子孫でない接続者がいれば警告 | （警告） |
+| 10 | 後片付け: 子孫を走査し、pidfd を取得・再確認して SIGTERM。15 秒待つ。全て終了した場合だけ、目印・パターン・シンボリックリンクでないこと・所有者を確認して隔離ディレクトリを削除 | T2・R1 |
+| 11 | 後片付けの後の確認 | I6・I7・N1・S1 |
+
+| ID | 成立条件 |
+| --- | --- |
+| P0 | `gnome-keyring`・`libsecret-1-0`・`libsecret-tools` が導入済みで、`dbus-daemon`・`dbus-send`・`gnome-keyring-daemon`・`secret-tool` が `/usr/bin` にある |
+| C1 | subreaper を設定でき、4 通りのプローブがすべて自身の直接の子（`ppid` が自身）として引き取られ、子孫の走査で見つかる |
+| C2 | 4 通りのプローブすべてで `pidfd_open` → 再確認 → `pidfd_send_signal(SIGTERM)` → 終了（SIGTERM による終了として回収） |
+| C3 | 4 通りのプローブすべてで `/proc/PID/exe` を取得できる（`ptrace_scope` を変えずに。U17） |
+| D0 | 隔離ディレクトリが `/tmp/cc-muse-m0.` で始まり、モード 0700、所有者が実行ユーザー、シンボリックリンクを含まない |
+| I1 | `dbus-daemon` が出力したアドレスが `unix:path=<隔離>/runtime/bus` で、そのパスがソケット、所有者が実行ユーザー、親ディレクトリが 0700 |
+| I2 | そのソケットの inode（`/proc/net/unix`）を保持するプロセスが、追跡中の `dbus-daemon` だけ。`GetId` が応答し、バス自身が報告する PID（`GetConnectionUnixProcessID org.freedesktop.DBus`、取得できた場合）が追跡中の PID と一致 |
+| I3 | 専用 D-Bus 上の `org.freedesktop.secrets` の所有者 PID が、追跡中の `gnome-keyring-daemon` |
+| I4 | `store` の後、`<隔離>/data/keyrings/` にファイルがあり、`store` の前後で変化がある |
+| I5 | `<隔離>/runtime/keyring/control` がソケットで、所有者が実行ユーザー。キーリングが出力した `GNOME_KEYRING_CONTROL` が制御ディレクトリと一致（出力がある場合） |
+| I6 | 既存のキーリングディレクトリの候補（`$HOME/.local/share/keyrings`、`/root/.local/share/keyrings`、`/home/hatch/.local/share/keyrings`、呼び出し元の `$XDG_DATA_HOME/keyrings`・`$XDG_RUNTIME_DIR/keyring`、`/run/user/<uid>/keyring`）の存在・ファイル一覧・種類・サイズ・更新時刻・inode が、開始前・`store` の後・後片付けの後で一致 |
+| I7 | 既存のセッションバス（呼び出し元の `DBUS_SESSION_BUS_ADDRESS` が `unix:` の場合と `/run/user/<uid>/bus`）の `org.freedesktop.secrets` の所有者 PID が開始前と後で一致（無ければ「なし」のまま。既存のバスが無ければ成立） |
+| I8 | `store`・`lookup`（値が一致）・`clear` が成功し、`clear` の後の `lookup` で見つからない |
+| T1 | D-Bus・キーリングのデーモンがそれぞれ 1 つだけ子孫に現れ、自身に引き取られ（`ppid` が自身）、pidfd と識別情報（pid・starttime・boot_id・uid・exe・ppid・sid・pgid・祖先）を取得できる。D-Bus は `--print-pid` の出力と一致 |
+| T2 | 後片付けで、生存している子孫すべてに pidfd 経由で SIGTERM を送れ、15 秒以内に全て終了する（SIGKILL は送らない） |
+| R1 | 後片付けの後に、自身の子孫、隔離ディレクトリ、隔離ディレクトリ内のパスを持つ UNIX ソケットが残っていない |
+| N1 | 開始前から存在した `dbus-daemon`・`gnome-keyring-d`・`unity` などのプロセスが、同じ starttime で生存している |
+| S1 | 子孫を含む全プロセスのコマンドライン・環境変数、ログ・結果・要約に、パスワード・テスト用の値が現れない |
+
+**M0 の成立**: 上記 18 項目がすべて PASS で、終了コードが 0 であること（`summary.txt` の 1 行目が `M0 PASS (exit 0)`）。
+
+## 6. 出力
+
+### 6.1 ファイル
+
+`<log-root>/<YYYYmmdd_HHMMSS>_<PID>/`（0700）に次を作る（各 0600）。
+
+| ファイル | 内容 |
+| --- | --- |
+| `m0.log` | 進行と各確認項目の詳細 |
+| `result.json` | 判定、終了コード、各確認項目の状態と観測値、警告、実行環境の情報（boot_id、カーネル、Python、`ptrace_scope`、子孫の走査方式） |
+| `summary.txt` | 要約（標準出力にも出す） |
+| `apt.log` | `--install-packages` で `apt-get` を実行した場合だけ |
+
+### 6.2 期待される出力（成立する場合）
+
+標準出力（コンテナでの実行例。Muse の結果ではない）:
+
+```text
+M0 isolation check: M0 PASS (exit 0)
+  P0  PASS    必要なパッケージ・コマンドがある
+  C1  PASS    PR_SET_CHILD_SUBREAPER が設定でき、二重 fork・setsid した子孫を引き取る
+  C2  PASS    pidfd_open・pidfd_send_signal(SIGTERM) で子孫を終了できる
+  C3  PASS    子孫の /proc/PID/exe を取得できる
+  D0  PASS    隔離ディレクトリを作成できる（0700・所有者・目印）
+  I1  PASS    専用 D-Bus のソケットが隔離ディレクトリ内にある
+  I2  PASS    ソケットを提供する dbus-daemon が追跡中のプロセスである
+  I3  PASS    専用 D-Bus の org.freedesktop.secrets の所有者が追跡中のキーリングデーモンである
+  I4  PASS    store の後、隔離ディレクトリの data/keyrings/ にキーリングファイルがある
+  I5  PASS    隔離ディレクトリの runtime/keyring/ に制御ソケットがある
+  I6  PASS    既存のキーリングディレクトリが変化していない
+  I7  PASS    既存のセッションバスの org.freedesktop.secrets の所有者が変化していない
+  I8  PASS    secret-tool の store・lookup・clear が成功する
+  T1  PASS    D-Bus・キーリングのデーモンが監視プロセス（本プログラム）に引き取られ、識別情報を取得できる
+  T2  PASS    後片付けで、追跡したプロセスが SIGTERM だけで終了する
+  R1  PASS    後片付けの後に子孫プロセス・隔離ディレクトリ・ソケットが残っていない
+  N1  PASS    開始前から存在した D-Bus・キーリング・Unity 関連のプロセスが終了していない
+  S1  PASS    パスワード・テスト用の値がログ・コマンドライン引数・環境変数に現れない
+log: /home/hatch/workspace/logs/cc-muse/m0/<YYYYmmdd_HHMMSS>_<PID>
+```
+
+`m0.log` の主な行（コンテナでの例）:
+
+```text
+dbus-daemon launcher rc=0 stdout=["unix:path=/tmp/cc-muse-m0.XXXXXXXX/runtime/bus,guid=...", "<PID>"] stderr=""
+tracked pid=<PID> role=dbus-daemon exe=/usr/bin/dbus-daemon ppid=<自身> ... pidfd=yes
+gnome-keyring-daemon launcher rc=0 stdout=["GNOME_KEYRING_CONTROL=/tmp/cc-muse-m0.XXXXXXXX/runtime/keyring"] stderr=""
+tracked pid=<PID> role=gnome-keyring-daemon exe=/usr/bin/gnome-keyring-daemon ppid=<自身> ... pidfd=yes
+CHECK I4  PASS ...  detail: {"after": ["login.keyring", "user.keystore"], ...}
+cleanup: SIGTERM -> pid=<PID> role=gnome-keyring-daemon
+cleanup: SIGTERM -> pid=<PID> role=dbus-daemon
+```
+
+### 6.3 終了コード
+
+| コード | 意味 |
+| --- | --- |
+| 0 | M0 成立（全項目 PASS） |
+| 1 | 確認項目のいずれかが FAIL・NOT_RUN（後片付けは完了） |
+| 2 | 引数の誤り |
+| 3 | 前提条件を満たさない（パッケージ・コマンドの不足、別の M0 が実行中、ログディレクトリを作れない）。何も起動していない |
+| 4 | 後片付けが完了しない（T2・R1 が FAIL）。SIGTERM で終了しないプロセスや隔離ディレクトリが残っている |
+| 129・130・143 | SIGHUP・SIGINT・SIGTERM で中断（後片付けは完了。完了しない場合は 4） |
+
+## 7. 失敗した場合の対応
+
+**いずれの場合も、M0 が成立するまで本番スクリプト（`login`・`activate` など）の実装・実行に進まない。** 検証プログラムは代替方式を自動で試さない。
+結果（`summary.txt`・`result.json`）を報告し、方式を見直す（設計 13.4 の 2）。
+
+| 失敗した項目 | 意味・対応 |
+| --- | --- |
+| P0 | パッケージが不足。導入を承認できる場合は `--install-packages` で再実行。`apt-get` の失敗は `apt.log` を確認 |
+| C1・C2 | subreaper・pidfd が使えない（カーネル・コンテナの制限）。継続追跡の前提が崩れるため、設計 8.3 の見直しが必要 |
+| C3 | 子孫の `exe` を取得できない（U17 が不成立）。`ptrace_scope` は変更せず、結果を報告して設計 8.7 を見直す |
+| D0 | `/tmp` に 0700 のディレクトリを作れない。`/tmp` のマウント・権限を確認 |
+| I1 | `dbus-daemon --address` が効かない、または既定のアドレスが使われた（U10）。結果の `printed_address` を報告 |
+| I2 | ソケットを提供するプロセスが追跡中の `dbus-daemon` と異なる。`holders` を報告 |
+| I3・I5 | キーリングが専用 D-Bus で `org.freedesktop.secrets` を所有していない、または制御ソケットの場所が違う（U10）。`owner`・`entries` を報告 |
+| I4 | キーリングファイルが隔離ディレクトリにできない（`XDG_DATA_HOME` が効かない。U1）。I6 と合わせて、既定の場所に作られていないかを確認 |
+| I6 | 既存のキーリングディレクトリに変化があった。**検証プログラムは何も戻さない・削除しない**。`changes` に示されたファイル（名前・サイズ・更新時刻。内容は含まない）をユーザーが確認する。M0 の実行中に他の処理がキーリングを使った可能性もあるため、他の処理が無いときに再実行して再現するかを確認 |
+| I7 | 既存のセッションバスの `org.freedesktop.secrets` の所有者が変わった。既存のバスには問い合わせしかしていないため、他の処理の影響の可能性も含めて報告する |
+| I8 | `secret-tool` の操作が失敗。`stderr`（値は含まない）を報告 |
+| T1 | `--fork` したデーモンが子孫として見つからない、複数ある、引き取られていない、pidfd を取得できない。`tracked_pids`・識別情報を報告 |
+| T2・R1（終了コード 4） | SIGTERM で 15 秒以内に終了しないプロセスがある、または隔離ディレクトリが残った。**SIGKILL は送っていない**。結果の `not_exited_after_15s` の PID が `/tmp/cc-muse-m0.` を含むコマンドラインの `dbus-daemon`・`gnome-keyring-daemon` であることを `ps -o pid,ppid,lstart,comm -p <PID>` で確認したうえで手動で終了し、隔離ディレクトリ（`info.tmp_dir`）を確認して削除する |
+| N1 | 開始前から存在したプロセスが終了した。検証プログラムは子孫以外にシグナルを送らないため、他の要因（ブローカーの自然終了など）を確認する。結果を報告する |
+| S1 | 秘密情報の露出を検出した。結果ファイルは判定だけに置き換えられる。報告し、実装を見直す |
+| 警告「以前の実行の隔離ディレクトリが残っている」 | 以前の M0 が SIGKILL などで後片付けできずに終了した跡。検証プログラムは削除しない。中のソケットを使うプロセスが無いことを確認して手動で削除する |
+
+**制限**: 検証プログラム自体が SIGKILL された場合（OOM killer を含む）は後片付けできない。その場合、D-Bus・キーリングのデーモンは init（または上位の subreaper）に引き取られて残る。
+次回の実行時に残った隔離ディレクトリを警告するので、上表の T2・R1 と同じ手順で手動で対応する。
+
+## 8. コンテナでのテスト（Claude Code 上）
+
+`scripts/tests/test_m0_isolation_check.sh` は Claude Code の作業コンテナ専用のテストである（`/home/hatch/tools` がある環境では実行を拒否する）。
+コンテナに `dbus-daemon`・`gnome-keyring-daemon`・`secret-tool` を導入し（テスト環境のみ）、擬似の既存環境（`HOME` 配下のキーリングファイル、既存のセッションバスとそのキーリングデーモン）を作業ディレクトリ内に作って実行する。
+
+| ケース | 確認内容 |
+| --- | --- |
+| normal | 全 18 項目 PASS、終了コード 0。擬似の既存バス・キーリングデーモンが生存し、所有者・ファイルが不変。I7・N1 が既存のものを記録。ログのモード |
+| interrupt_<phase>_<INT/TERM> | `after_dbus`・`after_keyring`・`after_store`・`before_cleanup` の各時点で SIGINT・SIGTERM。終了コード 130・143、T2・R1・I6・I7・N1 が PASS、隔離ディレクトリ・デーモンが残らない。`after_keyring` で `ps -eo args` とコマンドラインに秘密らしい値が無い |
+| dbus_ignores_address | `--address` を捨てる `dbus-daemon` のラッパー: I1 FAIL・終了コード 1、キーリングを起動しない（フォールバックしない）、後片付け完了 |
+| existing_keyring_modified | `store` の後に擬似の既存キーリングファイルを変更: I6 FAIL、変更したファイル・他のファイルをそのまま残す、変化を報告 |
+| term_ignored | SIGTERM を無視する子孫を残すキーリングのスタブ: 終了コード 4、`sigkill_sent: false`、隔離ディレクトリを残す（テストの後始末でスタブだけを停止） |
+| version_check_forks | `--version` で子孫を残すキーリングのスタブ: subreaper をパッケージ確認より前に設定しているため、その子孫も追跡され、後片付けで SIGTERM により終了する（init に逃げない） |
+| missing_tool | テスト用のマウント名前空間の中だけで `secret-tool` を隠す: P0 FAIL・終了コード 3、導入方法の案内、何も起動しない（名前空間の外の `secret-tool` は不変） |
+| lock_busy | ロック中の起動: 終了コード 3、何も起動しない |
+| bad_args | 引数の誤り: 終了コード 2 |
+| test_mode_marked | `--test-bin-dir` 使用時に `TEST MODE` と表示 |
+
+コンテナでの結果は PR の説明に記載する。次は**コンテナでは確認できず、Muse でだけ確認できる**（M0 の目的そのもの）。
+
+- Muse のカーネル・権限で subreaper・pidfd・`exe` の取得が成立するか。特に `ptrace_scope=1` の下での C3（U17）。
+  **作業コンテナには Yama がなく（`/proc/sys/kernel/yama/ptrace_scope` が存在しない）、`ptrace_scope=1` の条件はコンテナでは再現できていない**
+- Ubuntu 24.04 の `dbus-daemon`・`gnome-keyring-daemon` の版で、`--address`・`--control-directory`・`XDG_DATA_HOME` が期待どおりに効くか
+- Muse の既存のキーリング（`/root/.local/share/keyrings` など）・既存のセッションバス・既存の認証ブローカーに影響がないか
+- Muse のメモリ状況で 15 秒の SIGTERM 待ちが足りるか
+- `--install-packages` による `apt-get` の実行（コンテナのテストでは使っていない）

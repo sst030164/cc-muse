@@ -818,6 +818,9 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
    - 既存のキーリング・D-Bus に変化がないか（I6・I7）
    - `PR_SET_CHILD_SUBREAPER`・`pidfd_open`・`pidfd_send_signal` が使えるか、`--fork` した D-Bus・キーリングのデーモンを監視プロセスが引き取り、`exe` を取得できるか
    - `cleanup` で監視プロセス・デーモン・隔離ディレクトリが残らないか
+
+   検証プログラムは本番スクリプトから独立した `scripts/tests/m0_isolation_check.py` として実装した（STEP 9-3a）。実行手順・確認項目・期待される出力・失敗時の対応は
+   [M0 事前検証の手順](m0-isolation-check.md) を参照。**M0 は Muse で未実施**（コンテナでの検証のみ）。
 2. 事前検証が成立しなかった場合は、実装を進めずに結果を報告し、方式を見直す（自動フォールバックを実装しない）
 3. 成立した場合に、`login`・`login-wait`・`activate`・`verify` と `restore_environment.sh` を実装し、14 章のテストを行う
 
@@ -850,7 +853,7 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 
 | 段階 | 内容 | 前提 |
 | --- | --- | --- |
-| M0 | **隔離・継続追跡の事前検証**（13.4 の 1。Unity CLI は起動しない）。U1・U10・U11・U17 を確認 | STEP 9-3 の最初。いつでも可 |
+| M0 | **隔離・継続追跡の事前検証**（13.4 の 1。Unity CLI は起動しない）。U1・U10・U11・U17 を確認。手順は [m0-isolation-check.md](m0-isolation-check.md)。**未実施** | STEP 9-3 の最初。いつでも可 |
 | M1 | `restore_environment.sh --check-only`（ライセンス有効な状態）。全項目 OK、最小プロジェクトでの起動時間・メモリの計測（U12）、WebGL Build Support の配置（U14）、`unity-cli --version` の出力形式 | いつでも可 |
 | M2 | `--check-only --skip-network --skip-unity` が環境を変更しないこと（実行前後の `dpkg -l`・プロセス一覧の比較） | いつでも可 |
 | M3 | VM 交換直後の `--check-only` で、ライセンス無効（74）と machine-id の変化を記録できること（U13） | 次回の VM 交換 |
