@@ -27,7 +27,10 @@ GUI に依存しないヘッドレス・バッチ実行で構築することを�
 ├── unity/              # Unity プロジェクト（詳細は「Unity プロジェクト」を参照）
 ├── scripts/            # 環境構築・実行用の Bash スクリプト
 │   ├── run_blender_sample.sh       # サンプルの実行スクリプト
-│   └── run_pipeline.sh             # Blender → Unity → WebGL → ZIP の一括実行
+│   ├── run_pipeline.sh             # Blender → Unity → WebGL → ZIP の一括実行
+│   ├── restore_environment.sh      # VM 交換後の環境確認・Unity ライセンス判定
+│   ├── lib/                        # restore_environment.sh の共通処理
+│   └── tests/                      # スタブテスト・M0 事前検証
 ├── docs/
 │   └── environment.md  # Muse 実行環境情報
 ├── .gitattributes
@@ -859,6 +862,95 @@ WebGL ビルドでは MemAvailable が 198 MiB まで下がり、スワップも
 - 既存の検証用コピー・成果物がある状態での 2 回目の実行
 - 今回生成した WebGL 成果物（ZIP）の Windows PC での表示確認
 
+## 環境確認・ライセンス判定（scripts/restore_environment.sh）
+
+VM 交換後や、パイプラインが終了コード 198 で止まったときに、Muse の実行環境と Unity のライセンスの状態を確認する。
+詳細設計は [docs/environment-recovery-design.md](docs/environment-recovery-design.md) の 5・9〜11 章。
+
+**現時点で実装しているのは「確認と判定」だけである。ライセンスの復旧（`restore_unity_license.sh`）は未実装**のため、
+ライセンスが無効と判定した場合は復旧を行わずに終了コード 74 で停止する。その場合は docs/environment.md の「Unity ライセンス運用」に従い、
+Unity CLI による正規の手順で再認証してから（ブラウザでのユーザー操作が必要）、もう一度このスクリプトで確認する。
+machine-id の変更やライセンス認証の回避は行わない。
+
+### 実行コマンド
+
+```bash
+cd /home/hatch/workspace/repositories/cc-muse
+scripts/restore_environment.sh --check-only
+```
+
+| オプション | 内容 |
+| --- | --- |
+| `--check-only` | 確認だけを行う（パッケージの導入、D-Bus・キーリングの作成、認証、プロセスの終了、設定の変更をしない）。現時点では指定の有無で動作は変わらない（非 root の場合の扱いのみ異なる） |
+| `--skip-network` | GitHub への接続確認（`git ls-remote`）を省略する。SSH・Git の設定ファイルの確認は行う |
+| `--skip-unity` | Unity Editor によるライセンス確認を省略する（ライセンスは「未確認」と記録し、終了コードは 0） |
+| `-h`, `--help` | 使い方を表示する |
+
+`--license-mode`・`--recreate-probe`（設計書 5.1・5.4）はライセンス復旧とあわせて後の STEP で実装する（現時点で指定すると終了コード 2）。
+
+### 処理内容
+
+| # | 処理 | 内容 |
+| --- | --- | --- |
+| 1 | 前提確認 | 必要コマンド、ログ・状態ディレクトリ（0700）、多重起動の防止（`/home/hatch/workspace/state/cc-muse/.restore.lock`）、`run_pipeline.sh` のロックの取得（実行中なら停止） |
+| 2 | 実行環境 | OS（Ubuntu 24.04）、x86_64、machine-id（履歴と比較。**ライセンスの判定には使わない**）、boot_id、実行ユーザー、`/home/hatch`、ディスク、Blender 4.5.17（`--version`）、Unity Editor・WebGL Build Support、Unity CLI 1.3.0、`unity-run` の内容（表示のみ。変更しない）、メモリ、キーリング関連パッケージ、apt のロック（読み取りのみ） |
+| 3 | Git・SSH・GitHub | リポジトリ（main・クリーン）、`~/.ssh/config`・秘密鍵のモード（内容は読まない）・known_hosts、Git の global 設定の読み込み元（値は `user.*` 以外表示しない）、`core.sshCommand` の有無、`git ls-remote`（読み取りのみ、60 秒） |
+| 4 | 実行中のプロセス | `run_pipeline.sh` と同じ規則（「実行中のプロセスの確認」）。Blender・Unity Editor・判別できないプロセスがあれば停止（終了させない）。認証ブローカー・Licensing Client は許可 |
+| 5 | ライセンス確認 | 固定パス `/home/hatch/workspace/tests/cc-muse/license-probe` の最小プロジェクトで、`unity-run -batchmode -nographics -quit -projectPath … -logFile …` を起動（最大 600 秒）。起動の直前にプロセスを再確認する |
+| 6 | 記録 | `summary.txt`、状態ファイル `environment-status.tsv`、machine-id の履歴 `machine-id-history.tsv`（追記のみ） |
+
+- 環境・Git の確認で `WARN` の項目があっても処理は続ける。GitHub に接続できない場合も `WARN` とし、ライセンス確認は続ける
+- 環境確認で `NG` があれば、ライセンス確認を行わずに 71 で停止する。プロセスが実行中なら 73 で停止する
+- ライセンス確認用プロジェクトは、存在しなければ一時ディレクトリに作ってから固定パスに置く（目印 `.cc-muse-license-probe`）。
+  既存のディレクトリは、目印があり Editor のバージョンが一致する場合だけ再利用し、それ以外（目印なし・シンボリックリンク・別バージョン）は変更せずに 71 で停止する
+- 既存の検証用コピー（`unity-repo-test`）・WebGL 成果物・Git・SSH の設定は変更しない。書き込むのはログ・状態ディレクトリとライセンス確認用プロジェクトだけ
+- GitHub への接続では、既知のホスト鍵の追加・更新や対話が起きないよう `ssh -F /home/hatch/.ssh/config -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no` を使う（設定ファイルは変更しない）
+
+### ライセンスの判定
+
+| 判定 | 条件 | 終了コード |
+| --- | --- | --- |
+| 有効 | Unity の終了コードが 0、ログがあり、ライセンスエラーの記録がない | 0 |
+| 無効 | 終了コード 198、またはログにライセンスエラー（`run_pipeline.sh` と同じパターン） | 74 |
+| 判定不能 | タイムアウト（600 秒）、198 以外の失敗、ログが作成されない | 75 |
+
+machine-id の変化だけでは無効と判定しない（変化はサマリーに表示する）。タイムアウト・中断時は、ライセンス確認で起動したプロセスグループだけを
+SIGTERM → 15 秒 → SIGKILL で停止する。既存の Unity・Blender・認証ブローカーなどのプロセスにはシグナルを送らない。
+
+### 終了コード
+
+| コード | 意味 |
+| --- | --- |
+| 0 | 環境に問題がなく、ライセンスが有効（`--skip-unity` の場合はライセンス未確認） |
+| 2 | 引数が不正 |
+| 70 | 前提確認の失敗（ロック取得不可、`run_pipeline.sh` 実行中、ログ・状態ディレクトリを作れない、想定外のエラー） |
+| 71 | 環境確認の失敗（OS・ツール・バージョン・ディスク・永続領域・`unity-run` の内容・ライセンス確認用プロジェクト） |
+| 73 | Blender・Unity Editor・判別できない Unity 関連プロセスが実行中 |
+| 74 | ライセンス無効（復旧は未実装。正規の手順で手動で再認証する） |
+| 75 | ライセンス判定不能 |
+| 130 / 143 | SIGINT / SIGTERM による中断（起動した Unity のプロセスグループと作成途中のものを片付けてから終了） |
+
+### 出力先
+
+| 種類 | パス |
+| --- | --- |
+| ログ | `/home/hatch/workspace/logs/cc-muse/restore/<YYYYmmdd_HHMMSS>_<PID>/`（`restore.log`、`summary.txt`、`unity_license_probe.log`、`blender_version.log`） |
+| 状態 | `/home/hatch/workspace/state/cc-muse/environment-status.tsv`（最新の結果）、`machine-id-history.tsv`（追記のみ） |
+| ライセンス確認用プロジェクト | `/home/hatch/workspace/tests/cc-muse/license-probe` |
+
+ログには秘密鍵の内容・Git の設定値（`user.*` 以外）・リモートの URL・コマンドライン引数（プロセス判定時）を出力しない。machine-id はログには SHA-256 の先頭 12 文字だけを出力し、
+全体は状態ファイル（0600）にだけ記録する。ディレクトリは 0700、ファイルは 0600。
+
+### テスト（開発環境）
+
+```bash
+scripts/tests/test_restore_environment.sh
+```
+
+テスト用の一時ディレクトリに偽の `/home/hatch`・`/proc`・`/etc` を作り、`setpriv`（`unity-run` が呼ぶ）・`ssh`・`ssh-keygen` をスタブに置き換えて実行する。
+実際の Unity・GitHub・`/home/hatch` には触れない（`/home/hatch/tools` がある環境では実行を拒否する）。スクリプトは、目印ファイルを置いたテスト用のルートを
+環境変数 `CC_MUSE_RESTORE_TEST_ROOT` で指定した場合だけ読み取り先を置き換える（実環境では指定しない）。
+
 ## 実行環境
 
 Muse の OS・ハードウェア・ストレージ・ディレクトリ配置、Blender・Unity の詳細、WebGL ビルド設定、
@@ -885,4 +977,5 @@ Unity ライセンス運用などは [docs/environment.md](docs/environment.md) 
 | Unity プロジェクト（リポジトリ） | `unity/` に雛形・`SampleHouseBuilder.cs`・Unity が生成した設定ファイル（`ProjectSettings` 一式、`packages-lock.json`）を反映済み。Muse の検証用コピーでコンパイル・シーン生成（正常系・異常系）を検証済み。`WebGLBuilder.cs` による WebGL ビルドを Muse で検証済み（2026-12-09） |
 | 一括実行パイプライン | `scripts/run_pipeline.sh` を Muse で正常系の一気通貫実行に成功（2026-12-09、351 秒）。認証ブローカー判定の修正版での再実行と異常系は未検証 |
 | Unity テスト用プロジェクト（Muse） | `/home/hatch/workspace/tests/cc-muse/` で FBX 連携・WebGL ビルドを検証済み |
+| 環境確認・ライセンス判定 | `scripts/restore_environment.sh` を実装（STEP 9-3b-1。開発環境のスタブテストのみ実施、Muse では未検証）。ライセンス復旧（`restore_unity_license.sh`）は未実装 |
 | Git LFS | 未設定 |

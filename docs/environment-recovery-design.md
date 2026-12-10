@@ -2,7 +2,8 @@
 
 本書は、Muse の VM 交換後に実行環境を確認・復元するスクリプト
 `scripts/restore_environment.sh` と `scripts/restore_unity_license.sh` の詳細設計である。
-**本書は設計のみであり、スクリプトは未実装である。**
+**実装状況**: `restore_environment.sh` の「環境確認・Unity ライセンス判定」部分を STEP 9-3b-1 で実装した（5.7）。
+ライセンスの復旧（`restore_unity_license.sh`、5.5 の `split`・`interactive`、終了コード 76・77）は**未実装**である。
 隔離・継続追跡の事前検証（M0）は 2026-12-10 に Muse で成功した（13.4、[m0-isolation-check.md](m0-isolation-check.md) の 9 章）。M0 で解消した未検証事項と、引き続き未検証の事項は 3 章・15 章に示す。
 
 関連資料: [environment.md](environment.md)（Muse 実行環境情報）、[../CLAUDE.md](../CLAUDE.md)（開発ルール）、
@@ -243,6 +244,36 @@ machine-id の変化だけでライセンス無効と断定せず、Unity Editor
 - 標準出力: 各項目の結果と、最後にサマリー（`run_pipeline.sh` と同じ形式の表）
 - ログ: 10.5
 - 状態: 10.6
+
+### 5.7 実装状況（STEP 9-3b-1）
+
+`scripts/restore_environment.sh`（共通処理は `scripts/lib/common.sh`・`process_check.sh`・`license_probe.sh`）として、5.1〜5.4、5.5 の `--check-only` / `none` 相当、
+9 章、10.2（ロック）・10.4（タイムアウトのうち確認に関わるもの）・10.5・10.6（`environment-status.tsv`・`machine-id-history.tsv`）・10.7、11.1 の 0・2・70・71・73・74・75・130・143 を実装した。
+使い方・出力は [README](../README.md) の「環境確認・ライセンス判定」を参照。
+
+**未実装（後の STEP）**
+
+- `restore_unity_license.sh` の呼び出しと、`--license-mode`（`auto`・`interactive`・`split`）、終了コード 76・77。現時点では `--check-only` の有無にかかわらず、ライセンスが無効なら 74 で停止する
+- `--recreate-probe`（ライセンス確認用プロジェクトの作り直し）。既存のディレクトリに問題がある場合は、変更せずに 71 で停止し、手動での確認を求める
+- `run_pipeline.sh` 側の変更（10.2 の逆方向の排他、プロセス判定の共通化。12 章）。`process_check.sh` は `run_pipeline.sh` と同じ規則の複製であり、`run_pipeline.sh` は変更していない
+
+**設計からの具体化・変更点**
+
+| 項目 | 実装 |
+| --- | --- |
+| `git ls-remote` の SSH | `ssh -F /home/hatch/.ssh/config` に `-o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no` を加えた（known_hosts への追加・更新と対話を起こさないため。設定ファイルは変更しない）。出力は URL を含み得るため保存せず、既知のメッセージ（`Permission denied` など）で分類して記録する |
+| ライセンス確認用プロジェクトの不備 | 目印なし・シンボリックリンク・Editor のバージョン違いは 71（環境確認の失敗）とする |
+| 想定外のエラー | 70 とする（`set -e` で止まった場合を含む。作成途中のものと起動したプロセスグループは片付ける） |
+| `--skip-unity` | 他に NG がなければ 0。ライセンスは状態ファイル・履歴に `unchecked` と記録する |
+| 実行中のプロセスの再確認 | ライセンス確認用プロジェクトの用意の後、Editor 起動の直前に 5.3 を再実行する（検出したら 73） |
+| Unity CLI | 見つからない場合も WARN（確認・判定には不要で、復旧にだけ必要なため） |
+| `unity-run` の内容 | シバン・空行・コメントを除いた内容が既知の 1 行と完全に一致すること |
+| タイムアウト中の判定 | タイムアウトした場合は、ログにライセンスエラーがあっても判定不能（75）とし、その旨をサマリーに記録する |
+| 中断時の状態 | ライセンス確認の途中で中断した場合は `license` を `interrupted` と記録する |
+| ロックの対象 | `run_pipeline.sh` のロックファイル（`logs/cc-muse/pipeline/.run_pipeline.lock`）がなければ作成する（ログ領域内） |
+
+**検証状況**: 開発環境（Claude Code on the web）のスタブテスト `scripts/tests/test_restore_environment.sh` のみ。Muse の実機（実際の Unity Editor・ライセンス、
+GitHub への SSH 接続、実際の `/proc`、メモリ・処理時間）では未検証。
 
 ## 6. 一時キーリングと D-Bus の隔離
 
@@ -830,7 +861,8 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 | `scripts/restore_environment.sh` | 5 章 |
 | `scripts/restore_unity_license.sh` | 7 章 |
 | `scripts/lib/common.sh` | ログ、ロック、状態ファイルの読み書き（原子的な置き換え）、タイムアウト付き実行 |
-| `scripts/lib/process_check.sh` | 実行中のプロセスの判定（`run_pipeline.sh` から移す） |
+| `scripts/lib/process_check.sh` | 実行中のプロセスの判定（`run_pipeline.sh` から移す。STEP 9-3b-1 では複製として作成し、`run_pipeline.sh` は未変更） |
+| `scripts/lib/license_probe.sh` | ライセンス確認用プロジェクトの用意と、Unity Editor の起動・判定（5.4。STEP 9-3b-1 で追加） |
 | `scripts/lib/license_supervisor.py` | セッション監視プロセス（8.3）。`python3 -I` で実行し、標準ライブラリだけを使う（`os.pidfd_open`、`signal.pidfd_send_signal`、`ctypes` による `prctl`）。新たなパッケージは追加しない |
 | `scripts/lib/owned_process.sh` | スクリプト側での識別情報の再確認と停止（8.5。監視プロセスが消失した場合用）。pidfd の操作は短い `python3 -I -c` で行う |
 
