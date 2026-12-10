@@ -221,6 +221,8 @@ FBX は Y-up、-Z forward で出力します。
 | ライセンス無効時 | Editor の終了コードが `198` になる |
 | ライセンス判定 | `scripts/restore_environment.sh --check-only` で判定できる。Muse 実機で検証済み（2026-12-10、STEP 9-3b-1）: 無効時に Editor の 198 を検出して終了コード 74 で停止した。有効時の判定は未検証 |
 | 再有効化の実績 | 2026-12-09、VM 交換後に一時キーリング方式で再有効化に成功 |
+| ライセンス復旧セッションの準備・後片付け | `scripts/restore_unity_license.sh` の `prepare`・`status`・`cleanup`。Muse 実機で検証済み（2026-12-10、STEP 9-3b-2）: 専用 D-Bus・一時キーリングの隔離（I1〜I9）、別の実行セッション間での監視プロセスの継続、SIGTERM による停止、隔離ディレクトリの削除に成功し、既存のキーリングに影響はなかった。Unity CLI による認証・有効化は未実装 |
+| プロセス情報の読み取り | `ptrace_scope=1`。別の実行セッションから、実行環境自身のプロセス（`hatch`・`hatch-execd` など）の `/proc/PID/cwd`・`fd` などを読み取れないことがある（正確な原因は未確認）。`restore_unity_license.sh cleanup` は開始前の記録と照合して扱う（README「後片付けの判定」） |
 | 認証ブローカー | 認証後、Unity CLI の認証ブローカー（`/home/hatch/tools/unity-cli/bin/unity`、コマンドライン `unity --internal-auth-broker-serve`、RSS 約 23 MiB）が実行中のまま残ることがある |
 
 - VM 交換後は、正規の手順で再認証してください。

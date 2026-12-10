@@ -4,7 +4,7 @@
 `scripts/restore_environment.sh` と `scripts/restore_unity_license.sh` の詳細設計である。
 **実装状況**: `restore_environment.sh` の「環境確認・Unity ライセンス判定」部分を STEP 9-3b-1 で実装した（5.7）。
 `restore_unity_license.sh` の `prepare`・`status`・`cleanup`（パッケージ確認・apt の待機、隔離ディレクトリ、セッション監視プロセス、専用 D-Bus・一時キーリング、6.7 の検証、後片付け）を
-STEP 9-3b-2 で実装した（7.10）。`login`・`login-wait`・`activate`・`verify`・`run` と、`restore_environment.sh` からの呼び出し（5.5 の `split`・`interactive`、終了コード 76・77）は**未実装**である。
+STEP 9-3b-2 で実装し、2026-12-10 に Muse 実機で検証した（7.10）。`login`・`login-wait`・`activate`・`verify`・`run` と、`restore_environment.sh` からの呼び出し（5.5 の `split`・`interactive`、終了コード 76・77）は**未実装**である。
 隔離・継続追跡の事前検証（M0）は 2026-12-10 に Muse で成功した（13.4、[m0-isolation-check.md](m0-isolation-check.md) の 9 章）。M0 で解消した未検証事項と、引き続き未検証の事項は 3 章・15 章に示す。
 
 関連資料: [environment.md](environment.md)（Muse 実行環境情報）、[../CLAUDE.md](../CLAUDE.md)（開発ルール）、
@@ -607,10 +607,27 @@ URL が 30 秒以内に現れない場合は、監視プロセスに CLI の停�
 | 秘密情報の自己確認 | 10.5 | 監視プロセスはキーリングの起動後に全プロセスのコマンドライン・環境変数に、停止時に隔離ディレクトリとログディレクトリのファイルにパスワードが現れないことを確認し、`supervisor/self` の `secret_scan` に結果だけを記録する。verify も I8 の確認用の値について同様に確認する |
 | 隔離ディレクトリへの関与の判定（Muse 実機検証の対応） | 6.2 | 読み取れないプロセスを一律に「参照の可能性あり」とすると、Muse では実行環境自身のプロセス（`hatch`・`hatch-execd`）を別の実行セッションから読み取れないため、常に 88 になる（2026-12-10 の実測）。prepare の開始前の記録（`baseline.json` の `procs`。全プロセスの PID・starttime・uid・comm と読み取れない項目。boot_id は baseline 全体で記録）と照合し、README「後片付けの判定」の表のとおり分類する。警告（`preexisting_unreadable`・`invoker_unreadable`）は、実際の参照がなく、追跡対象でなく、他の確認がすべて成立している場合に限る。プロセス名・固定 PID・読み取り不能の一律無視による除外は行わない。カーネルスレッドは PF_KTHREAD（カーネルが設定するフラグ）で除く。旧形式の baseline は `legacy_baseline` として 88（手動確認） |
 
-**Muse 実機検証（2026-12-10、c258b92）**: status・prepare（I1〜I9 PASS、1 秒）・別の実行セッションからの status は 0。cleanup は追跡プロセスの停止・整合性・ソケットの確認まで成功したが、`iso_refs` が読み取れない実行環境のプロセス（590 `hatch`・843 `hatch-execd`・7743 一時プロセス）を検出して 88 となった。上表の「隔離ディレクトリへの関与の判定」で対応した（Muse での再検証は未実施）。
+**Muse 実機検証（2026-12-10、c258b92）**: status・prepare（I1〜I9 PASS、1 秒）・別の実行セッションからの status は 0。cleanup は追跡プロセスの停止・整合性・ソケットの確認まで成功したが、`iso_refs` が読み取れない実行環境のプロセス（590 `hatch`・843 `hatch-execd`・7743 一時プロセス）を検出して 88 となった。上表の「隔離ディレクトリへの関与の判定」で対応した。
 
-**検証状況**: 開発環境（Claude Code on the web）で `scripts/tests/test_restore_unity_license.sh` を実行した（実際の `dbus-daemon`・`gnome-keyring-daemon`・`secret-tool` を使用。
-apt・dpkg はスタブ）。Muse の実機では未検証である（14.2 の M4・M9・M10 の一部に相当する確認が必要）。
+**Muse 実機検証（2026-12-10、121810e、新形式の baseline）: 成功**。実行環境は root、Python 3.12.3、subreaper・pidfd 利用可能、ptrace_scope=1、必要なパッケージは導入済み（apt の実行なし）。
+prepare 0（1 秒、I1〜I9 すべて PASS）、別の実行セッションからの status 0・cleanup 0（2 秒）、後片付け後の status 0、cleanup の再実行 0（対象なし）。
+監視プロセスの別の実行セッション間での継続稼働、D-Bus・キーリングの子孫の追跡、全追跡プロセスの SIGTERM による停止（SIGKILL なし）、隔離ディレクトリの削除に成功し、
+残留プロセス・`cleanup_pending` の発生・既存のキーリングと既存環境への影響はなかった。読み取れないプロセスは `hatch` が `preexisting_unreadable`、`hatch-execd` と cleanup 自身の bash が
+`invoker_unreadable` に分類され、根拠付きの警告として処理された（`iso_unverified` は該当なし）。1 回目で残った旧形式のセッションは、利用者の承認のもとで手動で整理した
+（自動判定は緩めていない。手順と結果は README「旧形式のセッションの手動確認」）。ログ: `/home/hatch/workspace/logs/cc-muse/restore/20261210_170129_11186/`・`20261210_170135_11667/`。
+
+これにより、STEP 9-3b-2 の実装と主要な Muse 実機検証は完了した。14.2 の M4（分割実行の間の監視プロセスの維持）のうち、Unity CLI を含まない部分を確認したことになる。
+
+**検証状況**: 開発環境（Claude Code on the web）で `scripts/tests/test_restore_unity_license.sh` を実行した（60 ケース。実際の `dbus-daemon`・`gnome-keyring-daemon`・`secret-tool` を使用。
+apt・dpkg はスタブ）。Muse の実機では上記を確認した。
+
+**残る未検証事項・制約**:
+- 実際の apt によるパッケージ導入、プラットフォーム側の apt との実際の競合（M9）
+- Muse に既存の D-Bus・キーリングが存在する場合の非干渉（M10。コンテナのテストでは検証済み）
+- Unity CLI・認証ブローカーの追跡（後続 STEP）、Unity ライセンスの復旧処理（未実装）
+- Muse でプロセス情報の読み取りが拒否される正確な原因
+- 開始前から存在する読み取り不能なプロセスが、後から読み取り不能な形で隔離ディレクトリを参照した場合は検出できない（制約）
+- 開始後に出現した読み取り不能なプロセスが cleanup の呼び出し元の祖先でない場合は、安全側で 88 になる可能性がある
 
 ## 8. 認証ブローカーと所有プロセスの管理
 
@@ -1000,6 +1017,7 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 
 M0（2026-12-10）で次を確認した: 隔離ディレクトリへの保存先・制御ソケット・D-Bus ソケットの隔離（U1 の主要部分・U10）、subreaper・pidfd の利用（U11）、
 `ptrace_scope=1` の下での子孫の `exe` の取得（U17）、既存のキーリングディレクトリの不変。**M0 の成功をもって、以下の未検証事項が解消されたわけではない。**
+STEP 9-3b-2 の Muse 実機検証（2026-12-10、7.10）では、本番の `restore_unity_license.sh` で隔離・継続追跡・後片付けを確認し、監視プロセスが別の実行セッションの間で動き続けることも確認した（U16 のうち Unity CLI を含まない部分）。
 
 - **実際の Unity CLI 認証ブローカーの継続追跡・終了**（U2。M6）: M0 で確認したのはプローブと D-Bus・キーリングのデーモンに対する仕組みだけ
 - **分割実行の間での監視プロセスの維持**と結果ファイルの受け渡し（U16。M4）

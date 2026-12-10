@@ -992,6 +992,8 @@ Unity CLI によるサインイン（`login`・`login-wait`）、ライセンス
 指定すると未実装である旨を表示して終了コード 2 で停止する。このスクリプトは Unity CLI を起動せず、ライセンスの有効化・返却を行わない。
 `restore_environment.sh` からはまだ呼び出されない。
 
+**STEP 9-3b-2 の実装と主要な Muse 実機検証は完了している**（2026-12-10、コミット `121810e`。prepare・別の実行セッションからの status・cleanup がすべて終了コード 0。下記「Muse 実機検証」を参照）。
+
 ### 実行コマンド（Muse、root）
 
 ```bash
@@ -1050,7 +1052,36 @@ scripts/tests/test_restore_unity_license.sh
 プロセス一覧・ロック・boot_id は擬似の `/proc` を使う（実際の apt は実行しない）。既存のセッションバス・キーリングは、テストが作業ディレクトリ内に作る擬似のものを使う。
 `/home/hatch/tools` がある環境（Muse）では実行を拒否する。
 
-### Muse 実機検証（2026-12-10、コミット c258b92）と後片付けの判定
+### Muse 実機検証（2026-12-10）と後片付けの判定
+
+実行環境: Muse（Ubuntu 24.04）、root、Python 3.12.3、subreaper・pidfd 利用可能、ptrace_scope=1、必要なパッケージは導入済み（apt による追加の導入なし）。
+
+#### 2 回目（コミット `121810e`、新形式の baseline）: 成功
+
+| 項目 | 結果 |
+| --- | --- |
+| prepare | 0（1 秒）。I1〜I9 すべて PASS |
+| status（別の実行セッション） | 0 |
+| cleanup（別の実行セッション） | 0（2 秒） |
+| status（後片付けの確認） | 0 |
+| cleanup の再実行 | 0（対象なし） |
+| 監視プロセスの別の実行セッション間での継続稼働 | 成功 |
+| D-Bus・キーリングの子孫の追跡 | 成功 |
+| 全追跡プロセスの SIGTERM による停止 | 成功（SIGKILL の送信なし） |
+| 隔離ディレクトリの削除・残留プロセス | 削除に成功、残留プロセスなし、`cleanup_pending` の発生なし |
+| 既存のキーリング・既存環境への影響 | なし |
+
+読み取れないプロセスの分類（いずれも根拠付きの WARNING として処理され、削除の判定を妨げなかった。`iso_unverified` は該当なし）:
+
+| プロセス | 分類 |
+| --- | --- |
+| `hatch` | `preexisting_unreadable`（開始前の記録と一致） |
+| `hatch-execd` | `invoker_unreadable`（cleanup の呼び出し元の祖先） |
+| cleanup 自身の bash | `invoker_unreadable` |
+
+ログ: `/home/hatch/workspace/logs/cc-muse/restore/20261210_170129_11186/`（prepare）、`/home/hatch/workspace/logs/cc-muse/restore/20261210_170135_11667/`（cleanup）
+
+#### 1 回目（コミット `c258b92`）: cleanup が 88
 
 | 項目 | 結果 |
 | --- | --- |
@@ -1061,14 +1092,14 @@ scripts/tests/test_restore_unity_license.sh
 
 **cleanup が 88 になった原因**: 隔離ディレクトリを参照するプロセスの確認（`iso_refs`）で、読み取れないプロセス（PID 590 `hatch`、843 `hatch-execd`、7743 一時プロセス）を「参照していないと確認できない」として扱ったため。
 Muse では実行環境（ランタイム）自身のプロセスの `/proc/PID/cwd`・`fd` などを、別の実行セッションから読み取れない場合がある。
-報告では ptrace_scope=1 が原因とされている。ただし Yama の ptrace_scope=1 は、Linux の実装上 `/proc` の読み取り（PTRACE_MODE_READ）を制限しない。開発環境では、次の場合に同じ読み取り拒否（EACCES）を再現した。
+Muse の ptrace_scope は 1 である。ただし Yama の ptrace_scope=1 は、Linux の実装上 `/proc` の読み取り（PTRACE_MODE_READ）を制限しない。開発環境では、次の場合に同じ読み取り拒否（EACCES）を再現した。
 
 - 対象が非 dumpable のプロセスである
 - 対象が読み手より多くの capability を持ち、読み手に CAP_SYS_PTRACE がない
 
-Muse での実際の原因は未確認である。
+Muse での正確な原因は未確認である。
 
-**修正後の判定**（`license_supervisor.py` の `classify_iso_refs`。シグナルは送らない）: 全プロセスについて次のように分類する。プロセス名・固定 PID による除外は行わない。
+**修正後の判定**（`121810e`。`license_supervisor.py` の `classify_iso_refs`。シグナルは送らない）: 全プロセスについて次のように分類する。プロセス名・固定 PID による除外は行わない。
 
 | 分類 | 扱い |
 | --- | --- |
@@ -1101,10 +1132,28 @@ c258b92 以前の prepare で作ったセッション（`baseline.json` に `pro
    - 問題がなければ、隔離ディレクトリを手動で削除し、`/home/hatch/workspace/state/cc-muse/license-restore/current.state` を同じディレクトリの `history/` へ移す。
      状態ファイルを移さずに cleanup を実行すると、隔離ディレクトリがないため 88 のままになる（追跡記録の欠落と区別できないため）。
 
-**未検証事項**:
-- Muse の実機での修正後の cleanup（読み取れないプロセスの分類、別の実行セッションから実行した場合の祖先・ランタイムのプロセスの扱い）。Muse で読み取れない原因（ptrace_scope・dumpable・capability・名前空間のどれか）も未確認。
-- 開始後に実行環境が新たに起動する読み取り不能なプロセスで、cleanup の呼び出し元の祖先ではないもの（別の実行セッションのものなど）がある場合、cleanup は 88 になる（安全側）。Muse で起こるかは未確認。
-- 実際のパッケージ導入とプラットフォーム側の apt との競合。
+**実施結果（2026-12-10）**: 1 回目の検証で残った旧形式のセッション（`/tmp/cc-muse-license.qvX5QEqF`）は、利用者の承認のもとで手動で整理した。
+旧形式の baseline に対する自動判定は緩めていない。
+
+- 監視プロセスと全追跡プロセスの終了、tracked と stop-result の整合を確認した
+- ソケット保持者・bind されたままのソケット・検出できる実際の参照者がないことを確認した
+- 読み取れない実行環境のプロセスの開始時刻を確認した
+- 隔離ディレクトリの所有者・権限・目印・実体パスを確認した
+- 復旧用とパイプライン用の両方のロックを確保した
+- 対象の隔離ディレクトリだけを削除し、`current.state` を `history/` へ移した
+- 検証ログを保存し、整理後の status で「セッションなし」を確認した
+
+記録: `/home/hatch/workspace/logs/cc-muse/restore/manual-cleanup-20261210_1701.txt`
+
+**未検証事項・制約**:
+- 実際の apt によるパッケージ導入（Muse では導入済みで、apt は実行されなかった）
+- プラットフォーム側の apt との実際の競合
+- Muse に既存の D-Bus・キーリングが存在する場合の非干渉（コンテナのテストでは検証済み）
+- Unity CLI・認証ブローカーの追跡（後続 STEP）
+- Unity ライセンスの復旧処理（`login`・`login-wait`・`activate`・`verify`・`run`。未実装）
+- Muse でプロセス情報の読み取りが拒否される正確な原因
+- 開始前から存在する読み取り不能なプロセスが、後から読み取り不能な形で隔離ディレクトリを参照した場合は検出できない（制約）
+- 開始後に出現した読み取り不能なプロセスが cleanup の呼び出し元の祖先でない場合は、安全側で 88 になる可能性がある
 
 ## 実行環境
 
@@ -1132,5 +1181,6 @@ Unity ライセンス運用などは [docs/environment.md](docs/environment.md) 
 | Unity プロジェクト（リポジトリ） | `unity/` に雛形・`SampleHouseBuilder.cs`・Unity が生成した設定ファイル（`ProjectSettings` 一式、`packages-lock.json`）を反映済み。Muse の検証用コピーでコンパイル・シーン生成（正常系・異常系）を検証済み。`WebGLBuilder.cs` による WebGL ビルドを Muse で検証済み（2026-12-09） |
 | 一括実行パイプライン | `scripts/run_pipeline.sh` を Muse で正常系の一気通貫実行に成功（2026-12-09、351 秒）。認証ブローカー判定の修正版での再実行と異常系は未検証 |
 | Unity テスト用プロジェクト（Muse） | `/home/hatch/workspace/tests/cc-muse/` で FBX 連携・WebGL ビルドを検証済み |
-| 環境確認・ライセンス判定 | `scripts/restore_environment.sh` を実装（STEP 9-3b-1）。Muse 実機で検証済み（2026-12-10、段階 A〜C。ライセンス無効時に終了コード 74 で正しく判定。有効時の判定は未検証）。ライセンス復旧（`restore_unity_license.sh`）は未実装 |
+| 環境確認・ライセンス判定 | `scripts/restore_environment.sh` を実装（STEP 9-3b-1）。Muse 実機で検証済み（2026-12-10、段階 A〜C。ライセンス無効時に終了コード 74 で正しく判定。有効時の判定は未検証） |
+| ライセンス復旧セッションの準備・後片付け | `scripts/restore_unity_license.sh` の `prepare`・`status`・`cleanup` を実装（STEP 9-3b-2）。Muse 実機で検証済み（2026-12-10、`121810e`。隔離・I1〜I9・別の実行セッション間の監視プロセスの継続・SIGTERM による停止・隔離ディレクトリの削除に成功）。Unity CLI による認証・ライセンスの有効化（`login`〜`run`）は未実装 |
 | Git LFS | 未設定 |
