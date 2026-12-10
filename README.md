@@ -29,7 +29,8 @@ GUI に依存しないヘッドレス・バッチ実行で構築することを�
 │   ├── run_blender_sample.sh       # サンプルの実行スクリプト
 │   ├── run_pipeline.sh             # Blender → Unity → WebGL → ZIP の一括実行
 │   ├── restore_environment.sh      # VM 交換後の環境確認・Unity ライセンス判定
-│   ├── lib/                        # restore_environment.sh の共通処理
+│   ├── restore_unity_license.sh    # Unity ライセンス復旧セッションの準備・状態確認・後片付け（login 以降は未実装）
+│   ├── lib/                        # 共通処理（license_supervisor.py: 復旧セッションの監視プロセス）
 │   └── tests/                      # スタブテスト・M0 事前検証
 ├── docs/
 │   └── environment.md  # Muse 実行環境情報
@@ -982,6 +983,74 @@ scripts/tests/test_restore_environment.sh
 - 既存環境への影響はなかった: 既存の Unity 検証用プロジェクトと WebGL 成果物のチェックサムは実行前後で一致し、Git 作業ツリーはクリーンのまま、Git・SSH 設定の変更・パッケージ導入・ライセンス再認証はいずれも行われなかった
 
 **未検証事項**: ライセンス有効時の実機判定（終了コード 0）、判定不能時（75）の実機動作、実際の Unity プロセスへの SIGTERM・SIGKILL による停止、root 以外のユーザーでの動作、ライセンス復旧処理（未実装）。
+
+## Unity ライセンス復旧セッションの準備（scripts/restore_unity_license.sh）
+
+VM 交換後の Unity ライセンス再認証（設計書 [environment-recovery-design.md](docs/environment-recovery-design.md) の 6〜8 章）のうち、
+**復旧セッションの準備（`prepare`）・状態確認（`status`）・後片付け（`cleanup`）だけ**を実装している（STEP 9-3b-2）。
+Unity CLI によるサインイン（`login`・`login-wait`）、ライセンスの有効化（`activate`）、確認（`verify`）、対話モード（`run`）は未実装で、
+指定すると未実装である旨を表示して終了コード 2 で停止する。このスクリプトは Unity CLI を起動せず、ライセンスの有効化・返却を行わない。
+`restore_environment.sh` からはまだ呼び出されない。
+
+### 実行コマンド（Muse、root）
+
+```bash
+scripts/restore_unity_license.sh prepare
+```
+
+```bash
+scripts/restore_unity_license.sh status
+```
+
+```bash
+scripts/restore_unity_license.sh cleanup
+```
+
+### 処理内容
+
+| サブコマンド | 内容 |
+| --- | --- |
+| `prepare` | 前提確認（root、ロック `/home/hatch/workspace/state/cc-muse/.restore.lock`、`run_pipeline.sh` のロック、Blender・Unity Editor の実行中の確認）→ 既存の復旧セッションの確認 → 開始前の記録（既存のキーリングディレクトリの一覧・既存セッションバスの `org.freedesktop.secrets` の所有者・関連プロセス）→ パッケージ確認（`gnome-keyring`・`libsecret-1-0`・`libsecret-tools`。不足時のみ apt）→ 隔離ディレクトリ `/tmp/cc-muse-license.XXXXXXXX`（0700）の作成 → セッション監視プロセスの起動 → 監視プロセスによる専用 D-Bus・一時キーリングの起動 → 隔離の検証（I1〜I8）→ 状態 `prepared` |
+| `status` | 復旧セッションの有無、セッション ID、状態、監視プロセスの生存と識別情報の一致、heartbeat、D-Bus・キーリングなど追跡プロセスの状態、隔離ディレクトリの状態、後片付けの要否を表示する。**読み取りのみ**（ロック・ログ・状態ファイルを作成・変更しない）。秘密情報は表示しない |
+| `cleanup` | 監視プロセスに停止を依頼し（識別情報を再確認して pidfd で SIGUSR1。応答がなければ SIGTERM）、監視プロセスが起動時から追跡したプロセスだけを SIGTERM で停止させる。監視プロセスが消失している場合は、追跡記録に基づき識別情報を再確認してスクリプト側で SIGTERM を送る。終了と回収を確認できたら隔離ディレクトリだけを削除する。再実行しても安全 |
+
+- **監視プロセス**（`scripts/lib/license_supervisor.py`、`python3 -I`、標準ライブラリのみ）: `prepare` の終了後も動き続け、`cleanup` まで（上限 3 時間）子孫を追跡する。
+  subreaper（`PR_SET_CHILD_SUBREAPER`）と pidfd が必須で、使えない場合は何も起動せずに 82 で停止する。二重 fork・`setsid` した子孫も引き取って追跡し、
+  PID・starttime・boot_id・uid・実行ファイルを記録する。開始前から存在したプロセスは追跡しない。シグナルは送信直前に識別情報を再確認してから pidfd で送り、
+  **SIGTERM だけを使う**（15 秒で終了しなければ SIGKILL は送らずに報告する）。heartbeat を 5 秒ごとに記録する
+- **隔離**: D-Bus・キーリングのデーモンにだけ `XDG_RUNTIME_DIR`・`XDG_DATA_HOME` を隔離ディレクトリ内に指定し、D-Bus のソケット・キーリングファイル・制御ソケットを隔離ディレクトリ内に置く。
+  `HOME`、既存の D-Bus・キーリング、Unity の設定・ライセンスファイルは変更しない。隔離が成立しなければ 83 で停止し、既存のキーリングへのフォールバックはしない
+- **パスワード**: 監視プロセスが `os.urandom` から生成してメモリ上にだけ保持し、`gnome-keyring-daemon --unlock` の標準入力で渡す。引数・環境変数・ログ・状態ファイルには書かない
+- **apt**（設計書 7.2.1）: パッケージが導入済みなら apt を実行しない。不足している場合は、ロックを取得せずに `/proc/locks` とプロセス名で apt・dpkg の実行中を確認し、
+  30 秒間隔・最大 30 分待ち、2 回連続で解放を確認してからパッケージを再確認する。まだ不足している場合だけ `apt-get update`・`install` を実行する（各 900 秒、`DPkg::Lock::Timeout=120`、
+  タイムアウト時は SIGTERM のみ）。ロック競合は 2 回まで再試行する。プラットフォーム側の apt・dpkg にはシグナルを送らず、ロックファイルを変更せず、`dpkg --configure -a` を自動で実行しない
+- **状態**: `/home/hatch/workspace/state/cc-muse/license-restore/current.state`（0600、キー<TAB>値）。boot_id が異なる記録は VM 交換・再起動前のものとして `history/` に移し、プロセスには何もしない
+- **ログ**: `/home/hatch/workspace/logs/cc-muse/restore/<YYYYmmdd_HHMMSS>_<PID>/`（`restore.log`・`apt.log`・`supervisor.log`。ディレクトリ 0700、ファイル 0600）
+
+### 終了コード
+
+| コード | 意味 |
+| --- | --- |
+| 0 | 成功（`prepare`: 状態 `prepared`、既存の `prepared` セッションを再利用した場合を含む。`cleanup`: 後片付けの完了または対象なし） |
+| 2 | 引数が不正、または未実装のサブコマンド |
+| 80 | 前提・順序の不正（root でない、ロック、パイプライン・Blender・Unity が実行中、状態ファイルの不整合、復旧セッションが進行中・`cleanup_pending`、再利用できない既存セッション） |
+| 81 | パッケージ導入の失敗（`apt_lock_timeout`・`apt_lock_contention`・`apt_failed`・`apt_timeout`・`dpkg_interrupted`・`packages_missing_after_install`） |
+| 82 | D-Bus・キーリング・監視プロセスの起動失敗（`dbus-daemon`・`python3` がない、subreaper・pidfd が使えない） |
+| 83 | 隔離の検証の失敗（I1〜I8） |
+| 88 | 後片付けの未完了（識別できない・SIGTERM で終了しないプロセス）。隔離ディレクトリを残し、状態を `cleanup_pending` とする。確認後に `cleanup` を再実行する |
+| 130 / 143 | SIGINT / SIGTERM による中断（prepare の途中なら、起動したものを停止して隔離ディレクトリを削除する） |
+
+### テスト（開発環境）
+
+```bash
+scripts/tests/test_restore_unity_license.sh
+```
+
+テスト用のルート（`/tmp/ccrlt.*`）の下で、実際の `dbus-daemon`・`gnome-keyring-daemon`・`secret-tool` を起動して確認する。`apt-get`・`dpkg-query` はスタブで、
+プロセス一覧・ロック・boot_id は擬似の `/proc` を使う（実際の apt は実行しない）。既存のセッションバス・キーリングは、テストが作業ディレクトリ内に作る擬似のものを使う。
+`/home/hatch/tools` がある環境（Muse）では実行を拒否する。
+
+**未検証事項**: Muse の実機での実行（隔離・継続追跡・後片付け、実際のパッケージ導入とプラットフォーム側の apt との競合、既存の D-Bus・キーリングがある状態での非干渉）。
 
 ## 実行環境
 
