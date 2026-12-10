@@ -290,11 +290,27 @@ on_err() {
     err "想定外のエラー: ${BASH_SOURCE[1]##*/}:${line}（終了コード ${status}）"
 }
 
+# 中断が「while read ... < 隔離ディレクトリ内のファイル」の途中で起きると、trap はそのリダイレクトを開いたまま実行される。
+# 後片付けの「隔離ディレクトリを参照するプロセスがない」確認で自分自身（と、それを引き継ぐ子）が検出されないよう、先に閉じる
+close_iso_fds() {
+    [[ -n "${S_ISO:-}" ]] || return 0
+    local p fd t
+    for p in "/proc/${BASHPID}/fd/"*; do
+        fd="${p##*/}"
+        [[ "${fd}" =~ ^[0-9]+$ ]] || continue
+        t="$(readlink -- "${p}" 2>/dev/null || true)"
+        if [[ "${t}" == "${S_ISO}/"* ]]; then
+            eval "exec ${fd}<&-" 2>/dev/null || true
+        fi
+    done
+}
+
 on_exit() {
     local status="$?"
     trap - ERR
     trap '' INT TERM
     set +e
+    close_iso_fds
     stop_apt_child
     stop_child            # verify の Unity Editor（run_supervised で起動したプロセスグループ。起動していなければ何もしない）
     cleanup_state_tmp
