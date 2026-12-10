@@ -219,6 +219,7 @@ FBX は Y-up、-Z forward で出力します。
 | 一時キーリング停止後 | Editor がライセンスを認識することを検証済み |
 | VM 交換時 | machine-id が変わり、ライセンスが無効化される（実測済み） |
 | ライセンス無効時 | Editor の終了コードが `198` になる |
+| ライセンス判定 | `scripts/restore_environment.sh --check-only` で判定できる。Muse 実機で検証済み（2026-12-10、STEP 9-3b-1）: 無効時に Editor の 198 を検出して終了コード 74 で停止した。有効時の判定は未検証 |
 | 再有効化の実績 | 2026-12-09、VM 交換後に一時キーリング方式で再有効化に成功 |
 | 認証ブローカー | 認証後、Unity CLI の認証ブローカー（`/home/hatch/tools/unity-cli/bin/unity`、コマンドライン `unity --internal-auth-broker-serve`、RSS 約 23 MiB）が実行中のまま残ることがある |
 
