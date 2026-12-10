@@ -293,7 +293,7 @@ def read_stat(pid):
     rest = data[rp + 2:].split()
     try:
         return {"comm": data[lp + 1:rp], "state": rest[0], "ppid": int(rest[1]),
-                "pgid": int(rest[2]), "sid": int(rest[3]), "starttime": int(rest[19])}
+                "pgid": int(rest[2]), "sid": int(rest[3]), "starttime": int(rest[19]), "flags": int(rest[6])}
     except (IndexError, ValueError):
         raise Unreadable("stat format")
 
@@ -427,55 +427,244 @@ def socket_holders(inodes):
     return holders
 
 
-def iso_refs(iso):
-    """隔離ディレクトリを参照しているプロセス（cmdline・環境変数に含む、cwd・exe・開いているファイルが配下）を返す。
-    自身は除く。読めないプロセスは "?" 付きで返す（参照していないと確認できないため）。"""
-    if not iso:
-        return set()
-    iso = iso.rstrip("/")
-    needle = iso.encode()
-    me = os.getpid()
-    refs = set()
-    for pid in all_pids():
-        if pid == me or pid == 1:
-            # PID 1（init）はこのセッションが起動したプロセスではあり得ない（コンテナでは読めないことがある）
-            continue
-        base = "/proc/%d" % pid
-        try:
-            hit = False
-            for name in ("cmdline", "environ"):
-                try:
-                    with open(base + "/" + name, "rb") as fp:
-                        data = fp.read(1 << 20)
-                except ProcessLookupError:
-                    # アドレス空間を持たないもの（カーネルスレッド・ゾンビ）は環境変数を持たない
-                    data = b""
-                if needle in data:
-                    hit = True
-                    break
-            if not hit:
-                links = []
-                for name in ("cwd", "exe", "root"):
-                    try:
-                        links.append(os.readlink(base + "/" + name))
-                    except FileNotFoundError:
-                        pass
-                for n in os.listdir(base + "/fd"):
-                    try:
-                        links.append(os.readlink(base + "/fd/" + n))
-                    except FileNotFoundError:
-                        pass
-                hit = any(t == iso or t.startswith(iso + "/") for t in links)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            if os.path.exists(base):
-                refs.add("%d?" % pid)
-            continue
-        if hit:
-            refs.add(str(pid))
-    return refs
+REF_PARTS = ("cmdline", "environ", "cwd", "exe", "root", "fd")
+PF_KTHREAD = 0x00200000   # カーネルが設定する（利用者空間からは設定できない）。カーネルスレッドは利用者空間を持たない
+BASELINE_PROCS_FORMAT = 1
 
+
+def probe_refs(pid, iso):
+    """プロセスが隔離ディレクトリを参照しているかを調べる（読み取りのみ）。iso が None なら読み取れるかだけを調べる。
+
+    戻り値: {"gone": 終了した, "hit": [参照が見つかった項目], "unreadable": [読み取れなかった項目]}。
+    参照の確認には cmdline・environ（パスを含む）と cwd・exe・root・開いているファイル（配下にある）を使う。
+    アドレス空間を持たないもの（カーネルスレッド・ゾンビ）の environ は空として扱う。"""
+    base = "/proc/%d" % pid
+    res = {"gone": False, "hit": [], "unreadable": []}
+    iso = iso.rstrip("/") if iso else None
+    needle = iso.encode() if iso else None
+    forced = pid in Opts.unreadable_pids
+
+    def under(t):
+        return iso is not None and (t == iso or t.startswith(iso + "/"))
+
+    for name in ("cmdline", "environ"):
+        if forced and name != "cmdline":
+            res["unreadable"].append(name)
+            continue
+        try:
+            with open(base + "/" + name, "rb") as fp:
+                data = fp.read(1 << 20)
+        except FileNotFoundError:
+            res["gone"] = True
+            return res
+        except ProcessLookupError:
+            data = b""
+        except OSError:
+            res["unreadable"].append(name)
+            continue
+        if needle is not None and needle in data:
+            res["hit"].append(name)
+    for name in ("cwd", "exe", "root"):
+        if forced:
+            res["unreadable"].append(name)
+            continue
+        try:
+            t = os.readlink(base + "/" + name)
+        except FileNotFoundError:
+            continue      # 実行ファイルを持たないカーネルスレッド、または終了（後で再確認する）
+        except OSError:
+            res["unreadable"].append(name)
+            continue
+        if under(t):
+            res["hit"].append(name)
+    if forced:
+        res["unreadable"].append("fd")
+        return res
+    try:
+        names = os.listdir(base + "/fd")
+    except FileNotFoundError:
+        res["gone"] = True
+        return res
+    except OSError:
+        res["unreadable"].append("fd")
+        return res
+    for n in names:
+        try:
+            t = os.readlink(base + "/fd/" + n)
+        except FileNotFoundError:
+            continue      # 走査中に閉じられた
+        except OSError:
+            res["unreadable"].append("fd")
+            break
+        if under(t):
+            res["hit"].append("fd")
+            break
+    return res
+
+
+def baseline_procs():
+    """開始前のプロセスの記録（読み取れない項目を含む）。PID・starttime・uid・comm と、読み取れなかった項目。"""
+    out = []
+    for pid in all_pids():
+        try:
+            st = read_stat(pid)
+        except Unreadable:
+            st = None
+        if st is None or st["state"] in ("Z", "X"):
+            continue
+        uid = -1
+        try:
+            u = read_uid(pid)
+            if u:
+                uid = u[0]
+        except Unreadable:
+            pass
+        pr = probe_refs(pid, None)
+        if pr["gone"]:
+            continue
+        out.append({"pid": pid, "starttime": st["starttime"], "uid": uid, "comm": st["comm"],
+                    "unreadable": sorted(set(pr["unreadable"]))})
+    return out
+
+
+def ancestor_chain(pid):
+    """pid から PID 1 までの祖先（pid 自身を含まない）の (pid, starttime) の集合。"""
+    out = set()
+    seen = set()
+    cur = pid
+    while cur > 1 and cur not in seen:
+        seen.add(cur)
+        try:
+            st = read_stat(cur)
+        except Unreadable:
+            break
+        if st is None:
+            break
+        ppid = st["ppid"]
+        if ppid <= 0:
+            break
+        try:
+            pst = read_stat(ppid)
+        except Unreadable:
+            pst = None
+        if pst is None:
+            break
+        out.add((ppid, pst["starttime"]))
+        cur = ppid
+    return out
+
+
+def classify_iso_refs(iso, boot_id, baseline, tracked, sup_pid, sup_start):
+    """隔離ディレクトリへの関与を全プロセスについて判定する（読み取りのみ。シグナルは送らない）。
+
+    分類:
+      ref            実際に参照している（削除禁止）
+      unverified     参照していないことを確認できない（削除禁止）:
+                       tracked_unreadable・supervisor_unreadable・new_unreadable（開始後に出現）・pid_reused・
+                       changed（uid・comm の変化）・became_unreadable（開始前は読めた項目が読めない）・
+                       legacy_baseline（開始前の記録がない）・stat_unreadable
+      warn           開始前から存在し、開始前と同じ項目だけが読み取れず、読めた範囲に参照がないもの
+                     （preexisting_unreadable）と、この確認を実行している呼び出し元の祖先（invoker_unreadable）
+      exited         走査中に終了した（再確認で消滅・starttime の変化を確認）
+    プロセス名・固定 PID では除外しない。"""
+    me = os.getpid()
+    ancestors = ancestor_chain(me)
+    sup_in_chain = bool(sup_pid) and (sup_pid, sup_start) in ancestors
+    tracked_by_pid = {}
+    for e in tracked or []:
+        tracked_by_pid.setdefault(e["pid"], []).append(e["starttime"])
+    bprocs = None
+    if isinstance(baseline, dict) and baseline.get("procs_format") == BASELINE_PROCS_FORMAT \
+            and baseline.get("boot_id") == boot_id and isinstance(baseline.get("procs"), list):
+        bprocs = {}
+        for b in baseline["procs"]:
+            try:
+                bprocs[int(b["pid"])] = b
+            except (KeyError, TypeError, ValueError):
+                bprocs = None
+                break
+    found = []      # (kind, pid, starttime, comm, class, detail)
+    for pid in all_pids():
+        if pid == me:
+            continue
+        try:
+            st = read_stat(pid)
+        except Unreadable:
+            found.append(["unverified", pid, -1, "?", "stat_unreadable", "stat unreadable"])
+            continue
+        if st is None or st["state"] in ("Z", "X"):
+            continue
+        if st["flags"] & PF_KTHREAD:
+            continue      # カーネルスレッド（名前を自ら変えることがあるため、名前ではなくカーネルのフラグで判定する）
+        pr = probe_refs(pid, iso)
+        if pr["gone"]:
+            continue
+        start, comm = st["starttime"], st["comm"]
+        if pr["hit"]:
+            found.append(["ref", pid, start, comm, "ref", ",".join(pr["hit"])])
+            continue
+        if not pr["unreadable"]:
+            continue
+        unread = sorted(set(pr["unreadable"]))
+        detail = "unreadable=" + ",".join(unread)
+        uid = -1
+        try:
+            u = read_uid(pid)
+            if u:
+                uid = u[0]
+        except Unreadable:
+            pass
+        if pid in tracked_by_pid and (start in tracked_by_pid[pid] or -1 in tracked_by_pid[pid]):
+            cls, kind = "tracked_unreadable", "unverified"
+        elif sup_pid and pid == sup_pid and start == sup_start:
+            cls, kind = "supervisor_unreadable", "unverified"
+        elif (pid, start) in ancestors and not sup_in_chain:
+            cls, kind = "invoker_unreadable", "warn"
+        elif bprocs is None:
+            cls, kind = "legacy_baseline", "unverified"
+        else:
+            b = bprocs.get(pid)
+            if b is None:
+                cls, kind = "new_unreadable", "unverified"
+            elif b.get("starttime") != start:
+                cls, kind = "pid_reused", "unverified"
+                detail += " baseline_starttime=%s" % b.get("starttime")
+            elif b.get("uid") != uid or b.get("comm") != comm:
+                cls, kind = "changed", "unverified"
+                detail += " baseline_comm=%s baseline_uid=%s" % (clean_value(str(b.get("comm"))), b.get("uid"))
+            elif not set(unread) <= set(b.get("unreadable") or []):
+                cls, kind = "became_unreadable", "unverified"
+                detail += " baseline_unreadable=%s" % (",".join(b.get("unreadable") or []) or "-")
+            elif sup_start and start >= sup_start:
+                cls, kind = "new_unreadable", "unverified"
+            else:
+                cls, kind = "preexisting_unreadable", "warn"
+        found.append([kind, pid, start, comm, cls, detail])
+    # 走査中に終了したものを除く（消滅、または starttime が変わった＝別のプロセス）
+    out = {"ref": [], "unverified": [], "warn": [], "exited": 0}
+    for kind, pid, start, comm, cls, detail in found:
+        try:
+            st = read_stat(pid)
+        except Unreadable:
+            st = {"starttime": start, "state": "?"}
+        if st is None or st["state"] in ("Z", "X") or (start >= 0 and st["starttime"] != start):
+            out["exited"] += 1
+            continue
+        out[kind].append((pid, start, comm, cls, detail))
+    return out
+
+
+def iso_ref_lines(iso, boot_id, baseline, tracked, sup_pid, sup_start):
+    r = classify_iso_refs(iso, boot_id, baseline, tracked, sup_pid, sup_start)
+    lines = []
+    for kind in ("ref", "unverified", "warn"):
+        key = {"ref": "iso_refs", "unverified": "iso_unverified", "warn": "iso_warn"}[kind]
+        lines.append((key, ",".join("%d:%s" % (x[0], x[3]) for x in r[kind]) or "-"))
+    lines.append(("iso_scan_exited", str(r["exited"])))
+    for kind in ("ref", "unverified", "warn"):
+        for pid, start, comm, cls, detail in r[kind]:
+            lines.append(("iso_detail", "%s\t%d\t%s\t%s\t%s\t%s" % (kind, pid, cls, clean_value(comm), start, clean_value(detail))))
+    return r, lines
 
 # ---------------------------------------------------------------------------
 # subreaper・pidfd
@@ -882,11 +1071,15 @@ def cmd_baseline(a):
         buses[addr] = secrets_owner(runner, os.path.join(a.tools_dir, "dbus-send"), addr)
     data = {"keyring_dirs": snapshot_dirs(dirs), "buses": buses,
             "preexisting": preexisting_processes(), "boot_id": read_boot_id(a.boot_id_file),
+            "procs_format": BASELINE_PROCS_FORMAT, "procs": baseline_procs(),
             "recorded_at": iso_time()}
     write_private(a.out, json.dumps(data, sort_keys=True))
     print("keyring_dirs\t%d" % sum(1 for v in data["keyring_dirs"].values() if v is not None))
     print("existing_buses\t%d" % len(buses))
     print("preexisting\t%s" % (",".join("%d:%s" % (p["pid"], p["comm"]) for p in data["preexisting"]) or "-"))
+    unread = [p for p in data["procs"] if p["unreadable"]]
+    print("procs\t%d" % len(data["procs"]))
+    print("procs_unreadable\t%s" % (",".join("%d:%s" % (p["pid"], clean_value(p["comm"])) for p in unread) or "-"))
     return EXIT_OK
 
 
@@ -1959,6 +2152,7 @@ def cmd_inspect(a):
             else:
                 for k in ("request_id", "reason", "result", "not_exited", "unidentified", "untrackable_running"):
                     out.append(("stop_" + k, d.get(k, "")))
+        entries = None
         try:
             _, entries = load_tracked(os.path.join(sup_dir, "tracked"), a.session_id, boot_id)
             out.append(("tracked", "ok"))
@@ -1971,9 +2165,18 @@ def cmd_inspect(a):
         socks = unix_socket_paths_under(iso + "/")
         holders = socket_holders({i for i, _ in socks})
         out.append(("socket_holders", ",".join(str(p) for p in sorted(holders)) or "-"))
-        out.append(("iso_refs", ",".join(sorted(iso_refs(iso))) or "-"))
+        # 隔離ディレクトリ内に bind されたまま残っている UNIX ソケット（保持者を読み取れなくても存在で分かる）
+        out.append(("iso_sockets", len(socks)))
+        b = None
         try:
             b = load_baseline(os.path.join(iso, BASELINE_NAME))
+        except (OSError, InvalidFile, ValueError):
+            out.append(("baseline", "unreadable"))
+        if b is not None:
+            out.append(("baseline", "ok" if b.get("procs_format") == BASELINE_PROCS_FORMAT else "legacy"))
+        _, lines = iso_ref_lines(iso, boot_id, b, entries, a.sup_pid, a.sup_start)
+        out.extend(lines)
+        if b is not None:
             for p in b.get("preexisting", []):
                 try:
                     st = read_stat(p["pid"])
@@ -1981,8 +2184,6 @@ def cmd_inspect(a):
                     st = None
                 alive = st is not None and st["starttime"] == p["starttime"] and st["state"] not in ("Z", "X")
                 out.append(("preexisting", "%d\t%s\t%s" % (p["pid"], clean_value(p["comm"]), "alive" if alive else "gone")))
-        except (OSError, InvalidFile, ValueError):
-            out.append(("baseline", "unreadable"))
     for k, v in out:
         print("%s\t%s" % (k, v))
     return EXIT_OK
@@ -2042,9 +2243,15 @@ def cmd_stop_tracked(a):
     try:
         d, entries = load_tracked(path, a.session_id, boot_id)
     except FileNotFoundError:
-        refs = sorted(iso_refs(a.iso))
+        try:
+            b = load_baseline(os.path.join(a.iso, BASELINE_NAME))
+        except (OSError, InvalidFile, ValueError):
+            b = None
+        r, lines = iso_ref_lines(a.iso, boot_id, b, [], a.sup_pid, a.sup_start)
+        refs = r["ref"] + r["unverified"]
         print("tracked\tabsent")
-        print("iso_refs\t%s" % (",".join(refs) or "-"))
+        for k, v in lines:
+            print("%s\t%s" % (k, v))
         if a.expect_tracked:
             # supervisor の起動が記録されているのに追跡記録がない。停止対象がなかったとは確認できない
             print("consistency\tmissing\tsupervisor was launched but tracked record is missing")

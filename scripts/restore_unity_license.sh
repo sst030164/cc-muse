@@ -829,7 +829,7 @@ request_supervisor_stop() {
 cleanup_session() {
     CURRENT_STEP="後片付け"
     section "後片付け（セッション ${S_SESSION_ID}）"
-    local rc=0 sup_rc=0 line holders refs cons result
+    local rc=0 sup_rc=0 line holders refs unver cons result
     local -a args expect=()
     mapfile -t args < <(sup_args)
     CLEANUP_NOTES=()
@@ -885,7 +885,7 @@ cleanup_session() {
             unverified*) CLEANUP_NOTES+=("追跡記録を確認できません（boot_id 不一致）") ;;
         esac
         [[ "${cons}" == mismatch* ]] && CLEANUP_NOTES+=("追跡記録と停止結果（stop-result）・状態ファイルが整合しません（${cons//$'\t'/ }）")
-        [[ "${cons}" == unverified* ]] && CLEANUP_NOTES+=("隔離ディレクトリを参照しているプロセスがあります（$(helper_value iso_refs || echo '?')）")
+        [[ "${cons}" == unverified* ]] && report_iso_refs
         if (( rc != 0 )) || [[ "${result}" != complete ]]; then
             return 1
         fi
@@ -903,9 +903,14 @@ cleanup_session() {
             CLEANUP_NOTES+=("隔離ディレクトリ内のソケットを使用しているプロセスがあります（PID ${holders}）")
             return 1
         fi
+        if [[ "$(helper_value iso_sockets || echo '?')" != 0 ]]; then
+            CLEANUP_NOTES+=("隔離ディレクトリ内に bind されたままの UNIX ソケットがあります（$(helper_value iso_sockets || echo '?') 個。保持しているプロセスを確認できません）")
+            return 1
+        fi
         refs="$(helper_value iso_refs || echo '?')"
-        if [[ "${refs}" != "-" ]]; then
-            CLEANUP_NOTES+=("隔離ディレクトリを参照しているプロセスがあります（PID ${refs}。? は読み取れないもの）")
+        unver="$(helper_value iso_unverified || echo '?')"
+        report_iso_refs
+        if [[ "${refs}" != "-" || "${unver}" != "-" ]]; then
             return 1
         fi
         while IFS= read -r line; do
@@ -920,6 +925,26 @@ cleanup_session() {
         return 1
     fi
     return 0
+}
+
+# inspect・stop-tracked の隔離ディレクトリへの関与の判定（iso_detail 行）を記録する。
+#   ref・unverified は CLEANUP_NOTES に（削除しない）、warn は警告としてログに残す（削除を妨げない）
+report_iso_refs() {
+    local line kind pid cls comm start detail legacy=0
+    while IFS= read -r line; do
+        [[ "${line}" == iso_detail$'\t'* ]] || continue
+        IFS=$'\t' read -r _ kind pid cls comm start detail <<<"${line}"
+        case "${kind}" in
+            ref) CLEANUP_NOTES+=("隔離ディレクトリを参照しているプロセスがあります: PID ${pid}（${comm}、starttime ${start}、${detail}）") ;;
+            unverified)
+                [[ "${cls}" == legacy_baseline ]] && legacy=1
+                CLEANUP_NOTES+=("隔離ディレクトリを参照していないことを確認できないプロセスがあります: PID ${pid}（${comm}、starttime ${start}、${cls}、${detail}）") ;;
+            warn) warn "読み取れない項目があるプロセスを、隔離環境に関与していないものとして扱います: PID ${pid}（${comm}、starttime ${start}、${cls}、${detail}）" ;;
+        esac
+    done <<<"${HELPER_OUT}"
+    if (( legacy )); then
+        CLEANUP_NOTES+=("開始前のプロセスの記録（baseline.json の procs）がない旧形式のセッションのため、読み取れないプロセスが開始前から存在したことを確認できません。手動での確認が必要です（README の「旧形式のセッションの手動確認」を参照）")
+    fi
 }
 
 report_cleanup_pending() {
@@ -1298,7 +1323,8 @@ cmd_status() {
                 [[ "${line}" == *$'\t'running || "${line}" == *$'\t'unidentified ]] && need="yes"
             fi
         done <<<"${HELPER_OUT}"
-        say "隔離内ソケットの使用: $(helper_value socket_holders || echo '?')"
+        say "隔離内ソケットの使用: $(helper_value socket_holders || echo '?')（bind されたまま: $(helper_value iso_sockets || echo '?')）"
+        say "隔離ディレクトリの参照: $(helper_value iso_refs || echo '?')（参照を確認できない: $(helper_value iso_unverified || echo '?')、警告: $(helper_value iso_warn || echo '?')、開始前の記録: $(helper_value baseline || echo '?')）"
     fi
     say "後片付けの要否 : ${need}"
     say "========================================================================"

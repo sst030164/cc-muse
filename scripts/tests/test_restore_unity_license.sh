@@ -25,7 +25,7 @@ if [[ "$(id -u)" -ne 0 ]]; then
     echo "root で実行してください" >&2
     exit 2
 fi
-for t in dbus-daemon dbus-send gnome-keyring-daemon secret-tool python3 flock setsid; do
+for t in dbus-daemon dbus-send gnome-keyring-daemon secret-tool python3 flock setsid setpriv; do
     command -v "${t}" >/dev/null || { echo "missing: ${t}" >&2; exit 2; }
 done
 
@@ -1137,6 +1137,215 @@ t_untrackable() {
     end_case
 }
 
+# ----------------------------------------------------------------------------
+# Muse 実機検証の対応: 読み取れないプロセスと隔離ディレクトリの参照の判定
+#   読み取り制限は、非 dumpable のプロセス（prctl(PR_SET_DUMPABLE, 0)）と、CAP_SYS_PTRACE を外した読み手
+#   （setpriv）で再現する。カーネルが /proc/PID/cwd・exe・root・fd の読み取りを拒否する（EACCES）。
+#   Yama の ptrace_scope はこのコンテナにないため、ptrace_scope=1 そのものは再現していない
+# ----------------------------------------------------------------------------
+NOPTRACE=(setpriv --inh-caps=-sys_ptrace --bounding-set=-sys_ptrace)
+run_np() {
+    RUN_N=$((RUN_N + 1))
+    OUT="${CASE_DIR}/out.${RUN_N}.np.${1:-noarg}"
+    env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" "${NOPTRACE[@]}" bash "${SCRIPT}" "$@" >"${OUT}" 2>&1
+    RC=$?
+}
+
+# 名前を変え、必要なら非 dumpable にして待機するプロセス。stop ファイルができたら自分で終了する。
+#   chdir=FILE: FILE に書かれたパスへ移動する（隔離ディレクトリを実際に参照する）
+write_proc_tool() {
+    cat >"${WORK}/proc_tool.py" <<'EOF'
+import ctypes, os, sys, time
+name, stop = sys.argv[1], sys.argv[2]
+opts = sys.argv[3:]
+libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl(15, name.encode(), 0, 0, 0)          # PR_SET_NAME
+if "nd" in opts:
+    libc.prctl(4, 0, 0, 0, 0)                   # PR_SET_DUMPABLE 0
+chdir_file = next((o[6:] for o in opts if o.startswith("chdir=")), None)
+open(stop + ".ready", "w").close()
+while not os.path.exists(stop):
+    if chdir_file and os.path.exists(chdir_file):
+        os.chdir(open(chdir_file).read().strip())
+        open(stop + ".moved", "w").close()
+        chdir_file = None
+    time.sleep(0.1)
+EOF
+}
+# start_proc 名前 [nd] [chdir=FILE]。PROC_PID と PROC_STOP を設定する。
+#   読み手（CAP_SYS_PTRACE なし）より多くの権限を持つプロセスは読み取れないため、同じ権限で起動する
+start_proc() {
+    local name="$1"; shift
+    PROC_STOP="${CASE_DIR}/stop.${name}.${RANDOM}"
+    "${NOPTRACE[@]}" python3 -I "${WORK}/proc_tool.py" "${name}" "${PROC_STOP}" "$@" &
+    PROC_PID=$!; CASE_PIDS+=("${PROC_PID}")
+    wait_file "${PROC_STOP}.ready" 50 || ng "helper process ${name} not ready"
+}
+stop_proc() { touch "$1"; }
+
+t_unreadable() {
+    write_proc_tool
+
+    # 開始前から存在する読み取り不能なプロセス（ランタイム相当）だけが残る: 全追跡プロセスの停止後、警告付きで完了
+    begin unreadable_preexisting || return 0
+    local hp hep
+    start_proc hatch nd; hp="${PROC_PID}"
+    start_proc hatch-execd nd; hep="${PROC_PID}"
+    run_np prepare; expect_rc 0; expect_phase prepared
+    expect_out "procs_unreadable .*${hp}:hatch"
+    run_np cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    expect_out "WARNING: .*PID ${hp}（hatch.*preexisting_unreadable"
+    expect_out "WARNING: .*PID ${hep}（hatch-execd.*preexisting_unreadable"
+    expect_alive "${hp}" "runtime-like process not signalled"; expect_alive "${hep}" "runtime-like process not signalled"
+    end_case
+
+    # 開始後に出現した読み取り不能なプロセス（名前はランタイムと同じでも除外しない）: 88。終了を確認できれば再実行で完了
+    begin unreadable_new_process || return 0
+    start_proc hatch nd; hp="${PROC_PID}"
+    run_np prepare; expect_rc 0
+    local np rp np_stop
+    start_proc hatch nd; np="${PROC_PID}"; np_stop="${PROC_STOP}"
+    start_proc hatch; rp="${PROC_PID}"     # 同名だが読み取れる無関係なプロセス
+    run_np cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso; expect_no_daemons
+    expect_out "確認できないプロセスがあります: PID ${np}（hatch.*new_unreadable"
+    grep -q "PID ${rp}（" "${OUT}" && ng "readable unrelated process reported" || ok "readable same-name process not reported"
+    expect_alive "${np}" "new unreadable process not signalled"; expect_alive "${rp}" "same-name process not signalled"
+    expect_alive "${hp}" "pre-existing process not signalled"
+    run_np status; expect_rc 0; expect_out "参照を確認できない: ${np}:new_unreadable"
+    # cleanup_pending からの再実行: 残っている間は 88、自分で終了すれば完了
+    run_np cleanup; expect_rc 88; expect_iso
+    stop_proc "${np_stop}"; expect_dead "${np}" "exited by itself"
+    run_np cleanup; expect_rc 0; expect_phase aborted; expect_no_iso
+    expect_out "PID ${hp}（hatch.*preexisting_unreadable"
+    expect_alive "${hp}" "pre-existing process not signalled"; expect_alive "${rp}" "same-name process not signalled"
+    end_case
+
+    # PID 再利用・属性の変化・開始前は読めた項目: 開始前の記録と照合して削除しない
+    begin unreadable_baseline_mismatch || return 0
+    start_proc hatch nd; hp="${PROC_PID}"
+    run_np prepare; expect_rc 0
+    local bl; bl="$(state_val iso_dir)/baseline.json"
+    cp -p "${bl}" "${CASE_DIR}/baseline.orig"
+    edit_baseline() {
+        python3 -I - "${bl}" "${hp}" "$1" <<'EOF'
+import json, os, sys
+path, pid, what = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+d = json.load(open(path))
+for p in d["procs"]:
+    if p["pid"] == pid:
+        if what == "starttime": p["starttime"] += 1
+        if what == "comm": p["comm"] = "other"
+        if what == "readable": p["unreadable"] = []
+        if what == "drop": d["procs"].remove(p); break
+tmp = path + ".t"
+with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f: json.dump(d, f)
+os.replace(tmp, path)
+EOF
+    }
+    edit_baseline starttime
+    run_np cleanup; expect_rc 88; expect_out "PID ${hp}（hatch.*pid_reused"; expect_iso; expect_no_daemons
+    cp -p "${CASE_DIR}/baseline.orig" "${bl}"; edit_baseline comm
+    run_np cleanup; expect_rc 88; expect_out "PID ${hp}（hatch.*changed"
+    cp -p "${CASE_DIR}/baseline.orig" "${bl}"; edit_baseline readable
+    run_np cleanup; expect_rc 88; expect_out "PID ${hp}（hatch.*became_unreadable"
+    cp -p "${CASE_DIR}/baseline.orig" "${bl}"; edit_baseline drop
+    run_np cleanup; expect_rc 88; expect_out "PID ${hp}（hatch.*new_unreadable"
+    expect_alive "${hp}" "not signalled"
+    cp -p "${CASE_DIR}/baseline.orig" "${bl}"
+    run_np cleanup; expect_rc 0; expect_no_iso; expect_out "PID ${hp}（hatch.*preexisting_unreadable"
+    end_case
+
+    # 旧形式の baseline（procs がない）: 読み取れないプロセスがあれば 88（手動確認を案内）
+    begin legacy_baseline || return 0
+    start_proc hatch nd; hp="${PROC_PID}"
+    run_np prepare; expect_rc 0
+    bl="$(state_val iso_dir)/baseline.json"
+    python3 -I - "${bl}" <<'EOF'
+import json, os, sys
+path = sys.argv[1]
+d = json.load(open(path)); d.pop("procs"); d.pop("procs_format")
+tmp = path + ".t"
+with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f: json.dump(d, f)
+os.replace(tmp, path)
+EOF
+    run_np cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso; expect_no_daemons
+    expect_out "PID ${hp}（hatch.*legacy_baseline"; expect_out '旧形式のセッション'
+    expect_alive "${hp}" "not signalled"
+    run_np status; expect_rc 0; expect_out '開始前の記録: legacy'
+    run_np cleanup; expect_rc 88; expect_iso
+    end_case
+
+    # 開始前から存在し、実際に隔離ディレクトリを参照するプロセス（読み取れる）: 削除しない
+    begin preexisting_real_ref || return 0
+    start_proc ccm-user chdir="${CASE_DIR}/cdpath"; rp="${PROC_PID}"
+    prepare_ok || { end_case; return; }
+    state_val iso_dir >"${CASE_DIR}/cdpath"
+    wait_file "${PROC_STOP}.moved" 50 || ng "did not chdir"
+    run cleanup; expect_rc 88; expect_iso; expect_no_daemons
+    expect_out "参照しているプロセスがあります: PID ${rp}（ccm-user.*cwd"
+    expect_alive "${rp}" "referencing process not signalled"
+    stop_proc "${PROC_STOP}"; expect_dead "${rp}" "exited by itself"
+    run cleanup; expect_rc 0; expect_no_iso
+    end_case
+
+    # cleanup の呼び出し元（読み取れない祖先）: 警告として扱う
+    begin invoker_unreadable || return 0
+    run_np prepare; expect_rc 0
+    RUN_N=$((RUN_N + 1)); OUT="${CASE_DIR}/out.${RUN_N}.invoker"
+    env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" "${NOPTRACE[@]}" python3 -I -c '
+import ctypes, subprocess, sys
+ctypes.CDLL(None).prctl(15, b"ccm-invoker", 0, 0, 0); ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
+sys.exit(subprocess.call(["bash", sys.argv[1], "cleanup"]))' "${SCRIPT}" >"${OUT}" 2>&1
+    RC=$?
+    expect_rc 0; expect_no_iso; expect_out "WARNING: .*（ccm-invoker.*invoker_unreadable"
+    end_case
+
+    # 直接の確認（classify_iso_refs）: 追跡対象・監視プロセスの読み取り不能、走査中の終了
+    begin unreadable_classify_direct || return 0
+    local tp ep
+    start_proc ccm-tracked nd; tp="${PROC_PID}"
+    start_proc ccm-exiting nd; ep="${PROC_PID}"
+    "${NOPTRACE[@]}" python3 -I - "${LIB}" "${tp}" "${ep}" "${PROC_STOP}" >"${CASE_DIR}/direct.out" 2>&1 <<'EOF'
+import importlib.util, os, sys, time
+spec = importlib.util.spec_from_file_location("ls", sys.argv[1]); L = importlib.util.module_from_spec(spec); spec.loader.exec_module(L)
+tp, ep, stop = int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+boot = open("/proc/sys/kernel/random/boot_id").read().strip()
+tst = L.read_stat(tp)["starttime"]
+procs = L.baseline_procs()
+base = {"boot_id": boot, "procs_format": L.BASELINE_PROCS_FORMAT, "procs": procs}
+iso = "/nonexistent-iso"
+# 追跡対象（PID・starttime が追跡記録と一致）の読み取り不能
+r = L.classify_iso_refs(iso, boot, base, [{"pid": tp, "starttime": tst}], 0, 0)
+print("tracked", [x[3] for x in r["unverified"] if x[0] == tp])
+# 監視プロセスとして記録されたものの読み取り不能
+r = L.classify_iso_refs(iso, boot, base, [], tp, tst)
+print("supervisor", [x[3] for x in r["unverified"] if x[0] == tp])
+# 走査中の終了: 参照の確認の直後に終了したものは、再確認で除く
+orig = L.probe_refs
+def probe(pid, iso_):
+    res = orig(pid, iso_)
+    if pid == ep:
+        open(stop, "w").close()
+        for _ in range(100):
+            try:
+                st = L.read_stat(ep)
+            except L.Unreadable:
+                st = None
+            if st is None or st["state"] in ("Z", "X"):
+                break
+            time.sleep(0.05)
+    return res
+L.probe_refs = probe
+r = L.classify_iso_refs(iso, boot, {"boot_id": boot, "procs_format": 1, "procs": []}, [], 0, 0)
+print("exited", r["exited"] >= 1, ep in [x[0] for x in r["unverified"] + r["warn"] + r["ref"]])
+EOF
+    grep -q "^tracked \['tracked_unreadable'\]" "${CASE_DIR}/direct.out" && ok "tracked process unreadable -> unverified" || ng "$(cat "${CASE_DIR}/direct.out")"
+    grep -q "^supervisor \['supervisor_unreadable'\]" "${CASE_DIR}/direct.out" && ok "supervisor unreadable -> unverified" || ng "supervisor"
+    grep -q "^exited True False" "${CASE_DIR}/direct.out" && ok "exited during scan -> not reported" || ng "exited"
+    expect_alive "${tp}" "not signalled"
+    end_case
+}
+
 t_help_and_args
 t_static
 t_prepare_normal
@@ -1165,6 +1374,7 @@ t_tracked_records
 t_not_started
 t_stop_tracked_failures
 t_untrackable
+t_unreadable
 
 echo
 echo "passed: ${PASSED}, failed: ${FAILED}"
