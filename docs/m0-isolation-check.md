@@ -3,8 +3,9 @@
 [環境復旧スクリプトの設計](environment-recovery-design.md) 13.4 の **M0 事前検証**を行う検証プログラム
 `scripts/tests/m0_isolation_check.py` の使い方・確認項目・期待される出力・失敗時の対応をまとめる。
 
-> **状態: M0 は Muse で未実施。** 本書の作成時点で、Claude Code の作業コンテナでの検証（後述の 7 章）だけを行った。
-> コンテナでの結果は Muse で隔離・継続追跡が成立することを示すものではない。設計の U1・U10・U11・U17 は、Muse で M0 を実行するまで未検証のままである。
+> **状態: M0 は 2026-12-10 に Muse 実機で成功した**（検証対象コミット `f9fc09d`、終了コード 0、全 19 項目 PASS。結果は 9 章）。
+> ただし M0 が確認したのは、隔離と継続追跡の**仕組み**（D-Bus・キーリングのデーモンとプローブに対するもの）だけである。
+> 実際の Unity CLI・認証ブローカーに対する追跡、分割実行の間の監視プロセスの維持、既存の D-Bus・キーリングデーモンが動いている状態での非干渉などは、引き続き未検証である（9.3）。
 
 ## 1. 目的
 
@@ -79,6 +80,15 @@ python3 -I /home/hatch/workspace/tests/cc-muse/m0/scripts/tests/m0_isolation_che
 ```
 
 パッケージが不足している場合（終了コード 3、P0 が FAIL）は、導入を承認したうえで `--install-packages` を付けて実行する。
+
+> **apt の注意（2026-12-10 の実測）**: VM 交換の直後は、プラットフォーム側の `apt-get update`・状態復元処理が長時間（約 22 分）動いていることがあり、
+> その処理でキーリング関連パッケージが再インストールされる場合がある。M0 の `--install-packages` は apt のロックを待つ仕組みを持たない
+> （`apt-get` の `DPkg::Lock::Timeout=120` だけ）。実行前に次でプラットフォーム側の apt・dpkg が動いていないことを確認し、
+> 動いている場合は終了を待ってから、まず `dpkg-query` でパッケージを再確認する。apt・dpkg のプロセスを終了させたり、ロックファイルを削除したりしない。
+
+```bash
+ps -eo pid,etimes,comm,args | grep -E '[a]pt-get|[a]pt |[d]pkg|[u]nattended' | cut -c1-160
+```
 
 ```bash
 python3 -I /home/hatch/workspace/tests/cc-muse/m0/scripts/tests/m0_isolation_check.py --install-packages; echo "exit=$?"
@@ -257,18 +267,75 @@ cleanup: SIGTERM -> pid=<PID> role=dbus-daemon
 | stderr_contains_secret | キーリング・`secret-tool` のラッパーがパスワード・テスト用の値を標準エラーに出す: 値がログディレクトリのどのファイルにも、標準出力・標準エラーにも現れない。S1 PASS |
 | exception_contains_secret | 秘密を含むメッセージの例外を発生させる: 種類・発生箇所だけを記録し、値は現れない。後片付け完了、終了コード 1 |
 | log_secret_blocked | 秘密を含む行をログに書こうとする: 書き込み前に止め（`BLOCKED`）、S1 FAIL、値は現れない |
-
-追加の各ケースでも、擬似の既存セッションバス・キーリングデーモンの生存と所有者、既存キーリングファイルの不変を確認する。
-テストのスタブが残した、SIGTERM を無視するプロセスは、テストの後始末でだけ停止する（検証プログラムは SIGKILL を送らない）。
 | lock_busy | ロック中の起動: 終了コード 3、何も起動しない |
 | bad_args | 引数の誤り: 終了コード 2 |
 | test_mode_marked | `--test-bin-dir` 使用時に `TEST MODE` と表示 |
 
-コンテナでの結果は PR の説明に記載する。次は**コンテナでは確認できず、Muse でだけ確認できる**（M0 の目的そのもの）。
+追加の各ケースでも、擬似の既存セッションバス・キーリングデーモンの生存と所有者、既存キーリングファイルの不変を確認する。
+テストのスタブが残した、SIGTERM を無視するプロセスは、テストの後始末でだけ停止する（検証プログラムは SIGKILL を送らない）。
 
-- Muse のカーネル・権限で subreaper・pidfd・`exe` の取得が成立するか。特に `ptrace_scope=1` の下での C3（U17）。
-  **作業コンテナには Yama がなく（`/proc/sys/kernel/yama/ptrace_scope` が存在しない）、`ptrace_scope=1` の条件はコンテナでは再現できていない**
-- Ubuntu 24.04 の `dbus-daemon`・`gnome-keyring-daemon` の版で、`--address`・`--control-directory`・`XDG_DATA_HOME` が期待どおりに効くか
-- Muse の既存のキーリング（`/root/.local/share/keyrings` など）・既存のセッションバス・既存の認証ブローカーに影響がないか
-- Muse のメモリ状況で 15 秒の SIGTERM 待ちが足りるか
-- `--install-packages` による `apt-get` の実行（コンテナのテストでは使っていない）
+コンテナでの結果は PR の説明に記載する。次はコンテナでは確認できず、Muse でだけ確認できる事項である。2026-12-10 の Muse での M0（9 章）による結果を併記する。
+
+| 事項 | Muse の M0（2026-12-10）での結果 |
+| --- | --- |
+| Muse のカーネル・権限で subreaper・pidfd・`exe` の取得が成立するか。特に `ptrace_scope=1` の下での C3（U17）。作業コンテナには Yama がなく、この条件はコンテナでは再現できない | **確認済み**。`ptrace_scope=1` の下で 4 パターンすべての `exe` を取得し、subreaper による引き取りと pidfd による SIGTERM・終了・回収が成立した |
+| Ubuntu 24.04 の `dbus-daemon`・`gnome-keyring-daemon` の版で、`--address`・`--control-directory`・`XDG_DATA_HOME` が期待どおりに効くか | **確認済み**（I1・I4・I5） |
+| Muse の既存のキーリング（`/root/.local/share/keyrings` など）に影響がないか | **確認済み**（I6。既存のキーリングディレクトリに変化なし） |
+| 既存のセッションバス・既存の D-Bus・キーリングデーモン・認証ブローカーに影響がないか | **未検証**。実行時、Muse にはこれらが存在しなかった（I7・N1 は「対象なし」として PASS） |
+| Muse のメモリ状況で 15 秒の SIGTERM 待ちが足りるか | 今回は足りた（全体で約 1 秒。デーモンは SIGTERM で直ちに終了）。メモリが逼迫した状態では未確認 |
+| `--install-packages` による `apt-get` の実行 | **未検証**。`--install-packages` を付けて実行したが、パッケージは導入済みと判定され、`apt-get` は実行されなかった（9.2） |
+
+## 9. Muse での実測結果（2026-12-10）
+
+### 9.1 M0 の結果
+
+| 項目 | 内容 |
+| --- | --- |
+| 実施日 | 2026-12-10 |
+| 検証対象コミット | `f9fc09dd56e643e7a36e5ecd43f44e205afdb723`（ブランチ `test/m0-isolation-check`） |
+| 実行 | `python3 -I .../m0_isolation_check.py --install-packages`（4 章の手順で取り出したもの） |
+| 実行時間 | 約 1 秒 |
+| 終了コード | 0（`M0 PASS (exit 0)`。テストモードではない） |
+| 結果 | 全 19 項目 PASS（P0、C1〜C3、D0、I1〜I8、T1〜T3、R1、N1、S1） |
+| ログ | `/home/hatch/workspace/logs/cc-muse/m0/20261210_111101_4069/`（`m0.log`・`result.json`・`summary.txt`） |
+
+確認できた事項:
+
+| 事項 | 対応する項目 |
+| --- | --- |
+| `ptrace_scope=1` の下で、直接の子・二重 fork・中間の親の即時終了・`setsid` と二重 fork の全 4 パターンについて `/proc/PID/exe` を取得できた | C3（U17） |
+| subreaper により、4 パターンのプローブと `--fork` した D-Bus・キーリングのデーモンが本プログラムに引き取られた | C1・T1（U11） |
+| pidfd 経由の SIGTERM で終了し、終了・回収を確認できた | C2・T2・T3（U11） |
+| D-Bus ソケットが隔離ディレクトリの `runtime/bus` に作られ、追跡中の `dbus-daemon` が提供していた | I1・I2（U10） |
+| キーリングファイルが隔離ディレクトリの `data/keyrings/` に作られた | I4（U1） |
+| 制御ソケットが隔離ディレクトリの `runtime/keyring/` に作られた | I5（U10） |
+| 専用 D-Bus の `org.freedesktop.secrets` の所有者が追跡中のキーリングデーモンだった | I3 |
+| `secret-tool` の store・lookup・clear が成功した | I8 |
+| 既存のキーリングディレクトリに変化がなかった | I6 |
+| SIGKILL を送っていない（`sigkill_sent: false`） | T2 |
+| 後片付けの後に、残留プロセス・隔離ディレクトリ・隔離ディレクトリ内のソケットがなかった | R1・T3 |
+| パスワード・テスト用の値がログ・結果・プロセスの引数・環境変数に現れなかった | S1 |
+
+実行時の環境の条件: Muse には、開始前から動いている D-Bus・キーリングデーモン・Unity CLI の認証ブローカーが**存在しなかった**。
+そのため I7（既存のセッションバスの不変）と N1（既存プロセスの生存）は「対象なし」で PASS しており、既存のものがある状態での非干渉は確認できていない。
+
+### 9.2 プラットフォーム側の apt 処理（同日の実測）
+
+| 事項 | 内容 |
+| --- | --- |
+| パッケージの消失 | VM 交換の後、キーリング関連パッケージ（`gnome-keyring`・`libsecret-1-0`・`libsecret-tools`）が消失していた |
+| プラットフォーム側の `apt-get update` | 10:48:41 から実行され、約 22 分後に終了した。この間は apt のロックが保持されるため、こちらの apt 処理と競合し得る |
+| プラットフォーム側の状態復元 | 状態復元処理によって、上記 3 パッケージが再インストールされた |
+| M0 の動作 | `--install-packages` を付けて実行したが、P0 の時点でパッケージは導入済みと判定され、`apt-get` は実行されなかった |
+
+この結果を踏まえ、本番の復旧スクリプトの apt 処理を設計に反映した（[environment-recovery-design.md](environment-recovery-design.md) 7.2.1）。M0 検証プログラム自体は変更していない。
+
+### 9.3 M0 の成功後も未検証の事項
+
+M0 の成功をもって、設計の未検証事項がすべて解消されたわけではない。次は引き続き未検証である（設計 15 章）。
+
+- 実際の Unity CLI の認証ブローカーの継続追跡・終了（M0 で確認したのはプローブと D-Bus・キーリングのデーモンに対する仕組みだけ。U2）
+- 分割実行（`login --detach` → `login-wait` など）の間での監視プロセスの維持と結果ファイルの受け渡し（U16）
+- Unity CLI から隔離したキーリング（専用 D-Bus 経由）へのアクセス（U18）
+- Muse で既存の D-Bus・キーリングデーモンが動いている状態での非干渉（I7・N1 は今回「対象なし」。U1 の一部）
+- `--install-packages` による実際のパッケージ導入（`apt-get` は実行されなかった）。本番スクリプトの apt ロック待ち（設計 7.2.1）を含む（U19）
