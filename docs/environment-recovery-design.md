@@ -3,7 +3,8 @@
 本書は、Muse の VM 交換後に実行環境を確認・復元するスクリプト
 `scripts/restore_environment.sh` と `scripts/restore_unity_license.sh` の詳細設計である。
 **実装状況**: `restore_environment.sh` の「環境確認・Unity ライセンス判定」部分を STEP 9-3b-1 で実装した（5.7）。
-ライセンスの復旧（`restore_unity_license.sh`、5.5 の `split`・`interactive`、終了コード 76・77）は**未実装**である。
+`restore_unity_license.sh` の `prepare`・`status`・`cleanup`（パッケージ確認・apt の待機、隔離ディレクトリ、セッション監視プロセス、専用 D-Bus・一時キーリング、6.7 の検証、後片付け）を
+STEP 9-3b-2 で実装し、2026-12-10 に Muse 実機で検証した（7.10）。`login`・`login-wait`・`activate`・`verify`・`run` と、`restore_environment.sh` からの呼び出し（5.5 の `split`・`interactive`、終了コード 76・77）は**未実装**である。
 隔離・継続追跡の事前検証（M0）は 2026-12-10 に Muse で成功した（13.4、[m0-isolation-check.md](m0-isolation-check.md) の 9 章）。M0 で解消した未検証事項と、引き続き未検証の事項は 3 章・15 章に示す。
 
 関連資料: [environment.md](environment.md)（Muse 実行環境情報）、[../CLAUDE.md](../CLAUDE.md)（開発ルール）、
@@ -573,6 +574,61 @@ URL が 30 秒以内に現れない場合は、監視プロセスに CLI の停�
 `prepare` → 準備完了の確認 → `login`（既定の方式）→ `activate` → `cleanup` → `verify` を連続して行う。
 途中で失敗した場合も `cleanup` を実行してから終了する（`activate` に成功していれば、その結果は保持される）。
 
+### 7.10 実装状況（STEP 9-3b-2）
+
+`scripts/restore_unity_license.sh` の `prepare`・`status`・`cleanup`・`--help` と、セッション監視プロセス `scripts/lib/license_supervisor.py` を実装した。
+`login`・`login-wait`・`activate`・`verify`・`run` は未実装で、指定した場合は未実装である旨を表示して終了コード 2 で停止する。Unity CLI は起動しない。
+使い方は [README](../README.md) の「Unity ライセンス復旧セッションの準備」を参照。
+
+**実装した範囲**: 7.2（1〜8。7.2.1 を含む）、7.7、6 章（6.2〜6.8）、8.1〜8.5・8.7（認証ブローカー・ログイン CLI に関わる部分を除く）、10.1〜10.6 のうち prepare・status・cleanup に関わるもの、
+11.2 の 0・2・80・81・82・83・88・130・143。
+
+**設計からの具体化・変更点**（設計と実装の相違は、独自のフォールバックを加えずに次のとおりとした）
+
+| 項目 | 設計 | 実装と理由 |
+| --- | --- | --- |
+| 状態 `preparing` | 7.1 の遷移にない | 隔離ディレクトリを作成した時点で `current.state` に `preparing` を記録し、監視プロセスの PID・starttime・実行ファイルを起動直後に追記する。prepare が強制終了された場合も、cleanup が記録に基づいて後片付けできるようにするため。`preparing` が残っている場合、prepare は 80 で拒否し cleanup を案内する |
+| 監視プロセスの setsid | prepare が `setsid` で起動する（8.3） | 監視プロセス自身が、隔離ディレクトリ・識別情報の確認の後に `os.setsid()` を行う（`$!` を監視プロセスの PID と一致させ、`setsid` コマンドが fork した場合の PID の食い違いを避けるため）。失敗した場合は何も起動せずに、空の追跡記録・`supervisor/self`（failed）・`stop-result` を書いて終了し、prepare は 82 |
+| 監視プロセスの実行ファイル | 8.4 | `$!` の直後に `/proc/PID/exe` を読むと exec 前の bash を指し得るため、`python3` の実体パスを期待値として記録し、`supervisor/self` の出現後に実際の `exe` と監視プロセス自身の記録の両方が一致することを確認する |
+| スクリプト側の停止処理 | 13.1 の案は `owned_process.sh`（短い `python3 -I -c`） | `license_supervisor.py` のサブコマンド（`signal-supervisor`・`stop-tracked`・`inspect`・`verify`・`baseline`）として実装した。pidfd は必須で、pidfd を使えない・識別情報を読めない場合はシグナルを送らない。プローブ用の `owned_group.py`（SIGKILL を含む）は使わない |
+| 隔離の検証の実行者 | 8.2: `secret-tool`・`dbus-send` はスクリプトが直接起動する短時間のプロセス | スクリプトが直接起動する `license_supervisor.py verify` が I1〜I8 を行い、`secret-tool`・`dbus-send` はその子として起動する（起動直後に pidfd を取得し、タイムアウト時は SIGTERM のみ） |
+| 起動時の隔離の失敗 | 6.4: `--address` の不一致は停止。6.8: 隔離の失敗 83、起動の失敗 82 | 監視プロセスが起動確認の段階で、D-Bus のアドレスの不一致（`dbus_address_mismatch`）、キーリングの制御ディレクトリの不一致（`keyring_control_mismatch`）、`org.freedesktop.secrets` の所有者が追跡中のデーモンでない（`secrets_owner_mismatch`）を検出した場合は 83、それ以外の起動失敗（起動元の失敗、追跡できない、応答がない、subreaper・pidfd が使えない）は 82 とする。いずれも監視プロセスが自身で起動したものを停止してから終了する |
+| 再利用時の再確認 | 10.1: 6.7 の再確認 | 7.4 の再確認（I1〜I3・I6）に I5・I7 を加えて行う（`verify --recheck`。`secret-tool` による I4・I8 は行わない）。監視プロセスの生存・識別情報の一致・`supervisor/self` の状態 `ready`・heartbeat が 30 秒以内であることも確認する |
+| apt の 2 回連続の確認 | 7.2.1 の 3: 保持中の場合に待ち、解放後 30 秒で再確認 | 最初の確認で保持者がいない場合も、30 秒後にもう一度確認してから apt を実行する（パッケージが不足している場合だけ。導入済みならロックの確認自体を行わない） |
+| apt の保持者のプロセス名 | `apt`・`apt-get`・`aptitude`・`dpkg`・`unattended-upgr` など | 上記に `apt.systemd.dai`・`apt-check`・`packagekitd` を加えた（待つ対象を広げるだけで、シグナルは送らない） |
+| apt の失敗の記録 | 10.6 | 隔離ディレクトリの作成前の失敗のため、新しいセッション ID で状態 `aborted`、`reason` に 81 の理由を記録する |
+| 監視プロセスへの停止依頼 | 7.7 の 1: `stop` と SIGUSR1、応答がなければ SIGTERM | SIGUSR1 の後 60 秒、SIGTERM の後さらに 60 秒まで `stop-result` を待つ。応答がない・識別できない場合は、その監視プロセスが管理している追跡プロセスには触れず 88（`cleanup_pending`） |
+| 監視プロセスの停止が未完了で終了した場合 | 7.7 | 次の cleanup で、監視プロセスの消失として追跡記録に基づき 8.5 の手順で再度 SIGTERM を送り、終了を確認する（SIGKILL は送らない） |
+| 隔離ディレクトリの削除の条件 | 6.2 | 6.2 の条件に加え、追跡記録のすべてのプロセスの終了、追跡記録と停止結果の整合、隔離ディレクトリ内の UNIX ソケットを開いているプロセスがないこと、隔離ディレクトリを参照する（コマンドライン・環境変数に含む、cwd・実行ファイル・開いているファイルが配下にある）プロセスがないこと（読み取れないプロセスの扱いは下の「隔離ディレクトリへの関与の判定」）を確認してから削除する |
+| 追跡記録の欠落・破損・不一致（PR #12 レビュー対応） | 8.3・8.5 | `current.state` に `supervisor_launched`（`no`／`yes`）を記録する。監視プロセスを起動する**前**に `yes` を書く（キーがない場合は `yes` とみなす）。`yes` の場合、追跡記録（`supervisor/tracked`）の欠落、形式の不正（`count` を超える記録・想定外のキーを含む）、`session_id`・`boot_id`・監視プロセスの PID・starttime の不一致、停止結果（`stop-result`）との不整合（件数 `tracked_count` の不一致、追跡記録にない PID を挙げている）、隔離ディレクトリの欠落はいずれも「停止対象がないと確認できない」として 88（`cleanup_pending`）とし、隔離ディレクトリは削除せず、シグナルも送らない。`yes` で監視プロセスの PID の記録がない場合も 88。`no`（監視プロセスの起動前に中断）の場合だけ、追跡記録がないことを正常とし、隔離ディレクトリを参照するプロセスがないことを確認して削除する。cleanup は `stop-tracked` の終了コードだけでなく、`result complete` と整合性の確認結果（`consistency ok`／`not_started`）の両方を確認する。監視プロセスが生存している場合は、停止時に監視プロセス自身が追跡記録を書き直す |
+| 追跡不能な子孫（PR #12 レビュー対応） | 8.3（追跡が途切れた場合は手動対応） | 監視プロセスは、子孫を見つけたが識別情報（stat・uid・実行ファイル）または pidfd を取得できなかった場合、監視プロセスより前に開始したものである場合に、取得できた範囲（PID・starttime・ppid・sid・pgid・uid。取得できない項目は -1）と理由を、役割 `untrackable`・`identified no`・`terminable no` として追跡記録に残す。追跡不能なプロセスにはシグナルを送らない。終了の判定は PID と starttime で行い（存在しない、または starttime が異なれば終了）、starttime を取得できなかった記録は PID が存在する限り終了とみなさない。停止時は他のプロセスを止めた後に猶予（15 秒）だけ終了を待ち、残っていれば `stop-result` の `untrackable_running` に記録して `incomplete` とする。監視プロセスの消失後の `stop-tracked` も同じ記録で判断する。残っている間の cleanup は 88、終了を確認できれば再実行で完了する。prepare の検証には I9（追跡不能な子孫が残っていないこと）を加え、残っていれば隔離の失敗（83）として後片付けする |
+| status | 7.1 | ロックを取らず、ログ・状態ファイルを作成・変更しない。状態ファイルが不正な場合は 80 |
+| boot_id 不一致の記録 | 10.6 | prepare・cleanup は `history/` に移すだけでプロセス・ディレクトリには何もしない（cleanup は 0 で終了）。status は表示のみ |
+| 秘密情報の自己確認 | 10.5 | 監視プロセスはキーリングの起動後に全プロセスのコマンドライン・環境変数に、停止時に隔離ディレクトリとログディレクトリのファイルにパスワードが現れないことを確認し、`supervisor/self` の `secret_scan` に結果だけを記録する。verify も I8 の確認用の値について同様に確認する |
+| 隔離ディレクトリへの関与の判定（Muse 実機検証の対応） | 6.2 | 読み取れないプロセスを一律に「参照の可能性あり」とすると、Muse では実行環境自身のプロセス（`hatch`・`hatch-execd`）を別の実行セッションから読み取れないため、常に 88 になる（2026-12-10 の実測）。prepare の開始前の記録（`baseline.json` の `procs`。全プロセスの PID・starttime・uid・comm と読み取れない項目。boot_id は baseline 全体で記録）と照合し、README「後片付けの判定」の表のとおり分類する。警告（`preexisting_unreadable`・`invoker_unreadable`）は、実際の参照がなく、追跡対象でなく、他の確認がすべて成立している場合に限る。プロセス名・固定 PID・読み取り不能の一律無視による除外は行わない。カーネルスレッドは PF_KTHREAD（カーネルが設定するフラグ）で除く。旧形式の baseline は `legacy_baseline` として 88（手動確認） |
+
+**Muse 実機検証（2026-12-10、c258b92）**: status・prepare（I1〜I9 PASS、1 秒）・別の実行セッションからの status は 0。cleanup は追跡プロセスの停止・整合性・ソケットの確認まで成功したが、`iso_refs` が読み取れない実行環境のプロセス（590 `hatch`・843 `hatch-execd`・7743 一時プロセス）を検出して 88 となった。上表の「隔離ディレクトリへの関与の判定」で対応した。
+
+**Muse 実機検証（2026-12-10、121810e、新形式の baseline）: 成功**。実行環境は root、Python 3.12.3、subreaper・pidfd 利用可能、ptrace_scope=1、必要なパッケージは導入済み（apt の実行なし）。
+prepare 0（1 秒、I1〜I9 すべて PASS）、別の実行セッションからの status 0・cleanup 0（2 秒）、後片付け後の status 0、cleanup の再実行 0（対象なし）。
+監視プロセスの別の実行セッション間での継続稼働、D-Bus・キーリングの子孫の追跡、全追跡プロセスの SIGTERM による停止（SIGKILL なし）、隔離ディレクトリの削除に成功し、
+残留プロセス・`cleanup_pending` の発生・既存のキーリングと既存環境への影響はなかった。読み取れないプロセスは `hatch` が `preexisting_unreadable`、`hatch-execd` と cleanup 自身の bash が
+`invoker_unreadable` に分類され、根拠付きの警告として処理された（`iso_unverified` は該当なし）。1 回目で残った旧形式のセッションは、利用者の承認のもとで手動で整理した
+（自動判定は緩めていない。手順と結果は README「旧形式のセッションの手動確認」）。ログ: `/home/hatch/workspace/logs/cc-muse/restore/20261210_170129_11186/`・`20261210_170135_11667/`。
+
+これにより、STEP 9-3b-2 の実装と主要な Muse 実機検証は完了した。14.2 の M4（分割実行の間の監視プロセスの維持）のうち、Unity CLI を含まない部分を確認したことになる。
+
+**検証状況**: 開発環境（Claude Code on the web）で `scripts/tests/test_restore_unity_license.sh` を実行した（60 ケース。実際の `dbus-daemon`・`gnome-keyring-daemon`・`secret-tool` を使用。
+apt・dpkg はスタブ）。Muse の実機では上記を確認した。
+
+**残る未検証事項・制約**:
+- 実際の apt によるパッケージ導入、プラットフォーム側の apt との実際の競合（M9）
+- Muse に既存の D-Bus・キーリングが存在する場合の非干渉（M10。コンテナのテストでは検証済み）
+- Unity CLI・認証ブローカーの追跡（後続 STEP）、Unity ライセンスの復旧処理（未実装）
+- Muse でプロセス情報の読み取りが拒否される正確な原因
+- 開始前から存在する読み取り不能なプロセスが、後から読み取り不能な形で隔離ディレクトリを参照した場合は検出できない（制約）
+- 開始後に出現した読み取り不能なプロセスが cleanup の呼び出し元の祖先でない場合は、安全側で 88 になる可能性がある
+
 ## 8. 認証ブローカーと所有プロセスの管理
 
 ### 8.1 原則
@@ -870,8 +926,8 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 | `scripts/lib/process_check.sh` | 実行中のプロセスの判定（`run_pipeline.sh` から移す。STEP 9-3b-1 では複製として作成し、`run_pipeline.sh` は未変更） |
 | `scripts/lib/license_probe.sh` | ライセンス確認用プロジェクトの用意と、Unity Editor の起動・判定（5.4。STEP 9-3b-1 で追加） |
 | `scripts/lib/owned_group.py` | 自身が起動したプロセスグループの停止（識別情報の再確認と pidfd。pidfd 必須でフォールバックなし。STEP 9-3b-1 で追加。`python3 -I`、標準ライブラリのみ） |
-| `scripts/lib/license_supervisor.py` | セッション監視プロセス（8.3）。`python3 -I` で実行し、標準ライブラリだけを使う（`os.pidfd_open`、`signal.pidfd_send_signal`、`ctypes` による `prctl`）。新たなパッケージは追加しない |
-| `scripts/lib/owned_process.sh` | スクリプト側での識別情報の再確認と停止（8.5。監視プロセスが消失した場合用）。pidfd の操作は短い `python3 -I -c` で行う |
+| `scripts/lib/license_supervisor.py` | セッション監視プロセス（8.3）。`python3 -I` で実行し、標準ライブラリだけを使う（`os.pidfd_open`、`signal.pidfd_send_signal`、`ctypes` による `prctl`）。新たなパッケージは追加しない。STEP 9-3b-2 で追加（隔離の検証・状態確認・監視プロセス消失時の停止のサブコマンドを含む。7.10） |
+| `scripts/lib/owned_process.sh` | スクリプト側での識別情報の再確認と停止（8.5。監視プロセスが消失した場合用）。pidfd の操作は短い `python3 -I -c` で行う。**STEP 9-3b-2 では作成せず、`license_supervisor.py stop-tracked` として実装した（7.10）** |
 
 ### 13.2 Muse の承認操作が必要な箇所
 
@@ -961,6 +1017,7 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 
 M0（2026-12-10）で次を確認した: 隔離ディレクトリへの保存先・制御ソケット・D-Bus ソケットの隔離（U1 の主要部分・U10）、subreaper・pidfd の利用（U11）、
 `ptrace_scope=1` の下での子孫の `exe` の取得（U17）、既存のキーリングディレクトリの不変。**M0 の成功をもって、以下の未検証事項が解消されたわけではない。**
+STEP 9-3b-2 の Muse 実機検証（2026-12-10、7.10）では、本番の `restore_unity_license.sh` で隔離・継続追跡・後片付けを確認し、監視プロセスが別の実行セッションの間で動き続けることも確認した（U16 のうち Unity CLI を含まない部分）。
 
 - **実際の Unity CLI 認証ブローカーの継続追跡・終了**（U2。M6）: M0 で確認したのはプローブと D-Bus・キーリングのデーモンに対する仕組みだけ
 - **分割実行の間での監視プロセスの維持**と結果ファイルの受け渡し（U16。M4）

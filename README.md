@@ -29,7 +29,8 @@ GUI に依存しないヘッドレス・バッチ実行で構築することを�
 │   ├── run_blender_sample.sh       # サンプルの実行スクリプト
 │   ├── run_pipeline.sh             # Blender → Unity → WebGL → ZIP の一括実行
 │   ├── restore_environment.sh      # VM 交換後の環境確認・Unity ライセンス判定
-│   ├── lib/                        # restore_environment.sh の共通処理
+│   ├── restore_unity_license.sh    # Unity ライセンス復旧セッションの準備・状態確認・後片付け（login 以降は未実装）
+│   ├── lib/                        # 共通処理（license_supervisor.py: 復旧セッションの監視プロセス）
 │   └── tests/                      # スタブテスト・M0 事前検証
 ├── docs/
 │   └── environment.md  # Muse 実行環境情報
@@ -983,6 +984,177 @@ scripts/tests/test_restore_environment.sh
 
 **未検証事項**: ライセンス有効時の実機判定（終了コード 0）、判定不能時（75）の実機動作、実際の Unity プロセスへの SIGTERM・SIGKILL による停止、root 以外のユーザーでの動作、ライセンス復旧処理（未実装）。
 
+## Unity ライセンス復旧セッションの準備（scripts/restore_unity_license.sh）
+
+VM 交換後の Unity ライセンス再認証（設計書 [environment-recovery-design.md](docs/environment-recovery-design.md) の 6〜8 章）のうち、
+**復旧セッションの準備（`prepare`）・状態確認（`status`）・後片付け（`cleanup`）だけ**を実装している（STEP 9-3b-2）。
+Unity CLI によるサインイン（`login`・`login-wait`）、ライセンスの有効化（`activate`）、確認（`verify`）、対話モード（`run`）は未実装で、
+指定すると未実装である旨を表示して終了コード 2 で停止する。このスクリプトは Unity CLI を起動せず、ライセンスの有効化・返却を行わない。
+`restore_environment.sh` からはまだ呼び出されない。
+
+**STEP 9-3b-2 の実装と主要な Muse 実機検証は完了している**（2026-12-10、コミット `121810e`。prepare・別の実行セッションからの status・cleanup がすべて終了コード 0。下記「Muse 実機検証」を参照）。
+
+### 実行コマンド（Muse、root）
+
+```bash
+scripts/restore_unity_license.sh prepare
+```
+
+```bash
+scripts/restore_unity_license.sh status
+```
+
+```bash
+scripts/restore_unity_license.sh cleanup
+```
+
+### 処理内容
+
+| サブコマンド | 内容 |
+| --- | --- |
+| `prepare` | 前提確認（root、ロック `/home/hatch/workspace/state/cc-muse/.restore.lock`、`run_pipeline.sh` のロック、Blender・Unity Editor の実行中の確認）→ 既存の復旧セッションの確認 → 開始前の記録（既存のキーリングディレクトリの一覧・既存セッションバスの `org.freedesktop.secrets` の所有者・関連プロセス）→ パッケージ確認（`gnome-keyring`・`libsecret-1-0`・`libsecret-tools`。不足時のみ apt）→ 隔離ディレクトリ `/tmp/cc-muse-license.XXXXXXXX`（0700）の作成 → セッション監視プロセスの起動 → 監視プロセスによる専用 D-Bus・一時キーリングの起動 → 隔離の検証（I1〜I9。I9 は追跡不能な子孫が残っていないこと）→ 状態 `prepared` |
+| `status` | 復旧セッションの有無、セッション ID、状態、監視プロセスの生存と識別情報の一致、heartbeat、D-Bus・キーリングなど追跡プロセスの状態、隔離ディレクトリの状態、後片付けの要否を表示する。**読み取りのみ**（ロック・ログ・状態ファイルを作成・変更しない）。秘密情報は表示しない |
+| `cleanup` | 監視プロセスに停止を依頼し（識別情報を再確認して pidfd で SIGUSR1。応答がなければ SIGTERM）、監視プロセスが起動時から追跡したプロセスだけを SIGTERM で停止させる。監視プロセスが消失している場合は、追跡記録に基づき識別情報を再確認してスクリプト側で SIGTERM を送る。終了と回収を確認できたら隔離ディレクトリだけを削除する。再実行しても安全 |
+
+- **監視プロセス**（`scripts/lib/license_supervisor.py`、`python3 -I`、標準ライブラリのみ）: `prepare` の終了後も動き続け、`cleanup` まで（上限 3 時間）子孫を追跡する。
+  subreaper（`PR_SET_CHILD_SUBREAPER`）と pidfd が必須で、使えない場合は何も起動せずに 82 で停止する。二重 fork・`setsid` した子孫も引き取って追跡し、
+  PID・starttime・boot_id・uid・実行ファイルを記録する。開始前から存在したプロセスは追跡しない。シグナルは送信直前に識別情報を再確認してから pidfd で送り、
+  **SIGTERM だけを使う**（15 秒で終了しなければ SIGKILL は送らずに報告する）。heartbeat を 5 秒ごとに記録する
+- **隔離**: D-Bus・キーリングのデーモンにだけ `XDG_RUNTIME_DIR`・`XDG_DATA_HOME` を隔離ディレクトリ内に指定し、D-Bus のソケット・キーリングファイル・制御ソケットを隔離ディレクトリ内に置く。
+  `HOME`、既存の D-Bus・キーリング、Unity の設定・ライセンスファイルは変更しない。隔離が成立しなければ 83 で停止し、既存のキーリングへのフォールバックはしない
+- **パスワード**: 監視プロセスが `os.urandom` から生成してメモリ上にだけ保持し、`gnome-keyring-daemon --unlock` の標準入力で渡す。引数・環境変数・ログ・状態ファイルには書かない
+- **apt**（設計書 7.2.1）: パッケージが導入済みなら apt を実行しない。不足している場合は、ロックを取得せずに `/proc/locks` とプロセス名で apt・dpkg の実行中を確認し、
+  30 秒間隔・最大 30 分待ち、2 回連続で解放を確認してからパッケージを再確認する。まだ不足している場合だけ `apt-get update`・`install` を実行する（各 900 秒、`DPkg::Lock::Timeout=120`、
+  タイムアウト時は SIGTERM のみ）。ロック競合は 2 回まで再試行する。プラットフォーム側の apt・dpkg にはシグナルを送らず、ロックファイルを変更せず、`dpkg --configure -a` を自動で実行しない
+- **状態**: `/home/hatch/workspace/state/cc-muse/license-restore/current.state`（0600、キー<TAB>値）。boot_id が異なる記録は VM 交換・再起動前のものとして `history/` に移し、プロセスには何もしない
+- **ログ**: `/home/hatch/workspace/logs/cc-muse/restore/<YYYYmmdd_HHMMSS>_<PID>/`（`restore.log`・`apt.log`・`supervisor.log`。ディレクトリ 0700、ファイル 0600）
+
+### 終了コード
+
+| コード | 意味 |
+| --- | --- |
+| 0 | 成功（`prepare`: 状態 `prepared`、既存の `prepared` セッションを再利用した場合を含む。`cleanup`: 後片付けの完了または対象なし） |
+| 2 | 引数が不正、または未実装のサブコマンド |
+| 80 | 前提・順序の不正（root でない、ロック、パイプライン・Blender・Unity が実行中、状態ファイルの不整合、復旧セッションが進行中・`cleanup_pending`、再利用できない既存セッション） |
+| 81 | パッケージ導入の失敗（`apt_lock_timeout`・`apt_lock_contention`・`apt_failed`・`apt_timeout`・`dpkg_interrupted`・`packages_missing_after_install`） |
+| 82 | D-Bus・キーリング・監視プロセスの起動失敗（`dbus-daemon`・`python3` がない、subreaper・pidfd が使えない） |
+| 83 | 隔離の検証の失敗（I1〜I9） |
+| 88 | 後片付けの未完了（識別できない・SIGTERM で終了しないプロセス、終了を確認できない追跡不能なプロセス、追跡記録の欠落・破損・不一致、追跡記録と停止結果の不整合、隔離ディレクトリを参照するプロセス、参照していないことを確認できない読み取り不能なプロセス。下記「後片付けの判定」を参照）。隔離ディレクトリを残し、状態を `cleanup_pending` とする。確認後に `cleanup` を再実行する（追跡不能なプロセスは終了を確認できれば再実行で完了する。監視プロセスの起動後に追跡記録が失われた場合は、自動では完了しないため、残っているプロセスと隔離ディレクトリを手動で確認する） |
+| 130 / 143 | SIGINT / SIGTERM による中断（prepare の途中なら、起動したものを停止して隔離ディレクトリを削除する） |
+
+### テスト（開発環境）
+
+```bash
+scripts/tests/test_restore_unity_license.sh
+```
+
+テスト用のルート（`/tmp/ccrlt.*`）の下で、実際の `dbus-daemon`・`gnome-keyring-daemon`・`secret-tool` を起動して確認する。`apt-get`・`dpkg-query` はスタブで、
+プロセス一覧・ロック・boot_id は擬似の `/proc` を使う（実際の apt は実行しない）。既存のセッションバス・キーリングは、テストが作業ディレクトリ内に作る擬似のものを使う。
+`/home/hatch/tools` がある環境（Muse）では実行を拒否する。
+
+### Muse 実機検証（2026-12-10）と後片付けの判定
+
+実行環境: Muse（Ubuntu 24.04）、root、Python 3.12.3、subreaper・pidfd 利用可能、ptrace_scope=1、必要なパッケージは導入済み（apt による追加の導入なし）。
+
+#### 2 回目（コミット `121810e`、新形式の baseline）: 成功
+
+| 項目 | 結果 |
+| --- | --- |
+| prepare | 0（1 秒）。I1〜I9 すべて PASS |
+| status（別の実行セッション） | 0 |
+| cleanup（別の実行セッション） | 0（2 秒） |
+| status（後片付けの確認） | 0 |
+| cleanup の再実行 | 0（対象なし） |
+| 監視プロセスの別の実行セッション間での継続稼働 | 成功 |
+| D-Bus・キーリングの子孫の追跡 | 成功 |
+| 全追跡プロセスの SIGTERM による停止 | 成功（SIGKILL の送信なし） |
+| 隔離ディレクトリの削除・残留プロセス | 削除に成功、残留プロセスなし、`cleanup_pending` の発生なし |
+| 既存のキーリング・既存環境への影響 | なし |
+
+読み取れないプロセスの分類（いずれも根拠付きの WARNING として処理され、削除の判定を妨げなかった。`iso_unverified` は該当なし）:
+
+| プロセス | 分類 |
+| --- | --- |
+| `hatch` | `preexisting_unreadable`（開始前の記録と一致） |
+| `hatch-execd` | `invoker_unreadable`（cleanup の呼び出し元の祖先） |
+| cleanup 自身の bash | `invoker_unreadable` |
+
+ログ: `/home/hatch/workspace/logs/cc-muse/restore/20261210_170129_11186/`（prepare）、`/home/hatch/workspace/logs/cc-muse/restore/20261210_170135_11667/`（cleanup）
+
+#### 1 回目（コミット `c258b92`）: cleanup が 88
+
+| 項目 | 結果 |
+| --- | --- |
+| status（事前） | 0 |
+| prepare | 0（1 秒）。I1〜I9 すべて PASS。監視プロセスによる二重 fork 後の D-Bus・キーリングの追跡に成功 |
+| 別の実行セッションからの status | 0。監視プロセスの生存・heartbeat・追跡情報を確認 |
+| 別の実行セッションからの cleanup | **88**（1 秒）。全追跡プロセスの SIGTERM による停止、stop-result と tracked の整合、SIGKILL なし、ソケット保持者なしまでは成功。既存環境への影響なし |
+
+**cleanup が 88 になった原因**: 隔離ディレクトリを参照するプロセスの確認（`iso_refs`）で、読み取れないプロセス（PID 590 `hatch`、843 `hatch-execd`、7743 一時プロセス）を「参照していないと確認できない」として扱ったため。
+Muse では実行環境（ランタイム）自身のプロセスの `/proc/PID/cwd`・`fd` などを、別の実行セッションから読み取れない場合がある。
+Muse の ptrace_scope は 1 である。ただし Yama の ptrace_scope=1 は、Linux の実装上 `/proc` の読み取り（PTRACE_MODE_READ）を制限しない。開発環境では、次の場合に同じ読み取り拒否（EACCES）を再現した。
+
+- 対象が非 dumpable のプロセスである
+- 対象が読み手より多くの capability を持ち、読み手に CAP_SYS_PTRACE がない
+
+Muse での正確な原因は未確認である。
+
+**修正後の判定**（`121810e`。`license_supervisor.py` の `classify_iso_refs`。シグナルは送らない）: 全プロセスについて次のように分類する。プロセス名・固定 PID による除外は行わない。
+
+| 分類 | 扱い |
+| --- | --- |
+| 実際に参照している（cmdline・environ にパスを含む、cwd・exe・root・開いているファイルが配下） | 削除しない（88） |
+| 追跡対象・監視プロセスで読み取れない（`tracked_unreadable`・`supervisor_unreadable`） | 削除しない（88） |
+| 開始後に出現した読み取り不能なプロセス（`new_unreadable`）、PID の再利用（`pid_reused`）、uid・comm の変化（`changed`）、開始前は読めた項目が読めない（`became_unreadable`）、開始前の記録がない（`legacy_baseline`） | 削除しない（88） |
+| 開始前から存在した読み取り不能なプロセス（`preexisting_unreadable`）。次の条件をすべて満たす場合だけ: prepare の開始前の記録（`baseline.json` の `procs`）と PID・starttime・boot_id・uid・comm が一致し、読み取れない項目が開始前と同じ（またはその一部）で、監視プロセスより前に開始し、追跡対象でなく、読み取れた範囲に参照がない | 警告（WARNING）としてログに残し、削除を妨げない |
+| この cleanup を実行している呼び出し元の祖先で読み取れないもの（`invoker_unreadable`）。祖先に監視プロセスを含まず、追跡対象でなく、読み取れた範囲に参照がない場合だけ | 警告として扱う |
+| 走査中に終了したもの（再確認で消滅・starttime の変化を確認） | 対象外 |
+| カーネルスレッド（`/proc/PID/stat` のフラグ PF_KTHREAD。利用者空間を持たない） | 対象外 |
+
+警告として扱うのは、ほかの確認がすべて成立している場合に限る。ほかの確認とは、追跡プロセスがすべて終了していること、tracked と stop-result が整合していること、ソケット保持者がいないこと、隔離ディレクトリ内に bind されたままの UNIX ソケットがないこと、隔離ディレクトリの所有者・権限・目印が正しいことである。
+開始前から存在するプロセスが prepare の後に読み取れない形で隔離ディレクトリを参照した場合は、検出できない。これが残る制約である。
+隔離ディレクトリは root 所有・0700 で prepare の後に作られるため、開始前のプロセスがそのパスを使うには、prepare の後に root の権限でパスを知る必要がある。
+
+#### 旧形式のセッションの手動確認
+
+c258b92 以前の prepare で作ったセッション（`baseline.json` に `procs` がない）は、読み取れないプロセスが開始前から存在したことを確認できない。このため修正後も cleanup は 88（`legacy_baseline`）のままで、自動では完了しない（互換のために判定を緩めることはしない）。
+2026-12-10 の Muse 検証で残ったセッション（`/tmp/cc-muse-license.qvX5QEqF`）がこれに当たる。対応は次のいずれか（どちらも利用者が判断して行う。スクリプトは自動で行わない）。
+
+1. Muse の再起動・VM 交換を待つ。boot_id が変わるため、次の prepare・cleanup は状態ファイルを履歴に移すだけでプロセスには何もしない（`/tmp` の扱いは Muse の仕様による）。
+2. 手動で確認して片付ける。
+   - `sudo scripts/restore_unity_license.sh status` で、次を確認する。
+     - 監視プロセスが「終了」である
+     - 追跡プロセスがすべて `exited` である
+     - 「隔離ディレクトリの参照」が `-` で、「参照を確認できない」には `legacy_baseline` だけが並んでいる
+     - bind されたままのソケットが 0 である
+   - 並んだ各 PID を `ps -o pid,lstart,user,comm -p PID` で確認し、開始時刻が `current.state` の `created_at` より前であることと、そのプロセスが実行環境のものであることを確かめる。
+   - 隔離ディレクトリの中身を確認する（`ls -la`、`find /tmp/cc-muse-license.qvX5QEqF -type s`）。
+   - 問題がなければ、隔離ディレクトリを手動で削除し、`/home/hatch/workspace/state/cc-muse/license-restore/current.state` を同じディレクトリの `history/` へ移す。
+     状態ファイルを移さずに cleanup を実行すると、隔離ディレクトリがないため 88 のままになる（追跡記録の欠落と区別できないため）。
+
+**実施結果（2026-12-10）**: 1 回目の検証で残った旧形式のセッション（`/tmp/cc-muse-license.qvX5QEqF`）は、利用者の承認のもとで手動で整理した。
+旧形式の baseline に対する自動判定は緩めていない。
+
+- 監視プロセスと全追跡プロセスの終了、tracked と stop-result の整合を確認した
+- ソケット保持者・bind されたままのソケット・検出できる実際の参照者がないことを確認した
+- 読み取れない実行環境のプロセスの開始時刻を確認した
+- 隔離ディレクトリの所有者・権限・目印・実体パスを確認した
+- 復旧用とパイプライン用の両方のロックを確保した
+- 対象の隔離ディレクトリだけを削除し、`current.state` を `history/` へ移した
+- 検証ログを保存し、整理後の status で「セッションなし」を確認した
+
+記録: `/home/hatch/workspace/logs/cc-muse/restore/manual-cleanup-20261210_1701.txt`
+
+**未検証事項・制約**:
+- 実際の apt によるパッケージ導入（Muse では導入済みで、apt は実行されなかった）
+- プラットフォーム側の apt との実際の競合
+- Muse に既存の D-Bus・キーリングが存在する場合の非干渉（コンテナのテストでは検証済み）
+- Unity CLI・認証ブローカーの追跡（後続 STEP）
+- Unity ライセンスの復旧処理（`login`・`login-wait`・`activate`・`verify`・`run`。未実装）
+- Muse でプロセス情報の読み取りが拒否される正確な原因
+- 開始前から存在する読み取り不能なプロセスが、後から読み取り不能な形で隔離ディレクトリを参照した場合は検出できない（制約）
+- 開始後に出現した読み取り不能なプロセスが cleanup の呼び出し元の祖先でない場合は、安全側で 88 になる可能性がある
+
 ## 実行環境
 
 Muse の OS・ハードウェア・ストレージ・ディレクトリ配置、Blender・Unity の詳細、WebGL ビルド設定、
@@ -1009,5 +1181,6 @@ Unity ライセンス運用などは [docs/environment.md](docs/environment.md) 
 | Unity プロジェクト（リポジトリ） | `unity/` に雛形・`SampleHouseBuilder.cs`・Unity が生成した設定ファイル（`ProjectSettings` 一式、`packages-lock.json`）を反映済み。Muse の検証用コピーでコンパイル・シーン生成（正常系・異常系）を検証済み。`WebGLBuilder.cs` による WebGL ビルドを Muse で検証済み（2026-12-09） |
 | 一括実行パイプライン | `scripts/run_pipeline.sh` を Muse で正常系の一気通貫実行に成功（2026-12-09、351 秒）。認証ブローカー判定の修正版での再実行と異常系は未検証 |
 | Unity テスト用プロジェクト（Muse） | `/home/hatch/workspace/tests/cc-muse/` で FBX 連携・WebGL ビルドを検証済み |
-| 環境確認・ライセンス判定 | `scripts/restore_environment.sh` を実装（STEP 9-3b-1）。Muse 実機で検証済み（2026-12-10、段階 A〜C。ライセンス無効時に終了コード 74 で正しく判定。有効時の判定は未検証）。ライセンス復旧（`restore_unity_license.sh`）は未実装 |
+| 環境確認・ライセンス判定 | `scripts/restore_environment.sh` を実装（STEP 9-3b-1）。Muse 実機で検証済み（2026-12-10、段階 A〜C。ライセンス無効時に終了コード 74 で正しく判定。有効時の判定は未検証） |
+| ライセンス復旧セッションの準備・後片付け | `scripts/restore_unity_license.sh` の `prepare`・`status`・`cleanup` を実装（STEP 9-3b-2）。Muse 実機で検証済み（2026-12-10、`121810e`。隔離・I1〜I9・別の実行セッション間の監視プロセスの継続・SIGTERM による停止・隔離ディレクトリの削除に成功）。Unity CLI による認証・ライセンスの有効化（`login`〜`run`）は未実装 |
 | Git LFS | 未設定 |
