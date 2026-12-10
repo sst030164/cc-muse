@@ -35,6 +35,7 @@ FAILED_NAMES=()
 CASE=""; CASE_FAILED=0; CASE_DIR=""; R=""; RUN_N=0; RC=0; OUT=""
 EXTRA_ENV=()
 CASE_PIDS=()
+DECOYS=()
 
 ok() { echo "  ok: $*"; }
 ng() { echo "  NG: $*"; CASE_FAILED=1; }
@@ -609,7 +610,7 @@ EOF
     local other=$!; CASE_PIDS+=("${other}")
     local bid; bid="$(cat "${R}/proc/sys/kernel/random/boot_id")"
     local fake="${CASE_DIR}/fakeiso"; mkdir -p "${fake}/supervisor"; chmod 700 "${fake}" "${fake}/supervisor"
-    printf 'session_id\t%s\nboot_id\t%s\nsupervisor_pid\t1\nsupervisor_starttime\t1\nupdated_at\tx\ncount\t1\nproc.1.pid\t%s\nproc.1.role\tother\nproc.1.starttime\t1\nproc.1.boot_id\t%s\nproc.1.uid\t0\nproc.1.exe\t/usr/bin/sleep\nproc.1.ppid\t1\nproc.1.sid\t1\nproc.1.pgid\t1\nproc.1.terminable\tyes\nproc.1.recorded_at\tx\nproc.1.state\trunning\nproc.1.result\t\n' \
+    printf 'session_id\t%s\nboot_id\t%s\nsupervisor_pid\t1\nsupervisor_starttime\t1\nupdated_at\tx\ncount\t1\nproc.1.pid\t%s\nproc.1.role\tother\nproc.1.starttime\t1\nproc.1.boot_id\t%s\nproc.1.uid\t0\nproc.1.exe\t/usr/bin/sleep\nproc.1.ppid\t1\nproc.1.sid\t1\nproc.1.pgid\t1\nproc.1.identified\tyes\nproc.1.terminable\tyes\nproc.1.note\t\nproc.1.recorded_at\tx\nproc.1.state\trunning\nproc.1.result\t\n' \
         "$(state_val session_id)" "${bid}" "${other}" "${bid}" >"${fake}/supervisor/tracked"
     chmod 600 "${fake}/supervisor/tracked"
     python3 -I "${LIB}" stop-tracked --iso "${fake}" --session-id "$(state_val session_id)" --boot-id "${bid}" \
@@ -866,6 +867,276 @@ t_static() {
     end_case
 }
 
+# ----------------------------------------------------------------------------
+# PR #12 レビュー対応: 追跡記録の欠落・破損・不一致、追跡不能な子孫、既存プロセスの保護
+# ----------------------------------------------------------------------------
+# KEY<TAB>VALUE のファイルの値を書き換える（所有者・0600 を保つ）。値が空なら行を削除する
+edit_kv() {
+    python3 -I - "$1" "$2" "${3-}" <<'EOF'
+import os, sys
+path, key, val = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = [l.rstrip("\n").split("\t", 1) for l in open(path) if l.strip()]
+out, seen = [], False
+for k, v in lines:
+    if k == key:
+        seen = True
+        if val == "":
+            continue
+        v = val
+    out.append((k, v))
+if not seen and val != "":
+    out.append((key, val))
+tmp = path + ".t"
+with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+    f.write("".join("%s\t%s\n" % kv for kv in out))
+os.replace(tmp, path)
+EOF
+}
+
+# 開始前から存在する（このケースと無関係な）プロセス。名前は D-Bus・キーリングのデーモンと同じにする
+start_decoys() {
+    local n
+    DECOYS=()
+    for n in dbus-daemon gnome-keyring-daemon; do
+        mkdir -p "${CASE_DIR}/decoy"
+        cp /usr/bin/sleep "${CASE_DIR}/decoy/${n}"
+        "${CASE_DIR}/decoy/${n}" 600 &
+        DECOYS+=("$!"); CASE_PIDS+=("$!")
+    done
+}
+expect_decoys_alive() { local p; for p in "${DECOYS[@]}"; do expect_alive "${p}" "pre-existing process ($(cat "/proc/${p}/comm" 2>/dev/null))"; done; }
+
+# 監視プロセスを強制終了し、追跡記録に手を加えた後の cleanup が 88 で、デーモン・既存プロセスにシグナルを送らないこと
+tracked_tamper_case() {
+    local name="$1" action="$2" expect="$3"
+    begin "${name}" || return 0
+    start_decoys
+    prepare_ok || { end_case; return; }
+    local sup dpid kpid iso tf
+    sup="$(state_val supervisor_pid)"; dpid="$(tracked_pid dbus-daemon)"; kpid="$(tracked_pid gnome-keyring-daemon)"
+    iso="$(state_val iso_dir)"; tf="${iso}/supervisor/tracked"
+    kill -KILL "${sup}"; sleep 0.5
+    case "${action}" in
+        missing) rm -f "${tf}" ;;
+        corrupt) printf 'garbage\n' >"${tf}"; chmod 600 "${tf}" ;;
+        count) edit_kv "${tf}" count 1 ;;
+        session) edit_kv "${tf}" session_id 0123456789abcdef0123 ;;
+        boot) edit_kv "${tf}" boot_id "$(python3 -I -c 'import uuid; print(uuid.uuid4())')" ;;
+        supervisor) edit_kv "${tf}" supervisor_pid 1 ;;
+    esac
+    run cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso
+    expect_out "${expect}"
+    expect_alive "${dpid}" "dbus not signalled"; expect_alive "${kpid}" "keyring not signalled"
+    expect_decoys_alive
+    # 再実行しても同じ判断になる（cleanup_pending からの再実行）
+    run cleanup; expect_rc 88; expect_iso
+    expect_alive "${dpid}" "dbus still not signalled"
+    end_case
+}
+
+t_tracked_records() {
+    tracked_tamper_case tracked_missing missing '追跡記録（supervisor/tracked）がありません'
+    tracked_tamper_case tracked_corrupted corrupt '追跡記録（supervisor/tracked）が不正です'
+    tracked_tamper_case tracked_count_mismatch count '追跡記録（supervisor/tracked）が不正です'
+    tracked_tamper_case tracked_session_mismatch session '追跡記録（supervisor/tracked）が不正です'
+    tracked_tamper_case tracked_boot_mismatch boot '追跡記録（supervisor/tracked）が不正です'
+    tracked_tamper_case tracked_supervisor_mismatch supervisor '整合しません'
+
+    # 監視プロセスが生存していれば、追跡記録が消えても停止時に監視プロセスが書き直す
+    begin tracked_missing_supervisor_alive || return 0
+    start_decoys
+    prepare_ok || { end_case; return; }
+    rm -f "$(state_val iso_dir)/supervisor/tracked"
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    expect_decoys_alive
+    end_case
+}
+
+# 監視プロセスを起動する前に中断した（隔離ディレクトリだけがある）
+t_not_started() {
+    begin not_started || return 0
+    EXTRA_ENV+=(CC_MUSE_RESTORE_TEST_PAUSE_AT=after_iso)
+    env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" bash "${SCRIPT}" prepare >"${CASE_DIR}/out.bg" 2>&1 &
+    local job=$!
+    wait_file "${R}/pause.after_iso" 200 || ng "pause not reached"
+    kill -KILL "${job}"; wait "${job}" 2>/dev/null; rm -f "${R}/pause.after_iso"
+    sleep 0.5   # 停止点で待機中の sleep（ロックの記述子を引き継ぐ）の終了を待つ
+    unset 'EXTRA_ENV[-1]'
+    expect_phase preparing
+    [[ "$(state_val supervisor_launched)" == no ]] && ok "supervisor_launched=no" || ng "supervisor_launched=$(state_val supervisor_launched)"
+    expect_iso
+    # 起動の記録だけがあり、識別情報がない場合は完了としない
+    edit_kv "$(state_file)" supervisor_launched yes
+    run cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso; expect_out 'PID・starttime'
+    # 起動の記録がなくても（古い形式）安全側
+    edit_kv "$(state_file)" supervisor_launched ""
+    run cleanup; expect_rc 88; expect_iso
+    # 未起動（記録が no）なら、隔離ディレクトリを参照するプロセスがないことを確認して削除する
+    edit_kv "$(state_file)" supervisor_launched no
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso
+    end_case
+
+    # 監視プロセスを起動していないのに supervisor の記録がある（不整合）
+    begin not_started_with_records || return 0
+    EXTRA_ENV+=(CC_MUSE_RESTORE_TEST_PAUSE_AT=after_iso)
+    env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" bash "${SCRIPT}" prepare >"${CASE_DIR}/out.bg" 2>&1 &
+    job=$!
+    wait_file "${R}/pause.after_iso" 200 || ng "pause not reached"
+    kill -KILL "${job}"; wait "${job}" 2>/dev/null; rm -f "${R}/pause.after_iso"
+    sleep 0.5   # 停止点で待機中の sleep（ロックの記述子を引き継ぐ）の終了を待つ
+    unset 'EXTRA_ENV[-1]'
+    local iso; iso="$(state_val iso_dir)"
+    printf 'x\ty\n' >"${iso}/supervisor/tracked"; chmod 600 "${iso}/supervisor/tracked"
+    run cleanup; expect_rc 88; expect_iso; expect_out '起動記録が状態ファイルにない'
+    rm -f "${iso}/supervisor/tracked"
+    # 隔離ディレクトリを参照するプロセスがあれば完了としない
+    ( cd "${iso}" && exec sleep 300 ) &
+    local ref=$!; CASE_PIDS+=("${ref}")
+    sleep 0.3
+    run cleanup; expect_rc 88; expect_iso; expect_out '参照しているプロセス'
+    expect_alive "${ref}" "process referring to the isolation directory (not signalled)"
+    kill "${ref}"; sleep 0.3
+    run cleanup; expect_rc 0; expect_no_iso
+    end_case
+}
+
+# stop-tracked が失敗・停止結果と整合しない場合の cleanup の判断
+t_stop_tracked_failures() {
+    begin stop_result_inconsistent || return 0
+    start_decoys
+    prepare_ok || { end_case; return; }
+    local sup dpid kpid iso sid bid
+    sup="$(state_val supervisor_pid)"; dpid="$(tracked_pid dbus-daemon)"; kpid="$(tracked_pid gnome-keyring-daemon)"
+    iso="$(state_val iso_dir)"; sid="$(state_val session_id)"; bid="$(state_val boot_id)"
+    kill -KILL "${sup}"; sleep 0.5
+    # 追跡記録にない PID を挙げた停止結果（記録の欠落を示す）
+    printf 'session_id\t%s\nboot_id\t%s\nrequest_id\t\nreason\tx\nresult\tcomplete\ntracked_count\t2\nstopped\t%s:other\nnot_exited\t-\nunidentified\t-\nuntrackable\t-\nuntrackable_running\t-\nunfinished_commands\t-\nsigkill_sent\tno\nfinished_at\tx\n' \
+        "${sid}" "${bid}" "${DECOYS[0]}" >"${iso}/supervisor/stop-result"
+    chmod 600 "${iso}/supervisor/stop-result"
+    run cleanup; expect_rc 88; expect_out 'stop-result.*not in tracked'; expect_iso
+    expect_alive "${dpid}" "dbus not signalled"; expect_decoys_alive
+    # 件数の不一致
+    edit_kv "${iso}/supervisor/stop-result" stopped -
+    edit_kv "${iso}/supervisor/stop-result" tracked_count 5
+    run cleanup; expect_rc 88; expect_out 'tracked_count=5'; expect_alive "${dpid}" "dbus not signalled"
+    # 停止結果を取り除けば、追跡記録に基づいて停止できる
+    rm -f "${iso}/supervisor/stop-result"
+    run cleanup; expect_rc 0; expect_no_iso; expect_phase aborted
+    expect_dead "${dpid}" dbus; expect_dead "${kpid}" keyring; expect_decoys_alive
+    end_case
+
+    # stop-tracked が停止を完了できない（識別情報が記録と一致しない）: 88、そのプロセスにシグナルを送らない
+    begin stop_tracked_incomplete || return 0
+    start_decoys
+    prepare_ok || { end_case; return; }
+    sup="$(state_val supervisor_pid)"; dpid="$(tracked_pid dbus-daemon)"; kpid="$(tracked_pid gnome-keyring-daemon)"
+    iso="$(state_val iso_dir)"
+    local n; n="$(awk -F'\t' -v p="${dpid}" '$1 ~ /\.pid$/ && $2 == p { split($1, a, "."); print a[2] }' "${iso}/supervisor/tracked")"
+    kill -KILL "${sup}"; sleep 0.5
+    edit_kv "${iso}/supervisor/tracked" "proc.${n}.exe" /usr/bin/other-binary
+    run cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso
+    expect_out "終了を確認できないプロセス: ${dpid} dbus-daemon unidentified"
+    expect_alive "${dpid}" "unidentified dbus not signalled"; expect_dead "${kpid}" "keyring (identified) stopped"
+    expect_decoys_alive
+    end_case
+}
+
+# 追跡不能な子孫: dbus-daemon の起動時に二重 fork・setsid で切り離されるプロセス（ccm-untrack）を作る
+make_untrack_stub() {
+    mkfifo "${R}/stub/ufifo"
+    cat >"${R}/stub/ccm-untrack" <<EOF
+#!/bin/bash
+exec 3<>"${R}/stub/ufifo"
+echo \$\$ >>"${R}/stub/untrack-pids"
+while [[ ! -e "${R}/stub/untrack-stop" ]]; do read -r -t 0.2 -u 3 _ || true; done
+EOF
+    chmod +x "${R}/stub/ccm-untrack"
+    rm -f "${R}/usr/bin/dbus-daemon"
+    cat >"${R}/usr/bin/dbus-daemon" <<EOF
+#!/bin/bash
+( setsid "${R}/stub/ccm-untrack" </dev/null >/dev/null 2>&1 & )
+exec /usr/bin/dbus-daemon "\$@"
+EOF
+    chmod +x "${R}/usr/bin/dbus-daemon"
+}
+untrack_pid() { head -n 1 "${R}/stub/untrack-pids" 2>/dev/null; }
+
+untrackable_case() {
+    local name="$1" flag="$2"
+    begin "${name}" || return 0
+    start_decoys
+    make_untrack_stub
+    EXTRA_ENV+=(CC_MUSE_RESTORE_TEST_SUP_FLAGS="${flag}=ccm-untrack")
+    run prepare; expect_rc 83; expect_out 'check I9 FAIL'; expect_phase cleanup_pending; expect_iso
+    local u iso; u="$(untrack_pid)"; iso="$(state_val iso_dir)"
+    [[ -n "${u}" ]] && ok "untrackable pid ${u}" || ng "untrackable process not started"
+    grep -q "UNTRACKABLE descendant pid=${u}" "${R}"/home/hatch/workspace/logs/cc-muse/restore/*/supervisor.log \
+        && ok "recorded as untrackable" || ng "not recorded as untrackable"
+    awk -F'\t' -v p="${u}" '$1 ~ /\.pid$/ && $2 == p { found = 1 } END { exit !found }' "${iso}/supervisor/tracked" \
+        && ok "pid kept in tracked" || ng "pid not in tracked"
+    grep -q $'\tuntrackable$' "${iso}/supervisor/tracked" && grep -qE $'^proc\\.[0-9]+\\.identified\tno$' "${iso}/supervisor/tracked" \
+        && ok "role untrackable, identified=no" || ng "tracked lacks untrackable entry"
+    expect_alive "${u}" "untrackable process not signalled"
+    expect_no_daemons; expect_decoys_alive
+    # 残っている間は何度実行しても完了としない
+    run cleanup; expect_rc 88; expect_out "終了を確認できないプロセス: ${u} untrackable"; expect_iso
+    expect_alive "${u}" "still not signalled"
+    # 自分で終了すれば、正常な終了として扱う
+    touch "${R}/stub/untrack-stop"; expect_dead "${u}" "untrackable exited by itself"
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_decoys_alive
+    end_case
+}
+
+t_untrackable() {
+    untrackable_case untrackable_identity untrackable-comm
+    untrackable_case untrackable_pidfd pidfd-fail-comm
+
+    # 監視プロセスの異常終了後（stop-tracked）でも追跡不能の記録を確認する
+    begin untrackable_after_supervisor_crash || return 0
+    start_decoys
+    make_untrack_stub
+    EXTRA_ENV+=(CC_MUSE_RESTORE_TEST_SUP_FLAGS=untrackable-comm=ccm-untrack CC_MUSE_RESTORE_TEST_PAUSE_AT=after_ready)
+    env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" bash "${SCRIPT}" prepare >"${CASE_DIR}/out.bg" 2>&1 &
+    local job=$! u iso i
+    wait_file "${R}/pause.after_ready" 200 || ng "pause not reached"
+    iso="$(state_val iso_dir)"
+    for (( i = 0; i < 50; i++ )); do grep -q $'\tuntrackable$' "${iso}/supervisor/tracked" 2>/dev/null && break; sleep 0.1; done
+    u="$(untrack_pid)"
+    kill -KILL "$(state_val supervisor_pid)"; sleep 0.3
+    rm -f "${R}/pause.after_ready"
+    wait "${job}"; RC=$?; OUT="${CASE_DIR}/out.bg"
+    expect_phase cleanup_pending; expect_iso
+    expect_out '追跡記録に基づいて'
+    expect_out "proc ${u} untrackable untrackable_running"
+    expect_alive "${u}" "untrackable not signalled after supervisor crash"
+    expect_no_daemons; expect_decoys_alive
+    run cleanup; expect_rc 88; expect_iso
+    touch "${R}/stub/untrack-stop"; expect_dead "${u}" "untrackable exited by itself"
+    run cleanup; expect_rc 0; expect_no_iso; expect_phase aborted; expect_decoys_alive
+    end_case
+
+    # 直接の確認: 追跡記録の starttime を取得できなかった追跡不能プロセスは、その PID が存在する限り終了とみなさない
+    begin untrackable_unknown_starttime || return 0
+    sleep 300 &
+    local other=$!; CASE_PIDS+=("${other}")
+    local bid; bid="$(cat "${R}/proc/sys/kernel/random/boot_id")"
+    local fake="${CASE_DIR}/fakeiso"; mkdir -p "${fake}/supervisor"; chmod 700 "${fake}" "${fake}/supervisor"
+    printf 'session_id\t%s\nboot_id\t%s\nsupervisor_pid\t1\nsupervisor_starttime\t1\nupdated_at\tx\ncount\t1\nproc.1.pid\t%s\nproc.1.role\tuntrackable\nproc.1.starttime\t-1\nproc.1.boot_id\t%s\nproc.1.uid\t-1\nproc.1.exe\t\nproc.1.ppid\t-1\nproc.1.sid\t-1\nproc.1.pgid\t-1\nproc.1.identified\tno\nproc.1.terminable\tno\nproc.1.note\tidentity unreadable\nproc.1.recorded_at\tx\nproc.1.state\trunning\nproc.1.result\t\n' \
+        0123456789abcdef0123 "${bid}" "${other}" "${bid}" >"${fake}/supervisor/tracked"
+    chmod 600 "${fake}/supervisor/tracked"
+    python3 -I "${LIB}" stop-tracked --iso "${fake}" --session-id 0123456789abcdef0123 --boot-id "${bid}" \
+        --boot-id-file "${R}/proc/sys/kernel/random/boot_id" --expect-tracked --term-wait 1 >"${CASE_DIR}/st.out" 2>&1
+    RC=$?
+    [[ "${RC}" != 0 ]] && grep -q "proc	${other}	untrackable	untrackable_running" "${CASE_DIR}/st.out" && grep -q 'result	incomplete' "${CASE_DIR}/st.out" \
+        && ok "unknown-starttime untrackable judged as possibly running" || ng "$(cat "${CASE_DIR}/st.out")"
+    expect_alive "${other}" "not signalled"
+    kill "${other}"; wait "${other}" 2>/dev/null
+    python3 -I "${LIB}" stop-tracked --iso "${fake}" --session-id 0123456789abcdef0123 --boot-id "${bid}" \
+        --boot-id-file "${R}/proc/sys/kernel/random/boot_id" --expect-tracked --check-only >"${CASE_DIR}/st2.out" 2>&1
+    grep -q 'result	complete' "${CASE_DIR}/st2.out" && ok "complete after it exited" || ng "$(cat "${CASE_DIR}/st2.out")"
+    end_case
+}
+
 t_help_and_args
 t_static
 t_prepare_normal
@@ -890,6 +1161,10 @@ t_existing_bus_keyring
 t_state_files
 t_boot_mismatch
 t_secrets
+t_tracked_records
+t_not_started
+t_stop_tracked_failures
+t_untrackable
 
 echo
 echo "passed: ${PASSED}, failed: ${FAILED}"

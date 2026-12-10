@@ -105,6 +105,8 @@ if [[ -n "${CC_MUSE_RESTORE_TEST_ROOT:-}" ]]; then
     for _f in ${CC_MUSE_RESTORE_TEST_SUP_FLAGS:-}; do
         case "${_f}" in
             no-pidfd|pidfd-open-error|no-subreaper) SUP_TEST_ARGS+=("--test-${_f}") ;;
+            untrackable-comm=[A-Za-z0-9_.-]*) SUP_TEST_ARGS+=("--test-untrackable-comm" "${_f#untrackable-comm=}") ;;
+            pidfd-fail-comm=[A-Za-z0-9_.-]*) SUP_TEST_ARGS+=("--test-pidfd-fail-comm" "${_f#pidfd-fail-comm=}") ;;
         esac
     done
     for _f in ${CC_MUSE_RESTORE_TEST_HELPER_FLAGS:-}; do
@@ -187,6 +189,7 @@ HELPER_OUT=""
 # 状態ファイル（current.state）の値
 S_SESSION_ID=""; S_PHASE=""; S_BOOT_ID=""; S_ISO=""
 S_SUP_PID=""; S_SUP_START=""; S_SUP_EXE=""
+S_SUP_LAUNCHED=""     # no / yes（監視プロセスを起動しようとしたか。記録がなければ起動した可能性があるものとして扱う）
 S_CREATED_AT=""; S_LAST_EXIT=""; S_REASON=""; S_LOG_DIR=""; S_LOGIN_ATTEMPTS="0"
 S_APT=""
 STATE_STATUS="none"   # none / ok / invalid / boot_mismatch
@@ -298,7 +301,7 @@ read_boot_id() {
 # ============================================================================
 reset_state_vars() {
     S_SESSION_ID=""; S_PHASE=""; S_BOOT_ID=""; S_ISO=""
-    S_SUP_PID=""; S_SUP_START=""; S_SUP_EXE=""
+    S_SUP_PID=""; S_SUP_START=""; S_SUP_EXE=""; S_SUP_LAUNCHED=""
     S_CREATED_AT=""; S_LAST_EXIT=""; S_REASON=""; S_LOG_DIR=""; S_LOGIN_ATTEMPTS="0"; S_APT=""
 }
 
@@ -342,6 +345,7 @@ load_state() {
             supervisor_pid) S_SUP_PID="${val}" ;;
             supervisor_starttime) S_SUP_START="${val}" ;;
             supervisor_exe) S_SUP_EXE="${val}" ;;
+            supervisor_launched) S_SUP_LAUNCHED="${val}" ;;
             created_at) S_CREATED_AT="${val}" ;;
             last_exit_code) S_LAST_EXIT="${val}" ;;
             reason) S_REASON="${val}" ;;
@@ -366,6 +370,11 @@ load_state() {
             STATE_ERROR="監視プロセスの識別情報が不正です"; return 0
         fi
     fi
+    case "${S_SUP_LAUNCHED}" in
+        no|yes) ;;
+        "") S_SUP_LAUNCHED=yes ;;   # 記録がない場合は安全側（起動した可能性がある）
+        *) STATE_ERROR="supervisor_launched が不正です"; return 0 ;;
+    esac
     if [[ -z "${S_ISO}" && -n "${S_SUP_PID}" ]]; then STATE_ERROR="監視プロセスの記録に対応する隔離ディレクトリがありません"; return 0; fi
     if [[ "${S_BOOT_ID}" != "${BOOT_ID}" ]]; then
         STATE_STATUS="boot_mismatch"; return 0
@@ -382,6 +391,7 @@ write_current_state() {
         printf 'supervisor_pid\t%s\n' "${S_SUP_PID}"
         printf 'supervisor_starttime\t%s\n' "${S_SUP_START}"
         printf 'supervisor_exe\t%s\n' "$(sanitize_value "${S_SUP_EXE}")"
+        printf 'supervisor_launched\t%s\n' "${S_SUP_LAUNCHED:-yes}"
         printf 'created_at\t%s\n' "${S_CREATED_AT}"
         printf 'updated_at\t%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
         printf 'last_exit_code\t%s\n' "${S_LAST_EXIT}"
@@ -601,7 +611,7 @@ apt_fail() {
     S_APT="reason=${APT_REASON} ran=${APT_RAN} waited=${APT_WAITED_SEC}s"
     # 隔離ディレクトリ・監視プロセスを作る前の失敗。理由を状態ファイルに記録する（状態 aborted）
     S_SESSION_ID="$(random_hex 10)"; S_BOOT_ID="${BOOT_ID}"; S_ISO=""
-    S_SUP_PID=""; S_SUP_START=""; S_SUP_EXE=""
+    S_SUP_PID=""; S_SUP_START=""; S_SUP_EXE=""; S_SUP_LAUNCHED=no
     S_CREATED_AT="$(date '+%Y-%m-%dT%H:%M:%S%z')"; S_LOG_DIR="${RUN_LOG_DIR}"; S_LOGIN_ATTEMPTS=0
     set_phase aborted "${EXIT_APT}" "${APT_REASON}"
     fail "${EXIT_APT}" "$2"
@@ -819,8 +829,8 @@ request_supervisor_stop() {
 cleanup_session() {
     CURRENT_STEP="後片付け"
     section "後片付け（セッション ${S_SESSION_ID}）"
-    local rc=0 sup_rc=0 line holders
-    local -a args
+    local rc=0 sup_rc=0 line holders refs cons result
+    local -a args expect=()
     mapfile -t args < <(sup_args)
     CLEANUP_NOTES=()
     if [[ -n "${S_ISO}" && ( -e "${S_ISO}" || -L "${S_ISO}" ) ]]; then
@@ -828,6 +838,12 @@ cleanup_session() {
             CLEANUP_NOTES+=("隔離ディレクトリが想定と異なります（シンボリックリンク・形式）: ${S_ISO}")
             return 1
         fi
+    fi
+    # 監視プロセスの起動が記録されている場合、追跡記録（supervisor/tracked）がなければ完了としない
+    [[ "${S_SUP_LAUNCHED}" != no ]] && expect=(--expect-tracked)
+    if [[ "${S_SUP_LAUNCHED}" != no && -n "${S_ISO}" && ! -d "${S_ISO}" ]]; then
+        CLEANUP_NOTES+=("監視プロセスの起動を記録していますが、隔離ディレクトリ（追跡記録を含む）がありません。停止対象がないことを確認できません: ${S_ISO}")
+        return 1
     fi
     if [[ -n "${S_SUP_PID}" ]]; then
         request_supervisor_stop || sup_rc=$?
@@ -839,32 +855,57 @@ cleanup_session() {
                 return 1
             fi
         fi
-    elif [[ -n "${S_ISO}" && -e "${S_ISO}/supervisor/self" ]]; then
-        CLEANUP_NOTES+=("監視プロセスの起動記録が状態ファイルにないため、識別できません（${S_ISO}/supervisor/self を確認してください）")
+    elif [[ "${S_SUP_LAUNCHED}" != no ]]; then
+        CLEANUP_NOTES+=("監視プロセスの起動を記録していますが、識別情報（PID・starttime）の記録がないため、停止対象がないことを確認できません")
+        return 1
+    elif [[ -n "${S_ISO}" && ( -e "${S_ISO}/supervisor/self" || -e "${S_ISO}/supervisor/tracked" ) ]]; then
+        CLEANUP_NOTES+=("監視プロセスの起動記録が状態ファイルにないため、識別できません（${S_ISO}/supervisor を確認してください）")
         return 1
     fi
-    # 追跡記録に基づく停止（監視プロセスが消失した場合）と、全追跡プロセスの終了の確認
+    # 追跡記録に基づく停止（監視プロセスが消失した場合）と、全追跡プロセスの終了・記録の整合性の確認
     if [[ -n "${S_ISO}" && -d "${S_ISO}" ]]; then
         if (( sup_rc == 3 )); then
-            log "監視プロセスがないため、追跡記録に基づいて識別情報を再確認し、SIGTERM で停止します"
-            rc=0; helper_capture stop-tracked --iso "${S_ISO}" "${args[@]}" --term-wait "${TERM_WAIT_SEC}" || rc=$?
+            log "監視プロセスがないため、追跡記録に基づいて識別情報を再確認し、SIGTERM で停止します（識別できないプロセスにはシグナルを送りません）"
+            rc=0; helper_capture stop-tracked --iso "${S_ISO}" "${args[@]}" "${expect[@]+"${expect[@]}"}" \
+                --term-wait "${TERM_WAIT_SEC}" || rc=$?
             while IFS= read -r line; do [[ -n "${line}" ]] && log "  ${line//$'\t'/ }"; done <<<"${HELPER_OUT}"
         fi
-        rc=0; helper_capture stop-tracked --iso "${S_ISO}" "${args[@]}" --check-only || rc=$?
-        if (( rc != 0 )); then
-            while IFS= read -r line; do
-                if [[ "${line}" == proc$'\t'* && "${line}" != *$'\t'exited ]]; then
-                    line="${line#proc$'\t'}"
-                    CLEANUP_NOTES+=("終了を確認できないプロセス: ${line//$'\t'/ }")
-                fi
-            done <<<"${HELPER_OUT}"
-            [[ "$(helper_value tracked || true)" == invalid* ]] && CLEANUP_NOTES+=("追跡記録（supervisor/tracked）が読めません")
+        rc=0; helper_capture stop-tracked --iso "${S_ISO}" "${args[@]}" "${expect[@]+"${expect[@]}"}" --check-only || rc=$?
+        cons="$(helper_value consistency || true)"
+        result="$(helper_value result || true)"
+        while IFS= read -r line; do
+            if [[ "${line}" == proc$'\t'* && "${line}" != *$'\t'exited ]]; then
+                line="${line#proc$'\t'}"
+                CLEANUP_NOTES+=("終了を確認できないプロセス: ${line//$'\t'/ }")
+            fi
+        done <<<"${HELPER_OUT}"
+        case "$(helper_value tracked || true)" in
+            absent) [[ "${S_SUP_LAUNCHED}" != no ]] && CLEANUP_NOTES+=("監視プロセスの起動を記録していますが、追跡記録（supervisor/tracked）がありません。停止対象がなかったことを確認できません") ;;
+            invalid*) CLEANUP_NOTES+=("追跡記録（supervisor/tracked）が不正です（$(helper_value tracked | cut -f2- || true)）") ;;
+            unverified*) CLEANUP_NOTES+=("追跡記録を確認できません（boot_id 不一致）") ;;
+        esac
+        [[ "${cons}" == mismatch* ]] && CLEANUP_NOTES+=("追跡記録と停止結果（stop-result）・状態ファイルが整合しません（${cons//$'\t'/ }）")
+        [[ "${cons}" == unverified* ]] && CLEANUP_NOTES+=("隔離ディレクトリを参照しているプロセスがあります（$(helper_value iso_refs || echo '?')）")
+        if (( rc != 0 )) || [[ "${result}" != complete ]]; then
             return 1
         fi
+        case "${cons}" in
+            ok*) ;;
+            not_started)
+                if [[ "${S_SUP_LAUNCHED}" != no ]]; then
+                    CLEANUP_NOTES+=("監視プロセスの起動記録と追跡記録の確認結果が一致しません"); return 1
+                fi ;;
+            *) CLEANUP_NOTES+=("追跡記録の整合性を確認できません（${cons:-結果なし}）"); return 1 ;;
+        esac
         inspect_session || true
         holders="$(helper_value socket_holders || echo '?')"
         if [[ "${holders}" != "-" ]]; then
             CLEANUP_NOTES+=("隔離ディレクトリ内のソケットを使用しているプロセスがあります（PID ${holders}）")
+            return 1
+        fi
+        refs="$(helper_value iso_refs || echo '?')"
+        if [[ "${refs}" != "-" ]]; then
+            CLEANUP_NOTES+=("隔離ディレクトリを参照しているプロセスがあります（PID ${refs}。? は読み取れないもの）")
             return 1
         fi
         while IFS= read -r line; do
@@ -920,6 +961,9 @@ start_supervisor() {
     local sup_log="${RUN_LOG_DIR}/supervisor.log" i self_pid self_start state reason python_real
     python_real="$(realpath -e -- "${PYTHON}" 2>/dev/null)" || fail "${EXIT_START}" "python3 の実体パスを取得できません: ${PYTHON}"
     : >"${sup_log}"; chmod 0600 -- "${sup_log}"
+    # 起動する前に「起動した」ことを記録する（この後に中断しても、追跡記録の欠落を未起動と取り違えない）
+    S_SUP_LAUNCHED=yes
+    write_current_state || fail "${EXIT_PREREQ}" "状態ファイルを書き込めません: ${CURRENT_STATE}"
     # ロックのファイル記述子を引き継がない。監視プロセスは自身で setsid する
     "${PYTHON}" -I "${SUP_PY}" serve --iso "${S_ISO}" --session-id "${S_SESSION_ID}" --tools-dir "${TOOLS_DIR}" \
         --log-dir "${RUN_LOG_DIR}" --boot-id-file "${BOOT_ID_FILE}" --term-wait "${TERM_WAIT_SEC}" \
@@ -1086,6 +1130,7 @@ cmd_prepare() {
     S_CREATED_AT="$(date '+%Y-%m-%dT%H:%M:%S%z')"
     S_LOG_DIR="${RUN_LOG_DIR}"
     S_LOGIN_ATTEMPTS=0
+    S_SUP_LAUNCHED=no
     make_iso_dir
     S_PHASE=preparing
     write_current_state || fail "${EXIT_PREREQ}" "状態ファイルを書き込めません: ${CURRENT_STATE}"

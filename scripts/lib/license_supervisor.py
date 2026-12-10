@@ -98,6 +98,16 @@ class Opts:
     pidfd_open_error = False
     no_subreaper = False
     unreadable_pids = set()
+    untrackable_comms = set()   # このプロセス名の子孫は識別情報を読めないものとして扱う（監視プロセス）
+    pidfd_fail_comms = set()    # このプロセス名の子孫は pidfd を取得できないものとして扱う（監視プロセス）
+
+
+def read_comm(pid):
+    try:
+        with open("/proc/%d/comm" % pid, encoding="utf-8", errors="replace") as fp:
+            return fp.read().strip()
+    except OSError:
+        return None
 
 
 def now_epoch():
@@ -417,6 +427,56 @@ def socket_holders(inodes):
     return holders
 
 
+def iso_refs(iso):
+    """隔離ディレクトリを参照しているプロセス（cmdline・環境変数に含む、cwd・exe・開いているファイルが配下）を返す。
+    自身は除く。読めないプロセスは "?" 付きで返す（参照していないと確認できないため）。"""
+    if not iso:
+        return set()
+    iso = iso.rstrip("/")
+    needle = iso.encode()
+    me = os.getpid()
+    refs = set()
+    for pid in all_pids():
+        if pid == me or pid == 1:
+            # PID 1（init）はこのセッションが起動したプロセスではあり得ない（コンテナでは読めないことがある）
+            continue
+        base = "/proc/%d" % pid
+        try:
+            hit = False
+            for name in ("cmdline", "environ"):
+                try:
+                    with open(base + "/" + name, "rb") as fp:
+                        data = fp.read(1 << 20)
+                except ProcessLookupError:
+                    # アドレス空間を持たないもの（カーネルスレッド・ゾンビ）は環境変数を持たない
+                    data = b""
+                if needle in data:
+                    hit = True
+                    break
+            if not hit:
+                links = []
+                for name in ("cwd", "exe", "root"):
+                    try:
+                        links.append(os.readlink(base + "/" + name))
+                    except FileNotFoundError:
+                        pass
+                for n in os.listdir(base + "/fd"):
+                    try:
+                        links.append(os.readlink(base + "/fd/" + n))
+                    except FileNotFoundError:
+                        pass
+                hit = any(t == iso or t.startswith(iso + "/") for t in links)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            if os.path.exists(base):
+                refs.add("%d?" % pid)
+            continue
+        if hit:
+            refs.add(str(pid))
+    return refs
+
+
 # ---------------------------------------------------------------------------
 # subreaper・pidfd
 # ---------------------------------------------------------------------------
@@ -529,7 +589,9 @@ def tracked_pairs(session_id, boot_id, sup, entries):
         pairs += [(p + "pid", e["pid"]), (p + "role", e["role"]), (p + "starttime", e["starttime"]),
                   (p + "boot_id", e["boot_id"]), (p + "uid", e["uid"]), (p + "exe", e.get("exe") or ""),
                   (p + "ppid", e["ppid"]), (p + "sid", e["sid"]), (p + "pgid", e["pgid"]),
-                  (p + "terminable", "yes" if e.get("exe") else "no"),
+                  (p + "identified", "yes" if e.get("identified", True) else "no"),
+                  (p + "terminable", "yes" if (e.get("exe") and e.get("identified", True)) else "no"),
+                  (p + "note", e.get("note", "")),
                   (p + "recorded_at", e["recorded_at"]), (p + "state", e["state"]),
                   (p + "result", e.get("result", ""))]
     return pairs
@@ -544,17 +606,36 @@ def load_tracked(path, session_id, boot_id):
         n = int(d.get("count", ""))
     except ValueError:
         raise InvalidFile("count")
+    if n < 0 or n > 10000:
+        raise InvalidFile("count")
+    for k in ("supervisor_pid", "supervisor_starttime"):
+        if not re.match(r"^[0-9]{1,20}$", d.get(k, "")):
+            raise InvalidFile(k)
+    # count を超える記録・想定外のキーがあれば不正（件数を書き換えて記録を隠すことを防ぐ）
+    for k in d:
+        m = re.match(r"^proc\.([0-9]+)\.", k)
+        if m:
+            if not 1 <= int(m.group(1)) <= n:
+                raise InvalidFile("entry beyond count")
+        elif k not in ("session_id", "boot_id", "supervisor_pid", "supervisor_starttime", "updated_at", "count"):
+            raise InvalidFile("unexpected key")
     out = []
     for i in range(1, n + 1):
         p = "proc.%d." % i
         try:
             e = {"pid": int(d[p + "pid"]), "role": d[p + "role"], "starttime": int(d[p + "starttime"]),
                  "boot_id": d[p + "boot_id"], "uid": int(d[p + "uid"]), "exe": d[p + "exe"] or None,
-                 "state": d[p + "state"], "terminable": d[p + "terminable"] == "yes"}
+                 "state": d[p + "state"], "terminable": d[p + "terminable"] == "yes",
+                 "identified": d[p + "identified"] == "yes"}
         except (KeyError, ValueError):
             raise InvalidFile("entry %d" % i)
         if e["boot_id"] != boot_id or e["pid"] <= 1:
             raise InvalidFile("entry %d boot_id/pid" % i)
+        if e["state"] not in ("running", "exited") or d[p + "terminable"] not in ("yes", "no") \
+                or d[p + "identified"] not in ("yes", "no"):
+            raise InvalidFile("entry %d state" % i)
+        if not e["identified"]:
+            e["terminable"] = False
         out.append(e)
     return d, out
 
@@ -904,6 +985,20 @@ class Supervisor:
                 changed = True
         for e in self.tracked.values():
             fd = e.get("pidfd")
+            if e["state"] == "running" and fd is None:
+                # pidfd のない記録（追跡不能）: 存在しない、または starttime が記録と異なれば終了したとみなす。
+                # starttime を取得できなかった記録は、PID が存在する限り終了とみなさない（安全側）
+                try:
+                    st = read_stat(e["pid"])
+                except Unreadable:
+                    continue
+                if st is None or st["state"] in ("Z", "X") or (e["starttime"] >= 0 and st["starttime"] != e["starttime"]):
+                    if st is not None and st["state"] in ("Z", "X"):
+                        continue  # 子のゾンビは次の waitpid で回収する（回収後に存在しなくなる）
+                    e["state"] = "exited"
+                    self.log("untrackable pid=%d exited" % e["pid"])
+                    changed = True
+                continue
             if e["state"] == "running" and fd is not None and pidfd_exited(fd, 0):
                 # 子でないプロセスはここで終了を確認する（子なら次の reap で回収する）
                 st = None
@@ -926,49 +1021,86 @@ class Supervisor:
         return "other"
 
     def scan(self):
-        """自身の子孫で未記録のものを記録する（起動時から追跡。親子関係が自身につながっていることを確認済み）。"""
+        """自身の子孫で未記録のものを記録する（起動時から追跡。親子関係が自身につながっていることを確認済み）。
+
+        識別情報・pidfd を取得できなかった子孫も、取得できた範囲（PID・starttime など）で「追跡不能」（role untrackable、
+        identified=no）として記録する。追跡不能なプロセスにはシグナルを送らず、終了を確認できるまで後片付けを完了としない。"""
         changed = False
         for pid in sorted(descendants(self.me)):
             if pid in self.tracked or pid in self.runner.active:
                 continue
+            comm = read_comm(pid)
+            ident, why = None, None
             try:
+                if comm is not None and comm in Opts.untrackable_comms:
+                    raise Unreadable("test: identity unreadable")
                 ident = identity(pid, self.boot_id)
             except Unreadable as e:
-                self.log("descendant pid=%d identity unreadable (%s); recorded as not terminable" % (pid, e))
-                ident = None
-                st = None
-                try:
-                    st = read_stat(pid)
-                except Unreadable:
-                    pass
-                if st is None:
-                    continue
-                ident = {"pid": pid, "starttime": st["starttime"], "boot_id": self.boot_id, "uid": -1, "euid": -1,
-                         "exe": None, "ppid": st["ppid"], "sid": st["sid"], "pgid": st["pgid"],
-                         "comm": st["comm"], "state": st["state"]}
-            if ident is None or ident["state"] in ("Z", "X"):
-                continue
-            if ident["starttime"] < self.my_start:
-                # 子孫であれば自身より後に起動しているはず。矛盾する場合は記録しない（所有を確認できない）
-                self.log("descendant pid=%d starts before supervisor; not tracked" % pid)
-                continue
+                why = "identity unreadable (%s)" % e
+            if ident is None and why is None:
+                continue  # 既に存在しない
+            if ident is not None and ident["state"] in ("Z", "X"):
+                continue  # 終了済み（回収は reap）
             fd = None
-            if ident["exe"]:
-                fd, status, why = open_verified(ident, self.boot_id_file)
-                if status == "gone":
+            if ident is not None and why is None:
+                if ident["starttime"] < self.my_start:
+                    why = "starts before supervisor"
+                elif not ident["exe"]:
+                    why = "exe unreadable"
+                else:
+                    if comm is not None and comm in Opts.pidfd_fail_comms:
+                        fd, status, reason = None, "error", "test: pidfd_open error"
+                    else:
+                        fd, status, reason = open_verified(ident, self.boot_id_file)
+                    if status == "gone":
+                        continue
+                    if fd is None:
+                        why = "pidfd not obtained (%s)" % reason
+            if why is not None:
+                entry = self.partial_identity(pid, ident)
+                if entry is None:
                     continue
-                if fd is None:
-                    self.log("descendant pid=%d pidfd not obtained (%s)" % (pid, why))
-                    ident["exe"] = None
-            ident.update({"role": self.role_for(ident["exe"]), "state": "running",
+                entry.update({"role": "untrackable", "identified": False, "note": why, "state": "running",
+                              "recorded_at": iso_time(), "pidfd": None})
+                self.tracked[pid] = entry
+                self.order.append(pid)
+                changed = True
+                self.log("UNTRACKABLE descendant pid=%d starttime=%s comm=%s: %s (recorded; no signal will be sent)" % (
+                    pid, entry["starttime"], clean_value(comm or "?"), why))
+                continue
+            ident.update({"role": self.role_for(ident["exe"]), "identified": True, "note": "", "state": "running",
                           "recorded_at": iso_time(), "pidfd": fd})
             self.tracked[pid] = ident
             self.order.append(pid)
             changed = True
-            self.log("tracked pid=%d role=%s exe=%s ppid=%d sid=%d pgid=%d starttime=%d pidfd=%s" % (
-                pid, ident["role"], ident["exe"] or "-", ident["ppid"], ident["sid"], ident["pgid"],
-                ident["starttime"], "yes" if fd is not None else "no"))
+            self.log("tracked pid=%d role=%s exe=%s ppid=%d sid=%d pgid=%d starttime=%d pidfd=yes" % (
+                pid, ident["role"], ident["exe"], ident["ppid"], ident["sid"], ident["pgid"], ident["starttime"]))
         return changed
+
+    def partial_identity(self, pid, ident):
+        """識別情報が揃わない子孫について、取得できた範囲の情報を返す（取得できない項目は -1・空）。存在しなければ None。"""
+        if ident is not None:
+            e = dict(ident)
+            e["exe"] = e.get("exe") or None
+            return e
+        st = None
+        try:
+            st = read_stat(pid)
+        except Unreadable:
+            st = None
+        if st is None and not os.path.exists("/proc/%d" % pid):
+            return None
+        uid = -1
+        try:
+            u = read_uid(pid)
+            if u:
+                uid = u[0]
+        except Unreadable:
+            pass
+        return {"pid": pid, "starttime": st["starttime"] if st else -1, "boot_id": self.boot_id,
+                "uid": uid, "euid": uid, "exe": None,
+                "ppid": st["ppid"] if st else -1, "sid": st["sid"] if st else -1, "pgid": st["pgid"] if st else -1,
+                "comm": st["comm"] if st else "", "state": st["state"] if st else "?"}
 
     def tick(self):
         changed = self.reap()
@@ -1203,24 +1335,40 @@ class Supervisor:
             self.reap()
             self.scan()
             new = [p for p in self.order if self.tracked[p]["state"] == "running"
+                   and self.tracked[p]["role"] != "untrackable"
                    and p not in results["not_exited"] and p not in results["unidentified"]]
             if not new or not any_signalled:
                 break
+        # 追跡不能なプロセスにはシグナルを送らない。他のプロセスの停止に伴って終了するかを猶予の間だけ待つ
+        untrackable = [p for p in self.order if self.tracked[p]["role"] == "untrackable"]
+        deadline = time.monotonic() + self.term_wait
+        while any(self.tracked[p]["state"] == "running" for p in untrackable) and time.monotonic() < deadline:
+            time.sleep(0.1)
+            self.reap()
+        for p in untrackable:
+            self.tracked[p]["result"] = "exited" if self.tracked[p]["state"] != "running" else "untrackable_still_running"
         for e in self.tracked.values():
             close_fd(e.pop("pidfd", None))
         live = [p for p in self.order if self.tracked[p]["state"] == "running"]
+        untrackable_live = [p for p in untrackable if self.tracked[p]["state"] == "running"]
         complete = not live and not self.runner.unfinished
         file_hits = self.scan_secret_in_files([self.iso, self.a.log_dir])
         if file_hits:
             self.secret_scan = "files_hit=%d" % file_hits
         self.forget_password()
         self.write_tracked()
+
+        def fmt(pids):
+            return ",".join("%d:%s" % (p, self.tracked[p]["role"]) for p in pids) or "-"
         pairs = [("session_id", self.session_id), ("boot_id", self.boot_id),
                  ("request_id", request_id or ""), ("reason", reason),
                  ("result", "complete" if complete else "incomplete"),
-                 ("stopped", ",".join("%d:%s" % (p, self.tracked[p]["role"]) for p in results["stopped"]) or "-"),
-                 ("not_exited", ",".join("%d:%s" % (p, self.tracked[p]["role"]) for p in results["not_exited"]) or "-"),
-                 ("unidentified", ",".join("%d:%s" % (p, self.tracked[p]["role"]) for p in results["unidentified"]) or "-"),
+                 ("tracked_count", len(self.order)),
+                 ("stopped", fmt(results["stopped"])),
+                 ("not_exited", fmt(results["not_exited"])),
+                 ("unidentified", fmt(results["unidentified"])),
+                 ("untrackable", fmt(untrackable)),
+                 ("untrackable_running", fmt(untrackable_live)),
                  ("unfinished_commands", ",".join(str(p) for p, _ in self.runner.unfinished) or "-"),
                  ("sigkill_sent", "no"), ("finished_at", iso_time())]
         write_kv(self.path("stop-result"), pairs)
@@ -1232,6 +1380,8 @@ class Supervisor:
                 p, self.tracked[p]["role"], self.term_wait))
         for p in results["unidentified"]:
             self.log("stop: pid=%d (%s) could not be identified; no signal sent" % (p, self.tracked[p]["role"]))
+        for p in untrackable_live:
+            self.log("stop: untrackable pid=%d is still running; no signal sent" % p)
         self.log("stop: end result=%s" % ("complete" if complete else "incomplete"))
         return complete
 
@@ -1338,11 +1488,6 @@ class Supervisor:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         try:
-            os.setsid()
-        except OSError as e:
-            self.log("setsid failed: %s" % errname(e))
-            return EXIT_PRECONDITION
-        try:
             self.boot_id = read_boot_id(self.boot_id_file)
             st = read_stat(self.me)
             self.my_start = st["starttime"]
@@ -1355,6 +1500,11 @@ class Supervisor:
             self.log("isolation directory / identity check failed: %s" % (e if isinstance(e, InvalidFile) else errname(e)))
             return EXIT_INVALID
         self.log("supervisor start: session=%s iso=%s" % (self.session_id, self.iso))
+        try:
+            os.setsid()
+        except OSError as e:
+            # まだ何も起動していない。追跡記録（空）と停止結果を残して終了する
+            return self.fail_early("setsid_failed", errname(e))
         # 継続追跡の前提（8.3）。成立しなければ何も起動せずに終了する
         ok, why = set_subreaper()
         if not ok:
@@ -1424,8 +1574,10 @@ class Supervisor:
             self.write_self()
             write_kv(self.path("stop-result"), [("session_id", self.session_id), ("boot_id", self.boot_id),
                                                 ("request_id", ""), ("reason", "start_failed"),
-                                                ("result", "complete"), ("stopped", "-"), ("not_exited", "-"),
-                                                ("unidentified", "-"), ("unfinished_commands", "-"),
+                                                ("result", "complete"), ("tracked_count", 0),
+                                                ("stopped", "-"), ("not_exited", "-"),
+                                                ("unidentified", "-"), ("untrackable", "-"),
+                                                ("untrackable_running", "-"), ("unfinished_commands", "-"),
                                                 ("sigkill_sent", "no"), ("finished_at", iso_time())])
         except OSError:
             pass
@@ -1575,6 +1727,10 @@ class Verifier:
             i7_ok = i7_ok and same
             i7.append("%s before=%s after=%s" % (addr, before.get("pid"), after.get("pid")))
         self.emit("I7", i7_ok, "; ".join(i7) or "no existing session bus")
+        # I9: 追跡不能な子孫が残っていないこと（残っていれば隔離環境として使わない）
+        untr = [e for e in self.tracked if not e.get("identified", True)]
+        live = [e["pid"] for e in untr if proc_state_readonly(e, self.boot_id) != "exited"]
+        self.emit("I9", not live, "untrackable=%d running=%s" % (len(untr), ",".join(map(str, live)) or "-"))
         # 補強材料: 専用 D-Bus の接続者（追跡外のものは報告のみ）
         self.report_connections()
         failed = [c for c, ok in self.results if not ok]
@@ -1728,7 +1884,20 @@ def cmd_signal_supervisor(a):
 
 
 def proc_state_readonly(e, boot_id):
-    """追跡記録のプロセスの現在の状態（読み取りのみ）: running / exited / unidentified。"""
+    """追跡記録のプロセスの現在の状態（読み取りのみ）: running / exited / unidentified / untrackable。
+
+    追跡不能（identified=no）の記録は PID と starttime だけで判断する。存在しない、または starttime が記録と
+    異なれば exited。starttime を記録できなかったものは、その PID が存在する限り untrackable（終了を確認できない）。"""
+    if not e.get("identified", True):
+        try:
+            st = read_stat(e["pid"])
+        except Unreadable:
+            return "untrackable"
+        if st is None or st["state"] in ("Z", "X"):
+            return "exited"
+        if e["starttime"] >= 0 and st["starttime"] != e["starttime"]:
+            return "exited"
+        return "untrackable"
     try:
         now = identity(e["pid"], boot_id)
     except Unreadable:
@@ -1788,7 +1957,7 @@ def cmd_inspect(a):
                 except ValueError:
                     out.append(("heartbeat", "invalid"))
             else:
-                for k in ("request_id", "reason", "result", "not_exited", "unidentified"):
+                for k in ("request_id", "reason", "result", "not_exited", "unidentified", "untrackable_running"):
                     out.append(("stop_" + k, d.get(k, "")))
         try:
             _, entries = load_tracked(os.path.join(sup_dir, "tracked"), a.session_id, boot_id)
@@ -1802,6 +1971,7 @@ def cmd_inspect(a):
         socks = unix_socket_paths_under(iso + "/")
         holders = socket_holders({i for i, _ in socks})
         out.append(("socket_holders", ",".join(str(p) for p in sorted(holders)) or "-"))
+        out.append(("iso_refs", ",".join(sorted(iso_refs(iso))) or "-"))
         try:
             b = load_baseline(os.path.join(iso, BASELINE_NAME))
             for p in b.get("preexisting", []):
@@ -1822,26 +1992,91 @@ def cmd_inspect(a):
 # 監視プロセスが消失した場合の停止（8.5。stop-tracked）
 # ---------------------------------------------------------------------------
 
+def stop_result_consistency(path, session_id, boot_id, entries):
+    """停止結果（stop-result）と追跡記録の整合性を確認する。
+
+    戻り値: ("ok"|"absent"|"mismatch", 詳細, 停止結果の result)。停止結果に挙がった PID がすべて追跡記録にあり、
+    記録時点の件数（tracked_count）が追跡記録の件数と一致することを確認する。"""
+    try:
+        d = read_kv(path)
+    except FileNotFoundError:
+        return "absent", "", ""
+    except (OSError, InvalidFile) as e:
+        return "mismatch", "stop-result unreadable: %s" % (e if isinstance(e, InvalidFile) else errname(e)), ""
+    if d.get("session_id") != session_id or d.get("boot_id") != boot_id:
+        return "mismatch", "stop-result session_id/boot_id", ""
+    res = d.get("result", "")
+    if res not in ("complete", "incomplete"):
+        return "mismatch", "stop-result result", ""
+    pids = {e["pid"] for e in entries}
+    tc = d.get("tracked_count")
+    if tc is not None:
+        if not re.match(r"^[0-9]{1,6}$", tc) or int(tc) != len(entries):
+            return "mismatch", "stop-result tracked_count=%s tracked=%d" % (clean_value(tc), len(entries)), res
+    elif entries:
+        return "mismatch", "stop-result has no tracked_count", res
+    for k in ("stopped", "not_exited", "unidentified", "untrackable", "untrackable_running"):
+        v = d.get(k, "-")
+        if v in ("", "-"):
+            continue
+        for item in v.split(","):
+            m = re.match(r"^([0-9]{1,10}):", item)
+            if not m or int(m.group(1)) not in pids:
+                return "mismatch", "stop-result %s lists a process not in tracked" % k, res
+    return "ok", "", res
+
+
 def cmd_stop_tracked(a):
+    """追跡記録にあるプロセスを停止する（--check-only は状態確認のみ）。
+
+    complete は「停止対象が残っていない」ことを確認できた場合だけ返す。追跡記録の欠落（supervisor の起動が
+    記録されている場合）・破損・session_id/boot_id/supervisor 不一致、停止結果との不整合、終了を確認できない
+    追跡不能プロセスがあれば incomplete を返す。身元を確認できないプロセスにはシグナルを送らない。"""
     boot_id = read_boot_id(a.boot_id_file)
     if a.boot_id != boot_id:
-        print("result\tboot_id_mismatch")
+        print("tracked\tunverified\tboot_id mismatch")
+        print("result\tincomplete")
         return EXIT_INVALID
-    path = os.path.join(a.iso, "supervisor", "tracked")
+    sup_dir = os.path.join(a.iso, "supervisor")
+    path = os.path.join(sup_dir, "tracked")
     try:
-        _, entries = load_tracked(path, a.session_id, boot_id)
+        d, entries = load_tracked(path, a.session_id, boot_id)
     except FileNotFoundError:
+        refs = sorted(iso_refs(a.iso))
         print("tracked\tabsent")
+        print("iso_refs\t%s" % (",".join(refs) or "-"))
+        if a.expect_tracked:
+            # supervisor の起動が記録されているのに追跡記録がない。停止対象がなかったとは確認できない
+            print("consistency\tmissing\tsupervisor was launched but tracked record is missing")
+            print("result\tincomplete")
+            return EXIT_INVALID
+        if refs:
+            print("consistency\tunverified\tprocesses reference the isolation directory")
+            print("result\tincomplete")
+            return EXIT_FAILED
+        print("consistency\tnot_started")
         print("result\tcomplete")
         return EXIT_OK
     except (OSError, InvalidFile) as e:
         print("tracked\tinvalid\t%s" % (e if isinstance(e, InvalidFile) else errname(e)))
+        print("consistency\tinvalid")
         print("result\tincomplete")
         return EXIT_INVALID
+    print("tracked\tok\t%d" % len(entries))
+    if a.sup_pid and (d.get("supervisor_pid") != str(a.sup_pid) or d.get("supervisor_starttime") != str(a.sup_start)):
+        print("consistency\tmismatch\ttracked supervisor_pid/starttime differ from the recorded supervisor")
+        print("result\tincomplete")
+        return EXIT_INVALID
+    cons, detail, prev = stop_result_consistency(os.path.join(sup_dir, "stop-result"), a.session_id, boot_id, entries)
+    if cons == "mismatch":
+        print("consistency\tmismatch\t%s" % detail)
+        print("result\tincomplete")
+        return EXIT_INVALID
+    print("consistency\tok\tstop-result=%s" % (prev or "absent"))
     if not a.check_only and not pidfd_supported():
         print("result\tpidfd_unavailable")
         return EXIT_PRECONDITION
-    order = {"other": 0, "gnome-keyring-daemon": 1, "dbus-daemon": 2}
+    order = {"other": 0, "untrackable": 0, "gnome-keyring-daemon": 1, "dbus-daemon": 2}
     entries.sort(key=lambda e: order.get(e["role"], 0))
     results = {}
     pending = []
@@ -1849,6 +2084,9 @@ def cmd_stop_tracked(a):
         st = proc_state_readonly(e, boot_id)
         if st == "exited":
             results[e["pid"]] = "exited"
+            continue
+        if st == "untrackable":
+            results[e["pid"]] = "untrackable_running"   # シグナルは送らない
             continue
         if st == "unidentified" or not e["terminable"]:
             results[e["pid"]] = "unidentified"
@@ -1888,6 +2126,18 @@ def cmd_stop_tracked(a):
     for e, fd in pending:
         results[e["pid"]] = "not_exited"
         close_fd(fd)
+    # 追跡不能なプロセスは、他の停止に伴って終了するかを（停止を行った場合だけ）猶予の間待って再確認する
+    if not a.check_only and any(v == "stopped" for v in results.values()):
+        deadline = time.monotonic() + a.term_wait
+        while time.monotonic() < deadline:
+            left = [e for e in entries if results[e["pid"]] == "untrackable_running"
+                    and proc_state_readonly(e, boot_id) == "untrackable"]
+            for e in entries:
+                if results[e["pid"]] == "untrackable_running" and e not in left:
+                    results[e["pid"]] = "exited"
+            if not left:
+                break
+            time.sleep(0.1)
     for e in entries:
         print("proc\t%d\t%s\t%s" % (e["pid"], e["role"], results[e["pid"]]))
     complete = all(v in ("exited", "stopped") for v in results.values())
@@ -1916,6 +2166,8 @@ def parse_args(argv):
         sp.add_argument("--test-pidfd-open-error", action="store_true")
         sp.add_argument("--test-no-subreaper", action="store_true")
         sp.add_argument("--test-unreadable-pid", type=int, action="append", default=[])
+        sp.add_argument("--test-untrackable-comm", action="append", default=[])
+        sp.add_argument("--test-pidfd-fail-comm", action="append", default=[])
 
     s = sub.add_parser("serve")
     common(s)
@@ -1954,6 +2206,7 @@ def parse_args(argv):
         if name == "stop-tracked":
             s.add_argument("--term-wait", type=positive_float, default=TIMEOUT_TERM_WAIT)
             s.add_argument("--check-only", action="store_true")
+            s.add_argument("--expect-tracked", action="store_true")
     a = p.parse_args(argv)
     if not SESSION_RE.match(getattr(a, "session_id", "0" * 20)):
         p.error("invalid --session-id")
@@ -1961,6 +2214,8 @@ def parse_args(argv):
     Opts.pidfd_open_error = a.test_pidfd_open_error
     Opts.no_subreaper = a.test_no_subreaper
     Opts.unreadable_pids = set(a.test_unreadable_pid)
+    Opts.untrackable_comms = set(a.test_untrackable_comm)
+    Opts.pidfd_fail_comms = set(a.test_pidfd_fail_comm)
     return a
 
 
