@@ -155,7 +155,6 @@ RUN_LOG_DIR=""
 MAIN_LOG=""
 SUMMARY_FILE=""
 START_EPOCH="$(date +%s)"
-SELF_PGID="$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ' || true)"
 STATE_LOCKED=0
 FINISHED=0
 INTERRUPTED=""
@@ -236,6 +235,9 @@ print_summary() {
             : "${cat}"
             echo "${key} | ${st} | ${msg}"
         done
+        for item in "${STOP_FAILURES[@]+"${STOP_FAILURES[@]}"}"; do
+            echo "- 停止・確認できなかったプロセス: ${item}"
+        done
         if (( ${#NOTES[@]} > 0 )); then
             echo
             for item in "${NOTES[@]}"; do echo "- ${item}"; done
@@ -268,6 +270,7 @@ write_state() {
             printf 'unity_duration_sec\t%s\nunity_peak_rss_kib\t%s\nunity_min_mem_available_kib\t%s\n' \
                 "${LAST_DURATION}" "${LAST_PEAK_KIB}" "${LAST_MIN_AVAIL_KIB}"
         fi
+        printf 'process_stop_failures\t%s\n' "${#STOP_FAILURES[@]}"
         printf 'warn_count\t%s\nng_env_count\t%s\nng_process_count\t%s\n' "${CHECK_WARN}" "${CHECK_NG_ENV}" "${CHECK_NG_PROC}"
         for row in "${CHECK_ROWS[@]+"${CHECK_ROWS[@]}"}"; do
             IFS=$'\t' read -r key st cat msg <<<"${row}"
@@ -559,6 +562,13 @@ check_disk() {
     fi
 }
 
+# 起動したプロセスを停止・確認できなかった場合は NG とする（ライセンス確認の Editor と並行させないため）
+check_owned_stop() {
+    if (( LAST_STOP_FAILED == 1 )); then
+        record "owned_process_$(printf '%s' "$1" | tr -c '[:lower:]' '_')" NG env "$1 で起動したプロセスを停止・確認できませんでした（手動で確認してください）"
+    fi
+}
+
 check_blender() {
     local real out first
     real="$(realpath -e -- "${BLENDER_LINK}" 2>/dev/null || true)"
@@ -568,6 +578,7 @@ check_blender() {
     fi
     out="${RUN_LOG_DIR}/blender_version.log"
     run_supervised "${VERSION_TIMEOUT_SEC}" "${out}" "${BLENDER_LINK}" --version
+    check_owned_stop "blender --version"
     first="$(grep -m1 '^Blender ' -- "${out}" 2>/dev/null || true)"
     if (( LAST_TIMED_OUT == 1 )); then
         record blender NG env "blender --version が ${VERSION_TIMEOUT_SEC} 秒以内に終了しませんでした"
@@ -601,6 +612,7 @@ check_unity_cli() {
     fi
     out="${RUN_LOG_DIR}/.unity_cli_version.tmp"
     run_supervised "${VERSION_TIMEOUT_SEC}" "${out}" "${UNITY_CLI_WRAPPER}" --version
+    check_owned_stop "unity-cli --version"
     # Unity CLI の出力はログに残さない（バージョンの一致だけを記録する）
     if (( LAST_TIMED_OUT == 0 && LAST_STATUS == 0 )) && grep -qF "${UNITY_CLI_VERSION}" -- "${out}" 2>/dev/null; then
         record unity_cli OK env "Unity CLI ${UNITY_CLI_VERSION}"
@@ -615,15 +627,16 @@ check_unity_run() {
         record unity_run NG env "${UNITY_RUN} が見つからないか実行できません"
         return
     fi
-    # シバン・空行・コメントを除いた内容が、既知の 1 行と完全に一致すること（変更はしない）
+    # シバン・空行・コメントを除いた内容が、既知の 1 行と完全に一致すること（変更はしない）。
+    # 一致しない場合でも、ファイルの内容はログ・状態ファイル・画面に出力しない（秘密情報を含む可能性があるため）
     local lines
     lines="$(grep -v -e '^[[:space:]]*$' -e '^[[:space:]]*#' -- "${UNITY_RUN}" 2>/dev/null || true)"
     if [[ "${lines}" == "${UNITY_RUN_LINE}" ]]; then
         record unity_run OK env "内容が既知のものと一致"
     else
-        record unity_run NG env "${UNITY_RUN} の内容が既知のもの（docs/environment.md）と一致しません。変更はしていません"
-        printf '%s\n' "${lines}" | head -n 20 | sed 's/^/    unity-run: /' >>"${MAIN_LOG}" 2>/dev/null || true
+        record unity_run NG env "${UNITY_RUN} の内容が既知のもの（docs/environment.md「実行ラッパー（unity-run）」）と一致しません。内容はログに出力していません。ファイルを手動で確認してください（このスクリプトは変更しません）"
     fi
+    lines=""
 }
 
 check_memory() {
@@ -850,6 +863,7 @@ check_github_connection() {
         GIT_SSH_COMMAND="ssh -F ${SSH_CONFIG} -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no" \
         GIT_TERMINAL_PROMPT=0 \
         git -C "${REPO_DIR}" ls-remote origin refs/heads/main
+    check_owned_stop "git ls-remote"
     remote_sha=""
     local sha ref
     while read -r sha ref; do

@@ -4,7 +4,8 @@
 #   - ログ（端末と restore.log。秘密情報は書かない。set -x は使わない）
 #   - 確認項目の結果の記録（OK / WARN / NG / SKIP）
 #   - 状態ファイル（キー<TAB>値。原子的な置き換え、eval を使わない読み込み）
-#   - 独立したプロセスグループでの子プロセスの実行（タイムアウト・メモリ計測・グループ単位の停止）
+#   - 独立したプロセスグループでの子プロセスの実行（タイムアウト・メモリ計測）と、
+#     識別情報（PID・starttime・PGID）を再確認したうえでの停止（scripts/lib/owned_group.py）
 #
 # このファイルは source して使う。読み込んだだけでは何も実行しない。
 # 呼び出し側で次の変数を定義すること:
@@ -12,7 +13,7 @@
 #   RUN_LOG_DIR      呼び出しごとのログディレクトリ（作成前は空でもよい）
 #   MAIN_LOG         restore.log のパス
 #   KILL_GRACE_SEC   SIGTERM から SIGKILL までの猶予（秒）
-#   SELF_PGID        自身のプロセスグループ ID（停止対象から除外する）
+#   TEST_ROOT        テスト用のルート（実環境では空。空でない場合だけテスト用の指定を受け付ける）
 
 # ----------------------------------------------------------------------------
 # ログ
@@ -137,80 +138,116 @@ read_state_value() {
 }
 
 # ----------------------------------------------------------------------------
-# 子プロセスの実行（独立したプロセスグループ）
+# 子プロセスの実行と停止
+#
+# 子プロセスは setsid で独立したセッション・プロセスグループにして起動し、起動直後に
+# PID・starttime（/proc/PID/stat の 22 番目）・PGID・セッション ID を記録する。
+# PGID = セッション ID = PID であることを確認できた場合だけ、そのグループを「自分が起動したもの」とする。
+# 停止は owned_group.py が行い、各プロセスの識別情報を再確認してから pidfd でシグナルを送る。
+# 識別情報を確認できない場合はシグナルを送らず、停止の失敗として報告する（LAST_STOP_FAILED=1）。
+# 既存の Unity・Blender・認証関連のプロセスは別のセッションにあるため、停止の対象にならない。
 # ----------------------------------------------------------------------------
+OWNED_GROUP_HELPER="$(dirname -- "${BASH_SOURCE[0]}")/owned_group.py"
+OWNED_KILL_WAIT_SEC=5
 CHILD_PID=""
-CHILD_PGID=""
+CHILD_START=""            # 起動したプロセスの starttime（クロックティック）
+CHILD_PGID=""             # 確認できたプロセスグループ ID（= CHILD_PID）。確認できなければ空
 LAST_STATUS=0
 LAST_TIMED_OUT=0
+LAST_STOP_FAILED=0        # 直近の run_supervised で、起動したプロセスを停止・確認できなかった
 LAST_DURATION=0
 LAST_PEAK_KIB=0
 LAST_MIN_AVAIL_KIB=0
+STOP_FAILURES=()          # 停止・確認に失敗した内容（サマリー用）
 
-# プロセスグループ ID が停止対象として安全か（自身・init・不正な値には送らない）
-is_safe_pgid() {
-    local pgid="$1"
-    [[ "${pgid}" =~ ^[0-9]+$ ]] || return 1
-    (( pgid > 1 )) || return 1
-    [[ "${pgid}" != "$$" ]] || return 1
-    [[ -z "${SELF_PGID:-}" || "${pgid}" != "${SELF_PGID}" ]] || return 1
+# /proc/PID/stat を読み、PI_STATE・PI_PGID・PI_SID・PI_START に入れる（実際の /proc を読む）。
+# なければ 1 を返す。サブシェルを使わない（set -e・ERR の影響を受けないように条件文の中で呼ぶ）
+PI_STATE=""; PI_PGID=""; PI_SID=""; PI_START=""
+proc_identity() {
+    local stat="" rest
+    local -a f
+    PI_STATE=""; PI_PGID=""; PI_SID=""; PI_START=""
+    if ! read -r stat <"/proc/$1/stat"; then
+        [[ -n "${stat}" ]] || return 1
+    fi 2>/dev/null
+    [[ "${stat}" == *") "* ]] || return 1
+    rest="${stat##*) }"
+    read -r -a f <<<"${rest}"
+    if (( ${#f[@]} <= 19 )); then return 1; fi
+    PI_STATE="${f[0]}"; PI_PGID="${f[2]}"; PI_SID="${f[3]}"; PI_START="${f[19]}"
     return 0
 }
 
-# 指定したプロセスグループに属する、終了していない（ゾンビでない）プロセスを "PID コマンド" 形式で列挙する
-group_members() {
-    ps -e -o pid=,pgid=,stat=,comm= 2>/dev/null \
-        | awk -v g="$1" '$2 == g && $3 !~ /^Z/ {print $1 " " $4}' 2>/dev/null || true
+# 起動したプロセス（CHILD_PID）が、記録した starttime のまま動いているか（ゾンビは終了とみなす）
+child_alive() {
+    [[ -n "${CHILD_PID}" && -n "${CHILD_START}" ]] || return 1
+    proc_identity "${CHILD_PID}" || return 1
+    [[ "${PI_START}" == "${CHILD_START}" && "${PI_STATE}" != Z && "${PI_STATE}" != X ]]
 }
 
-# 自身が起動したプロセスグループだけを停止する。SIGTERM → KILL_GRACE_SEC 秒 → SIGKILL
-stop_group() {
-    local pgid="$1" members waited=0
-    [[ -n "${pgid}" ]] || return 0
-    if ! is_safe_pgid "${pgid}"; then
-        warn "プロセスグループ ID ${pgid} は自身または不正な値のため、シグナルを送りません"
+# プロセスが終了済み（存在しない、またはゾンビ）か
+proc_done() {
+    if proc_identity "$1"; then [[ "${PI_STATE}" == Z || "${PI_STATE}" == X ]]; else return 0; fi
+}
+
+# PGID が PID と等しいプロセス（グループのメンバー）が残っているか。PID・PGID の数値だけで判定する（報告用）
+group_has_processes() {
+    ps -e -o pgid=,stat= 2>/dev/null | awk -v g="$1" '$1 == g && $2 !~ /^Z/ {found = 1} END {exit !found}'
+}
+
+stop_failed() {
+    # $1: 内容
+    LAST_STOP_FAILED=1
+    STOP_FAILURES+=("$1")
+    err "$1"
+}
+
+# 起動した子プロセスとそのプロセスグループを停止する（タイムアウト・中断・終了後の残留）。
+# 識別情報を確認できない場合はシグナルを送らない。
+stop_child() {
+    local pid="${CHILD_PID}" start="${CHILD_START}" pgid="${CHILD_PGID}" rc kind line
+    [[ -n "${pid}" ]] || return 0
+    CHILD_PID=""; CHILD_START=""; CHILD_PGID=""
+
+    if [[ -z "${start}" ]]; then
+        if kill -0 "${pid}" 2>/dev/null || group_has_processes "${pid}"; then
+            stop_failed "起動したプロセス（PID ${pid}）の識別情報（starttime）を記録できなかったため、シグナルを送りません。PID ${pid} とプロセスグループ ${pid} を手動で確認してください"
+        fi
         return 0
     fi
-    members="$(group_members "${pgid}")"
-    [[ -n "${members}" ]] || return 0
-    warn "起動したプロセスグループ ${pgid} を停止します: $(echo "${members}" | tr '\n' ' ')"
-    kill -TERM -- "-${pgid}" 2>/dev/null || true
-    while [[ -n "$(group_members "${pgid}")" ]] && (( waited < KILL_GRACE_SEC * 5 )); do
-        sleep 0.2
-        waited=$((waited + 1))
-    done
-    members="$(group_members "${pgid}")"
-    if [[ -n "${members}" ]]; then
-        warn "SIGTERM から ${KILL_GRACE_SEC} 秒以内に停止しなかったため SIGKILL を送ります: $(echo "${members}" | tr '\n' ' ')"
-        kill -KILL -- "-${pgid}" 2>/dev/null || true
-        waited=0
-        while [[ -n "$(group_members "${pgid}")" ]] && (( waited < 25 )); do
-            sleep 0.2
-            waited=$((waited + 1))
-        done
+    # PGID を起動中に確認できなかった場合も、判定は owned_group.py に任せる
+    # （リーダーの PGID・セッション ID・starttime が一致しなければ、シグナルを送らずに拒否する）
+    [[ -n "${pgid}" ]] || pgid="${pid}"
+
+    local -a extra=()
+    if [[ -n "${TEST_ROOT:-}" ]]; then
+        [[ -z "${CC_MUSE_RESTORE_TEST_PAUSE_BEFORE_SIGNAL:-}" ]] || extra+=(--test-pause-before-signal "${TEST_ROOT}/pause.before_signal")
+        [[ -z "${CC_MUSE_RESTORE_TEST_SUPPRESS_KILL:-}" ]] || extra+=(--test-suppress-kill)
     fi
-    members="$(group_members "${pgid}")"
-    if [[ -n "${members}" ]]; then
-        err "プロセスグループ ${pgid} のプロセスが残っています: $(echo "${members}" | tr '\n' ' ')"
-        return 1
-    fi
-    return 0
+    rc=""
+    while IFS=$'\t' read -r kind line; do
+        case "${kind}" in
+            rc) rc="${line}" ;;
+            none) ;;
+            refused|remaining) err "プロセスの停止: ${line}" ;;
+            *) warn "プロセスの停止: ${line}" ;;
+        esac
+    done < <(python3 -I "${OWNED_GROUP_HELPER}" stop --leader "${pid}" --start "${start}" --pgid "${pgid}" \
+                 --grace "${KILL_GRACE_SEC}" --kill-wait "${OWNED_KILL_WAIT_SEC}" "${extra[@]+"${extra[@]}"}" 8>&- 9>&- 2>&1; printf 'rc\t%s\n' "$?")
+    [[ "${rc}" =~ ^[0-9]+$ ]] || rc=1
+    case "${rc}" in
+        0) ;;
+        3) stop_failed "起動したプロセスグループ ${pgid} の真正性を確認できなかったため、シグナルを送っていません。手動で確認してください" ;;
+        4) stop_failed "起動したプロセスグループ ${pgid} のプロセスが SIGKILL の後も残っています。手動で確認してください" ;;
+        *) stop_failed "起動したプロセスグループ ${pgid} の停止処理に失敗しました（終了コード ${rc}）。手動で確認してください" ;;
+    esac
+    # 停止できた場合だけ終了状態を回収する（残っている・確認できない場合は待たない）
+    if (( rc == 0 )); then reap_if_done "${pid}"; fi
 }
 
-# 実行中の子プロセスとそのプロセスグループを停止する（中断・異常終了時）
-stop_child() {
-    local pid="${CHILD_PID}" pgid="${CHILD_PGID}"
-    [[ -n "${pid}" || -n "${pgid}" ]] || return 0
-    stop_group "${pgid}" || true
-    # グループを確認できなかった場合は、起動した PID だけを停止する
-    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
-        kill -TERM "${pid}" 2>/dev/null || true
-        sleep 1
-        kill -KILL "${pid}" 2>/dev/null || true
-    fi
-    if [[ -n "${pid}" ]]; then wait "${pid}" 2>/dev/null || true; fi
-    CHILD_PID=""
-    CHILD_PGID=""
+# 起動したプロセスが終了済み（ゾンビまたは回収済み）なら終了状態を回収する。動いていれば待たない
+reap_if_done() {
+    if proc_done "$1"; then wait "$1" 2>/dev/null || true; fi
 }
 
 meminfo_kib() {
@@ -238,38 +275,52 @@ tree_rss_kib() {
 
 fmt_mib() { awk -v k="${1:-0}" 'BEGIN { printf "%.0f MiB", k / 1024 }'; }
 
-# コマンドを独立したプロセスグループ（setsid）で実行し、終了またはタイムアウトまで待つ。
-# 終了コードは LAST_STATUS（タイムアウト時は 124、LAST_TIMED_OUT=1）。このスクリプト自体は止めない。
+# コマンドを独立したセッション・プロセスグループ（setsid）で実行し、終了またはタイムアウトまで待つ。
+# 終了コードは LAST_STATUS（タイムアウト時は 124、LAST_TIMED_OUT=1）。停止・確認に失敗した場合は LAST_STOP_FAILED=1。
 # 標準入力は /dev/null、ロック用のファイル記述子（8・9）は引き継がない。
 #   $1: タイムアウト（秒） $2: 標準出力・標準エラーの保存先 $3...: コマンド
 run_supervised() {
     local limit="$1" out_file="$2"; shift 2
-    local start now peak=0 min_avail rss avail tick=0 tries=0 pgid=""
-    start="$(date +%s)"
+    local start_epoch now peak=0 min_avail rss avail tick=0 tries=0
+    start_epoch="$(date +%s)"
     min_avail="$(meminfo_kib MemAvailable)"
     LAST_TIMED_OUT=0
+    LAST_STOP_FAILED=0
 
-    setsid -w "$@" >"${out_file}" 2>&1 </dev/null 8>&- 9>&- &
+    if [[ -n "${TEST_ROOT:-}" && -n "${CC_MUSE_RESTORE_TEST_NO_SETSID:-}" ]]; then
+        "$@" >"${out_file}" 2>&1 </dev/null 8>&- 9>&- &      # テスト用: グループを確認できない状況を作る
+    else
+        setsid -w "$@" >"${out_file}" 2>&1 </dev/null 8>&- 9>&- &
+    fi
     CHILD_PID=$!
-    # setsid によりリーダーの PID がプロセスグループ ID になる。確認できるまではグループ単位のシグナルに使わない
+    CHILD_START=""
     CHILD_PGID=""
-    while (( tries < 50 )); do
-        pgid="$(ps -o pgid= -p "${CHILD_PID}" 2>/dev/null | tr -d ' ' || true)"
-        if [[ "${pgid}" == "${CHILD_PID}" ]] && is_safe_pgid "${pgid}"; then
-            CHILD_PGID="${pgid}"
+    # 起動直後の識別情報を記録する。setsid の実行後に PGID = セッション ID = PID になったことを確認する
+    while (( tries < 100 )); do
+        if ! proc_identity "${CHILD_PID}"; then
+            break   # 既に終了して回収された
+        fi
+        [[ -n "${CHILD_START}" ]] || CHILD_START="${PI_START}"
+        if [[ "${PI_START}" != "${CHILD_START}" ]]; then CHILD_START=""; break; fi
+        if [[ "${PI_PGID}" == "${CHILD_PID}" && "${PI_SID}" == "${CHILD_PID}" ]]; then
+            CHILD_PGID="${CHILD_PID}"
             break
         fi
-        [[ -n "${pgid}" ]] || break   # 既に終了している
+        if [[ "${PI_STATE}" == Z ]]; then break; fi
         sleep 0.05
         tries=$((tries + 1))
     done
-    if [[ -z "${CHILD_PGID}" && -z "${pgid}" ]]; then
-        CHILD_PGID="${CHILD_PID}"     # 即座に終了した場合。残ったプロセスの確認にだけ使う（is_safe_pgid で再確認する）
-    elif [[ -z "${CHILD_PGID}" ]]; then
-        warn "子プロセス（PID ${CHILD_PID}）のプロセスグループを確認できません。停止時はこのプロセスのみを対象にします"
+    if [[ -z "${CHILD_START}" ]] && ! proc_done "${CHILD_PID}"; then
+        LAST_TIMED_OUT=1   # 識別情報を記録できないまま動いている。待たずに stop_child で報告する（シグナルは送らない）
+    fi
+    if [[ -n "${CHILD_START}" && -z "${CHILD_PGID}" ]] && child_alive; then
+        warn "起動したプロセス（PID ${CHILD_PID}）が独立したプロセスグループになっていることを確認できません。停止が必要になった場合は、識別情報を確認できないためシグナルを送りません"
+    fi
+    if [[ -n "${TEST_ROOT:-}" && -n "${CC_MUSE_RESTORE_TEST_CORRUPT_START:-}" && -n "${CHILD_START}" ]]; then
+        CHILD_START=$(( CHILD_START + 100000000 ))   # テスト用: PID の再利用を模擬する（記録と一致しない）
     fi
 
-    while kill -0 "${CHILD_PID}" 2>/dev/null; do
+    while (( LAST_TIMED_OUT == 0 )) && child_alive; do
         if (( tick % 5 == 0 )); then
             rss="$(tree_rss_kib "${CHILD_PID}" "${CHILD_PGID}")" || rss=0
             avail="$(meminfo_kib MemAvailable)" || avail="${min_avail}"
@@ -278,29 +329,33 @@ run_supervised() {
         fi
         tick=$((tick + 1))
         now="$(date +%s)"
-        if (( now - start >= limit )); then
+        if (( now - start_epoch >= limit )); then
             LAST_TIMED_OUT=1
-            warn "タイムアウト（${limit} 秒）のため、起動したプロセスグループを停止します"
+            warn "タイムアウト（${limit} 秒）のため、起動したプロセスを停止します"
             break
         fi
         sleep 0.2
     done
-
+    # 記録した starttime と一致しなくなった（PID の再利用を含む）がプロセスは存在する場合も、
+    # 終了を待たずに stop_child で確認する（シグナルは識別情報が一致した場合だけ送られる）
+    if (( LAST_TIMED_OUT == 0 )) && [[ -n "${CHILD_START}" ]] && ! proc_done "${CHILD_PID}" && ! child_alive; then
+        LAST_TIMED_OUT=1
+        warn "起動したプロセス（PID ${CHILD_PID}）の識別情報が記録と一致しません"
+    fi
     if (( LAST_TIMED_OUT == 1 )); then
         stop_child
         LAST_STATUS=124
     else
         LAST_STATUS=0
         wait "${CHILD_PID}" || LAST_STATUS=$?
-        CHILD_PID=""
-        # リーダーの終了後も同じグループに残ったプロセスは停止する（次の処理と並行させない）
-        if [[ -n "${CHILD_PGID}" && -n "$(group_members "${CHILD_PGID}")" ]]; then
-            warn "コマンドの終了後もプロセスが残っています。停止します"
-            stop_group "${CHILD_PGID}" || true
+        # リーダーの終了後も同じグループに残ったプロセスがあれば停止する（次の処理と並行させない）
+        if group_has_processes "${CHILD_PID}"; then
+            warn "コマンドの終了後もプロセスが残っています。識別情報を確認して停止します"
+            stop_child
         fi
-        CHILD_PGID=""
+        CHILD_PID=""; CHILD_START=""; CHILD_PGID=""
     fi
-    LAST_DURATION=$(( $(date +%s) - start ))
+    LAST_DURATION=$(( $(date +%s) - start_epoch ))
     LAST_PEAK_KIB="${peak}"
     LAST_MIN_AVAIL_KIB="${min_avail}"
 }

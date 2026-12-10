@@ -267,7 +267,8 @@ machine-id の変化だけでライセンス無効と断定せず、Unity Editor
 | `--skip-unity` | 他に NG がなければ 0。ライセンスは状態ファイル・履歴に `unchecked` と記録する |
 | 実行中のプロセスの再確認 | ライセンス確認用プロジェクトの用意の後、Editor 起動の直前に 5.3 を再実行する（検出したら 73） |
 | Unity CLI | 見つからない場合も WARN（確認・判定には不要で、復旧にだけ必要なため） |
-| `unity-run` の内容 | シバン・空行・コメントを除いた内容が既知の 1 行と完全に一致すること |
+| `unity-run` の内容 | シバン・空行・コメントを除いた内容が既知の 1 行と完全に一致すること。不一致の場合は 71 とし、内容はログ・状態ファイル・画面に出力しない（秘密情報を含む可能性があるため。手動での確認を案内する） |
+| 起動したプロセスの停止 | 5.4 の「プロセスグループに TERM → KILL」を具体化した。起動直後に PID・starttime・PGID・セッション ID を記録し、`scripts/lib/owned_group.py` が各プロセスの識別情報（PGID・セッション ID が起動した PID と一致、starttime が起動時以降）を再確認してから pidfd で 1 件ずつ送る。SIGTERM の後に終了を確認し、残った場合だけ SIGKILL。真正性を確認できない場合（PID の再利用、PGID の不一致、グループ内の想定外のプロセス）はシグナルを送らない。停止・確認に失敗した場合、ライセンス確認では判定不能（75）、それ以外では 71 とする |
 | タイムアウト中の判定 | タイムアウトした場合は、ログにライセンスエラーがあっても判定不能（75）とし、その旨をサマリーに記録する |
 | 中断時の状態 | ライセンス確認の途中で中断した場合は `license` を `interrupted` と記録する |
 | ロックの対象 | `run_pipeline.sh` のロックファイル（`logs/cc-muse/pipeline/.run_pipeline.lock`）がなければ作成する（ログ領域内） |
@@ -863,6 +864,7 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 | `scripts/lib/common.sh` | ログ、ロック、状態ファイルの読み書き（原子的な置き換え）、タイムアウト付き実行 |
 | `scripts/lib/process_check.sh` | 実行中のプロセスの判定（`run_pipeline.sh` から移す。STEP 9-3b-1 では複製として作成し、`run_pipeline.sh` は未変更） |
 | `scripts/lib/license_probe.sh` | ライセンス確認用プロジェクトの用意と、Unity Editor の起動・判定（5.4。STEP 9-3b-1 で追加） |
+| `scripts/lib/owned_group.py` | 自身が起動したプロセスグループの停止（識別情報の再確認と pidfd。STEP 9-3b-1 で追加。`python3 -I`、標準ライブラリのみ） |
 | `scripts/lib/license_supervisor.py` | セッション監視プロセス（8.3）。`python3 -I` で実行し、標準ライブラリだけを使う（`os.pidfd_open`、`signal.pidfd_send_signal`、`ctypes` による `prctl`）。新たなパッケージは追加しない |
 | `scripts/lib/owned_process.sh` | スクリプト側での識別情報の再確認と停止（8.5。監視プロセスが消失した場合用）。pidfd の操作は短い `python3 -I -c` で行う |
 

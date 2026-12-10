@@ -893,7 +893,7 @@ scripts/restore_environment.sh --check-only
 | # | 処理 | 内容 |
 | --- | --- | --- |
 | 1 | 前提確認 | 必要コマンド、ログ・状態ディレクトリ（0700）、多重起動の防止（`/home/hatch/workspace/state/cc-muse/.restore.lock`）、`run_pipeline.sh` のロックの取得（実行中なら停止） |
-| 2 | 実行環境 | OS（Ubuntu 24.04）、x86_64、machine-id（履歴と比較。**ライセンスの判定には使わない**）、boot_id、実行ユーザー、`/home/hatch`、ディスク、Blender 4.5.17（`--version`）、Unity Editor・WebGL Build Support、Unity CLI 1.3.0、`unity-run` の内容（表示のみ。変更しない）、メモリ、キーリング関連パッケージ、apt のロック（読み取りのみ） |
+| 2 | 実行環境 | OS（Ubuntu 24.04）、x86_64、machine-id（履歴と比較。**ライセンスの判定には使わない**）、boot_id、実行ユーザー、`/home/hatch`、ディスク、Blender 4.5.17（`--version`）、Unity Editor・WebGL Build Support、Unity CLI 1.3.0、`unity-run` の内容（期待値との一致だけを確認。不一致でも内容は出力せず、変更もしない）、メモリ、キーリング関連パッケージ、apt のロック（読み取りのみ） |
 | 3 | Git・SSH・GitHub | リポジトリ（main・クリーン）、`~/.ssh/config`・秘密鍵のモード（内容は読まない）・known_hosts、Git の global 設定の読み込み元（値は `user.*` 以外表示しない）、`core.sshCommand` の有無、`git ls-remote`（読み取りのみ、60 秒） |
 | 4 | 実行中のプロセス | `run_pipeline.sh` と同じ規則（「実行中のプロセスの確認」）。Blender・Unity Editor・判別できないプロセスがあれば停止（終了させない）。認証ブローカー・Licensing Client は許可 |
 | 5 | ライセンス確認 | 固定パス `/home/hatch/workspace/tests/cc-muse/license-probe` の最小プロジェクトで、`unity-run -batchmode -nographics -quit -projectPath … -logFile …` を起動（最大 600 秒）。起動の直前にプロセスを再確認する |
@@ -912,10 +912,22 @@ scripts/restore_environment.sh --check-only
 | --- | --- | --- |
 | 有効 | Unity の終了コードが 0、ログがあり、ライセンスエラーの記録がない | 0 |
 | 無効 | 終了コード 198、またはログにライセンスエラー（`run_pipeline.sh` と同じパターン） | 74 |
-| 判定不能 | タイムアウト（600 秒）、198 以外の失敗、ログが作成されない | 75 |
+| 判定不能 | タイムアウト（600 秒）、198 以外の失敗、ログが作成されない、**起動したプロセスを停止・確認できなかった**（終了コードにかかわらず） | 75 |
 
-machine-id の変化だけでは無効と判定しない（変化はサマリーに表示する）。タイムアウト・中断時は、ライセンス確認で起動したプロセスグループだけを
-SIGTERM → 15 秒 → SIGKILL で停止する。既存の Unity・Blender・認証ブローカーなどのプロセスにはシグナルを送らない。
+machine-id の変化だけでは無効と判定しない（変化はサマリーに表示する）。
+
+### 起動したプロセスの停止
+
+タイムアウト・中断時と、終了後にプロセスが残った場合は、このスクリプトが起動したプロセスグループだけを停止する（`scripts/lib/owned_group.py`）。
+既存の Unity・Blender・認証ブローカーなど、別のセッションにあるプロセスにはシグナルを送らない。
+
+- 起動直後に PID・starttime（`/proc/PID/stat`）を記録し、`setsid` により PGID = セッション ID = PID になったことを確認する
+- 停止の対象は、PGID とセッション ID が記録した PID と一致し、starttime が起動時以降で、ゾンビでないプロセスだけ。グループ単位（`kill -- -PGID`）では送らず、1 件ずつ送る
+- シグナルは pidfd で送る（pidfd を開いた後に識別情報を読み直し、一致した場合だけ）。PID が再利用されても別のプロセスには届かない。pidfd を使えない場合は送信の直前に識別情報を読み直す
+- SIGTERM の後に終了を確認し（最大 15 秒、新たに現れたメンバーにも SIGTERM）、残った場合に限って SIGKILL を送る（終了の確認は最大 5 秒）
+- 次の場合はシグナルを一切送らず、停止の失敗として報告する（サマリー・状態ファイルの `process_stop_failures`）: 起動したプロセスの PID が記録した starttime・PGID・セッション ID と一致しない（PID の再利用）、
+  PGID が起動したプロセスの PID と一致しない、グループに条件を満たさないプロセスがある、starttime を記録できなかった。SIGKILL の後も残った場合も失敗とする
+- ライセンス確認で停止に失敗した場合は判定不能（75）とする。Blender・Unity CLI・`git ls-remote` で失敗した場合は環境確認の NG（71）とし、ライセンス確認を行わない。残ったプロセスは手動で確認する
 
 ### 終了コード
 
@@ -948,6 +960,7 @@ scripts/tests/test_restore_environment.sh
 ```
 
 テスト用の一時ディレクトリに偽の `/home/hatch`・`/proc`・`/etc` を作り、`setpriv`（`unity-run` が呼ぶ）・`ssh`・`ssh-keygen` をスタブに置き換えて実行する。
+停止処理（`owned_group.py`）は実際のプロセスで、PID の再利用・グループ内の想定外のプロセス・PGID を確認できない場合にシグナルを送らないことも確認する。
 実際の Unity・GitHub・`/home/hatch` には触れない（`/home/hatch/tools` がある環境では実行を拒否する）。スクリプトは、目印ファイルを置いたテスト用のルートを
 環境変数 `CC_MUSE_RESTORE_TEST_ROOT` で指定した場合だけ読み取り先を置き換える（実環境では指定しない）。
 

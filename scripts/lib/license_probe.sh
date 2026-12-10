@@ -130,7 +130,12 @@ run_license_probe() {
         pattern_found=1
     fi
 
-    if (( LAST_TIMED_OUT == 1 )); then
+    if (( LAST_STOP_FAILED == 1 )); then
+        # 起動した Unity を停止できなかった・停止の対象を確認できなかった場合は、終了コード・ログにかかわらず判定不能とする
+        PROBE_EXIT_CODE="$( (( LAST_TIMED_OUT == 1 )) && echo timeout || echo "${LAST_STATUS}")"
+        LICENSE_RESULT=undeterminable
+        LICENSE_DETAIL="ライセンス確認で起動した Unity のプロセスを停止できなかった、または停止の対象を確認できなかったため判定不能とします（手動で確認してください）"
+    elif (( LAST_TIMED_OUT == 1 )); then
         PROBE_EXIT_CODE=timeout
         LICENSE_RESULT=undeterminable
         LICENSE_DETAIL="Unity Editor が ${PROBE_TIMEOUT_SEC} 秒以内に終了しませんでした（起動したプロセスグループを停止しました）"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2015,SC2317,SC2119,SC2120,SC2012,SC2013  # テスト用の簡潔な書き方を許容する
+# shellcheck disable=SC2015,SC2317,SC2119,SC2120,SC2012,SC2013,SC2016  # テスト用の簡潔な書き方を許容する
 # restore_environment.sh のスタブテスト（Claude Code on the web などの開発環境用。Muse では実行しない）。
 #
 # 実環境の /home/hatch・/proc・Unity・GitHub には触れない。テスト用のルート（一時ディレクトリ）に
@@ -35,7 +35,7 @@ ng() { FAIL=$((FAIL + 1)); CASE_FAIL=1; printf '  NG   %s\n' "$*"; }
 
 cleanup_all() {
     local p
-    for p in "${BG_PIDS[@]+"${BG_PIDS[@]}"}"; do kill -KILL "${p}" 2>/dev/null; done
+    for p in "${BG_PIDS[@]+"${BG_PIDS[@]}"}" $(cat "${WORK}/bg.pids" 2>/dev/null); do kill -KILL "${p}" 2>/dev/null; done
     rm -rf "${WORK}"
 }
 [[ -n "${KEEP_WORK:-}" ]] || trap cleanup_all EXIT
@@ -136,7 +136,8 @@ add_proc() {
 # 実際に動いている無関係のプロセス（既存の Unity・ブローカーの代わり。終了させられないことを確認する）
 start_bg() {
     setsid sleep 1000 </dev/null >/dev/null 2>&1 &
-    BG_PIDS+=("$!")
+    # $( ) の中で呼ばれるため、配列ではなくファイルに記録する（終了時に停止する）
+    echo "$!" >>"${WORK}/bg.pids"
     echo "$!"
 }
 
@@ -218,7 +219,9 @@ begin() {
     CASE_FAIL=0
     echo "== ${CASE}"
     unset FAKE_UNITY_MODE FAKE_SSH_MODE CC_MUSE_RESTORE_TEST_PROBE_TIMEOUT CC_MUSE_RESTORE_TEST_KILL_GRACE \
-          CC_MUSE_RESTORE_TEST_GIT_TIMEOUT CC_MUSE_RESTORE_TEST_PAUSE_AT CC_MUSE_RESTORE_TEST_FAIL_AT
+          CC_MUSE_RESTORE_TEST_GIT_TIMEOUT CC_MUSE_RESTORE_TEST_PAUSE_AT CC_MUSE_RESTORE_TEST_FAIL_AT \
+          CC_MUSE_RESTORE_TEST_NO_SETSID CC_MUSE_RESTORE_TEST_CORRUPT_START CC_MUSE_RESTORE_TEST_SUPPRESS_KILL \
+          CC_MUSE_RESTORE_TEST_PAUSE_BEFORE_SIGNAL
     make_root
 }
 
@@ -411,6 +414,202 @@ if want probe_timeout; then
     run
     check_rc 0
     out_has "コマンドの終了後もプロセスが残っています"
+    end_case
+fi
+
+# 起動したプロセスのうち、まだ動いているものがあることを確認してから片付ける（シグナルを送らなかったことの確認）
+expect_unity_alive_then_cleanup() {
+    local p alive=0
+    for p in $(cat "${ROOT}/unity.pids" 2>/dev/null); do
+        if ps -o stat= -p "${p}" 2>/dev/null | grep -qv '^Z'; then alive=$((alive + 1)); fi
+    done
+    (( alive > 0 )) && ok "probe processes were not signalled (${alive} alive)" || ng "probe processes were signalled"
+    for p in $(cat "${ROOT}/unity.pids" 2>/dev/null); do kill -KILL "${p}" 2>/dev/null; done
+    : >"${ROOT}/unity.pids"
+}
+
+if want stop; then
+    begin stop_term_vanishes
+    export FAKE_UNITY_MODE=timeout CC_MUSE_RESTORE_TEST_PROBE_TIMEOUT=2
+    run
+    check_rc 75
+    out_has "SIGTERM で終了しました"
+    out_lacks "SIGKILL を送ります"
+    check_state process_stop_failures 0
+    check_state unity_exit_code timeout
+    end_case
+
+    begin stop_vanishes_before_signal
+    export FAKE_UNITY_MODE=timeout CC_MUSE_RESTORE_TEST_PROBE_TIMEOUT=2 CC_MUSE_RESTORE_TEST_PAUSE_BEFORE_SIGNAL=1
+    run_bg
+    if wait_file "${ROOT}/pause.before_signal"; then
+        for p in $(cat "${ROOT}/unity.pids"); do kill -KILL "${p}" 2>/dev/null; done
+        sleep 0.3
+        rm -f "${ROOT}/pause.before_signal"
+    else
+        ng "pause not reached"
+    fi
+    wait "${BG}"; RC=$?
+    check_rc 75
+    out_has "シグナルを送る前に終了しました"
+    out_lacks "SIGTERM を送りました"
+    check_state process_stop_failures 0
+    end_case
+
+    begin stop_pid_reuse
+    export FAKE_UNITY_MODE=timeout CC_MUSE_RESTORE_TEST_CORRUPT_START=1
+    run
+    check_rc 75
+    out_has "PID が再利用された可能性"
+    out_has "シグナルは送っていません"
+    check_state license undeterminable
+    check_state process_stop_failures 1
+    summary_has "停止・確認できなかったプロセス"
+    expect_unity_alive_then_cleanup
+    end_case
+
+    begin stop_pgid_unverified
+    export FAKE_UNITY_MODE=timeout CC_MUSE_RESTORE_TEST_NO_SETSID=1 CC_MUSE_RESTORE_TEST_PROBE_TIMEOUT=7
+    run
+    check_rc 75
+    out_has "独立したプロセスグループになっていることを確認できません"
+    out_has "シグナルは送っていません"
+    check_state license undeterminable
+    check_state process_stop_failures 1
+    expect_unity_alive_then_cleanup
+    end_case
+
+    begin stop_needs_sigkill
+    export FAKE_UNITY_MODE=timeout_ignore_term CC_MUSE_RESTORE_TEST_PROBE_TIMEOUT=2 CC_MUSE_RESTORE_TEST_KILL_GRACE=2
+    run
+    check_rc 75
+    out_has "SIGKILL を送ります"
+    out_has "SIGKILL で終了しました"
+    check_state process_stop_failures 0
+    check_state license undeterminable
+    end_case
+
+    begin stop_remains_after_sigkill
+    export FAKE_UNITY_MODE=timeout_ignore_term CC_MUSE_RESTORE_TEST_PROBE_TIMEOUT=2 CC_MUSE_RESTORE_TEST_KILL_GRACE=1 CC_MUSE_RESTORE_TEST_SUPPRESS_KILL=1
+    run
+    check_rc 75
+    out_has "SIGKILL の後も終了していません"
+    check_state license undeterminable
+    check_state process_stop_failures 1
+    summary_has "停止できなかった、または停止の対象を確認できなかったため判定不能"
+    expect_unity_alive_then_cleanup
+    end_case
+
+    begin stop_failure_overrides_exit_code
+    # Unity が 0 で終了しても、残ったプロセスを停止できなければ「有効」とはしない
+    export FAKE_UNITY_MODE=leftover CC_MUSE_RESTORE_TEST_SUPPRESS_KILL=1 CC_MUSE_RESTORE_TEST_KILL_GRACE=1
+    # leftover の子は SIGTERM で終了するため、SIGTERM を無視する子にする
+    cat >"${CASE_DIR}/setpriv" <<'EOF'
+#!/bin/bash
+root="${CC_MUSE_RESTORE_TEST_ROOT}"
+echo "$$" >>"${root}/unity.pids"
+for (( i = 1; i <= $#; i++ )); do [[ "${!i}" == -logFile ]] && { j=$((i + 1)); echo "Fake Unity ok" >"${!j}"; }; done
+(trap '' TERM; exec sleep 300) & echo "$!" >>"${root}/unity.pids"
+exit 0
+EOF
+    chmod +x "${CASE_DIR}/setpriv"
+    env CC_MUSE_RESTORE_TEST_ROOT="${ROOT}" PATH="${CASE_DIR}:${STUB}:${PATH}" timeout 180 "${TARGET}" \
+        >"${CASE_DIR}/stdout.txt" 2>"${CASE_DIR}/stderr.txt"; RC=$?
+    check_rc 75
+    check_state unity_exit_code 0
+    check_state license undeterminable
+    expect_unity_alive_then_cleanup
+    end_case
+fi
+
+# ----------------------------------------------------------------------------
+# owned_group.py の単体テスト（実際のプロセスで、真正性を確認できない場合にシグナルを送らないこと）
+# ----------------------------------------------------------------------------
+HELPER="$(cd "${SCRIPT_DIR}/.." && pwd)/lib/owned_group.py"
+stat_start() { awk '{ sub(/.*\) /, ""); split($0, f, " "); print f[20] }' "/proc/$1/stat"; }
+helper() { python3 -I "${HELPER}" stop "$@" --grace 2 --kill-wait 2 >"${CASE_DIR}/helper.txt" 2>&1; HRC=$?; }
+helper_has() { grep -qF -- "$1" "${CASE_DIR}/helper.txt" && ok "helper: $1" || ng "helper lacks: $1 ($(cat "${CASE_DIR}/helper.txt"))"; }
+alive() { ps -o stat= -p "$1" 2>/dev/null | grep -qv '^Z'; }
+
+if want helper; then
+    begin helper_unexpected_member
+    # リーダーが終了し、子だけがグループに残った状態を作る
+    setsid bash -c 'sleep 300 </dev/null >/dev/null 2>&1 & echo $! >"$1"; exit 0' _ "${CASE_DIR}/child.pid" &
+    LEADER=$!
+    wait "${LEADER}"
+    CHILD="$(cat "${CASE_DIR}/child.pid")"; BG_PIDS+=("${CHILD}")
+    CSTART="$(stat_start "${CHILD}")"
+    # 記録した starttime より前から存在するメンバー → 想定外のプロセスとして拒否
+    helper --leader "${LEADER}" --start $((CSTART + 1000)) --pgid "${LEADER}"
+    [[ "${HRC}" == 3 ]] && ok "refused (exit 3)" || ng "helper exit ${HRC}"
+    helper_has "起動したものと確認できないプロセス"
+    alive "${CHILD}" && ok "unexpected member not signalled" || ng "unexpected member was signalled"
+    # 対照: 正しい starttime なら停止できる
+    helper --leader "${LEADER}" --start "${CSTART}" --pgid "${LEADER}"
+    [[ "${HRC}" == 0 ]] && ok "stopped with correct identity" || ng "helper exit ${HRC}"
+    sleep 0.2; alive "${CHILD}" && ng "member still alive" || ok "member stopped"
+    end_case
+
+    begin helper_pid_reuse
+    # 無関係のプロセス（別のセッションのリーダー）を、記録と異なる starttime で指定する
+    OTHER="$(start_bg)"
+    sleep 0.2
+    OSTART="$(stat_start "${OTHER}")"
+    helper --leader "${OTHER}" --start $((OSTART - 1)) --pgid "${OTHER}"
+    [[ "${HRC}" == 3 ]] && ok "refused (exit 3)" || ng "helper exit ${HRC}"
+    helper_has "PID が再利用された可能性"
+    alive "${OTHER}" && ok "reused PID not signalled" || ng "reused PID was signalled"
+    end_case
+
+    begin helper_pgid_mismatch
+    OTHER="$(start_bg)"
+    sleep 0.2
+    OSTART="$(stat_start "${OTHER}")"
+    helper --leader "${OTHER}" --start "${OSTART}" --pgid 1
+    [[ "${HRC}" == 3 ]] && ok "pgid != leader refused" || ng "helper exit ${HRC}"
+    helper --leader "$$" --start "$(stat_start $$)" --pgid "$$"
+    [[ "${HRC}" == 3 ]] && ok "caller group refused" || ng "helper exit ${HRC}"
+    alive "${OTHER}" && ok "process not signalled" || ng "process was signalled"
+    alive $$ && ok "test harness alive" || ng "harness"
+    end_case
+
+    begin helper_no_pidfd_fallback
+    setsid bash -c 'trap "" TERM; (trap "" TERM; exec sleep 300) & echo $! >"$1"; exec sleep 300' _ "${CASE_DIR}/child.pid" &
+    LEADER=$!; BG_PIDS+=("${LEADER}")
+    sleep 0.3
+    CHILD="$(cat "${CASE_DIR}/child.pid")"; BG_PIDS+=("${CHILD}")
+    python3 -I "${HELPER}" stop --leader "${LEADER}" --start "$(stat_start "${LEADER}")" --pgid "${LEADER}" \
+        --grace 1 --kill-wait 2 --test-no-pidfd >"${CASE_DIR}/helper.txt" 2>&1; HRC=$?
+    [[ "${HRC}" == 0 ]] && ok "stopped without pidfd" || ng "helper exit ${HRC}"
+    helper_has "pidfd を使えないため"
+    helper_has "SIGKILL で終了しました"
+    { wait "${LEADER}"; } 2>/dev/null
+    alive "${CHILD}" && ng "child alive" || ok "child stopped"
+    end_case
+
+    begin helper_bad_args
+    python3 -I "${HELPER}" stop --leader x >/dev/null 2>&1; HRC=$?
+    [[ "${HRC}" == 2 ]] && ok "usage error exit 2" || ng "helper exit ${HRC}"
+    end_case
+fi
+
+if want unity_run_secret; then
+    begin unity_run_secret
+    SECRET="SECRET-TOKEN-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+    printf '#!/bin/bash\nexport UNITY_AUTH_TOKEN=%s\nexec setpriv --reuid 0 --regid 65534 --clear-groups /home/hatch/bin/unity "$@"\n' "${SECRET}" >"${H}/bin/unity-run"
+    chmod +x "${H}/bin/unity-run"
+    cp "${H}/bin/unity-run" "${CASE_DIR}/unity-run.before"
+    run
+    check_rc 71
+    check_state check.unity_run NG
+    out_has "手動で確認してください"
+    if grep -rqF -- "${SECRET}" "${CASE_DIR}/stdout.txt" "${CASE_DIR}/stderr.txt" "$(run_dir)" "${STATE}" 2>/dev/null; then
+        ng "unity-run content leaked"
+    else
+        ok "unity-run content not in output/logs/state"
+    fi
+    cmp -s "${H}/bin/unity-run" "${CASE_DIR}/unity-run.before" && ok "unity-run not modified" || ng "unity-run modified"
+    unity_invoked && ng "unity invoked" || ok "unity not invoked"
     end_case
 fi
 
