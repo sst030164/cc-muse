@@ -2047,8 +2047,10 @@ t_run_interrupt() {
     ( echo yes; sleep 20 ) | python3 -I -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
         env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" bash "${SCRIPT}" run >"${OUT}" 2>&1 &
     local job=$!
-    local i; for (( i = 0; i < 200; i++ )); do [[ "$(state_val phase 2>/dev/null)" == login_started ]] && break; sleep 0.1; done
+    # login_started は依頼の前に記録されるため、URL の表示（login_url_at の記録）を待ってから中断する
+    local i; for (( i = 0; i < 200; i++ )); do [[ -n "$(state_val login_url_at 2>/dev/null)" ]] && break; sleep 0.1; done
     local cli; cli="$(cli_pid_of auth-login)"
+    [[ -n "${cli}" ]] && ok "CLI started before the interrupt" || ng "CLI not started"
     kill -INT "${job}"; wait "${job}"; RC=$?
     expect_rc 130; expect_phase aborted; expect_no_iso; expect_no_daemons
     expect_dead "${cli}" "CLI stopped by run cleanup"
