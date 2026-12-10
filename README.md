@@ -923,7 +923,10 @@ machine-id の変化だけでは無効と判定しない（変化はサマリー
 
 - 起動直後に PID・starttime（`/proc/PID/stat`）を記録し、`setsid` により PGID = セッション ID = PID になったことを確認する
 - 停止の対象は、PGID とセッション ID が記録した PID と一致し、starttime が起動時以降で、ゾンビでないプロセスだけ。グループ単位（`kill -- -PGID`）では送らず、1 件ずつ送る
-- シグナルは pidfd で送る（pidfd を開いた後に識別情報を読み直し、一致した場合だけ）。PID が再利用されても別のプロセスには届かない。pidfd を使えない場合は送信の直前に識別情報を読み直す
+- **pidfd は必須とする**（Muse では M0 で `pidfd_open`・`pidfd_send_signal` が使えることを確認済み）。シグナルは pidfd でだけ送り、`os.kill`・`kill` へのフォールバックは行わない。
+  pidfd を開いた後と、SIGTERM・SIGKILL それぞれの送信の直前に、セッション ID・PGID・starttime が引き続き一致することを確認する
+- pidfd API がない、`pidfd_open` が権限エラーなどで失敗した、識別情報（`/proc/PID/stat`）を読み取れない、送信の前に PGID・セッション ID が変わった、の場合はそのプロセスにシグナルを送らず、
+  **停止の失敗**とする。既に終了していた場合（存在しない、ゾンビ、pidfd が終了を示す、starttime が異なる）は失敗ではなく「終了済み」として区別する
 - SIGTERM の後に終了を確認し（最大 15 秒、新たに現れたメンバーにも SIGTERM）、残った場合に限って SIGKILL を送る（終了の確認は最大 5 秒）
 - 次の場合はシグナルを一切送らず、停止の失敗として報告する（サマリー・状態ファイルの `process_stop_failures`）: 起動したプロセスの PID が記録した starttime・PGID・セッション ID と一致しない（PID の再利用）、
   PGID が起動したプロセスの PID と一致しない、グループに条件を満たさないプロセスがある、starttime を記録できなかった。SIGKILL の後も残った場合も失敗とする

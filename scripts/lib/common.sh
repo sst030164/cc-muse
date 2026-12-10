@@ -143,7 +143,8 @@ read_state_value() {
 # 子プロセスは setsid で独立したセッション・プロセスグループにして起動し、起動直後に
 # PID・starttime（/proc/PID/stat の 22 番目）・PGID・セッション ID を記録する。
 # PGID = セッション ID = PID であることを確認できた場合だけ、そのグループを「自分が起動したもの」とする。
-# 停止は owned_group.py が行い、各プロセスの識別情報を再確認してから pidfd でシグナルを送る。
+# 停止は owned_group.py が行い、各プロセスの識別情報を再確認してから pidfd でシグナルを送る（pidfd は必須。
+# pidfd を使えない場合はシグナルを送らず、停止の失敗とする）。
 # 識別情報を確認できない場合はシグナルを送らず、停止の失敗として報告する（LAST_STOP_FAILED=1）。
 # 既存の Unity・Blender・認証関連のプロセスは別のセッションにあるため、停止の対象にならない。
 # ----------------------------------------------------------------------------
@@ -223,13 +224,15 @@ stop_child() {
     if [[ -n "${TEST_ROOT:-}" ]]; then
         [[ -z "${CC_MUSE_RESTORE_TEST_PAUSE_BEFORE_SIGNAL:-}" ]] || extra+=(--test-pause-before-signal "${TEST_ROOT}/pause.before_signal")
         [[ -z "${CC_MUSE_RESTORE_TEST_SUPPRESS_KILL:-}" ]] || extra+=(--test-suppress-kill)
+        [[ -z "${CC_MUSE_RESTORE_TEST_NO_PIDFD:-}" ]] || extra+=(--test-no-pidfd)
+        [[ -z "${CC_MUSE_RESTORE_TEST_PIDFD_OPEN_ERROR:-}" ]] || extra+=(--test-pidfd-open-error)
     fi
     rc=""
     while IFS=$'\t' read -r kind line; do
         case "${kind}" in
             rc) rc="${line}" ;;
             none) ;;
-            refused|remaining) err "プロセスの停止: ${line}" ;;
+            refused|remaining|unidentifiable|failed) err "プロセスの停止: ${line}" ;;
             *) warn "プロセスの停止: ${line}" ;;
         esac
     done < <(python3 -I "${OWNED_GROUP_HELPER}" stop --leader "${pid}" --start "${start}" --pgid "${pgid}" \
@@ -239,6 +242,7 @@ stop_child() {
         0) ;;
         3) stop_failed "起動したプロセスグループ ${pgid} の真正性を確認できなかったため、シグナルを送っていません。手動で確認してください" ;;
         4) stop_failed "起動したプロセスグループ ${pgid} のプロセスが SIGKILL の後も残っています。手動で確認してください" ;;
+        5) stop_failed "起動したプロセスグループ ${pgid} に、識別・停止できないプロセスがあります（pidfd を使えない、識別情報を読み取れない など）。そのプロセスにはシグナルを送っていません。手動で確認してください" ;;
         *) stop_failed "起動したプロセスグループ ${pgid} の停止処理に失敗しました（終了コード ${rc}）。手動で確認してください" ;;
     esac
     # 停止できた場合だけ終了状態を回収する（残っている・確認できない場合は待たない）

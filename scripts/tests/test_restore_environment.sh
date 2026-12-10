@@ -221,7 +221,7 @@ begin() {
     unset FAKE_UNITY_MODE FAKE_SSH_MODE CC_MUSE_RESTORE_TEST_PROBE_TIMEOUT CC_MUSE_RESTORE_TEST_KILL_GRACE \
           CC_MUSE_RESTORE_TEST_GIT_TIMEOUT CC_MUSE_RESTORE_TEST_PAUSE_AT CC_MUSE_RESTORE_TEST_FAIL_AT \
           CC_MUSE_RESTORE_TEST_NO_SETSID CC_MUSE_RESTORE_TEST_CORRUPT_START CC_MUSE_RESTORE_TEST_SUPPRESS_KILL \
-          CC_MUSE_RESTORE_TEST_PAUSE_BEFORE_SIGNAL
+          CC_MUSE_RESTORE_TEST_PAUSE_BEFORE_SIGNAL CC_MUSE_RESTORE_TEST_NO_PIDFD CC_MUSE_RESTORE_TEST_PIDFD_OPEN_ERROR
     make_root
 }
 
@@ -428,12 +428,31 @@ expect_unity_alive_then_cleanup() {
     : >"${ROOT}/unity.pids"
 }
 
+# 指定したファイルに記録したプロセスが動いていることを確認してから片付ける
+expect_alive_then_cleanup() {
+    local file="$1" p alive=0
+    for p in $(cat "${file}" 2>/dev/null); do
+        if ps -o stat= -p "${p}" 2>/dev/null | grep -qv '^Z'; then alive=$((alive + 1)); fi
+    done
+    (( alive > 0 )) && ok "processes were not signalled (${alive} alive)" || ng "processes were signalled"
+    for p in $(cat "${file}" 2>/dev/null); do kill -KILL "${p}" 2>/dev/null; done
+    : >"${file}"
+}
+
+# Blender・Unity CLI のスタブを、終了後もプロセスを残すものにする（残ったプロセスの停止を確認する）
+leave_child_stub() {
+    # $1: スタブのパス $2: 出力する行
+    printf '#!/bin/bash\necho "%s"\nsleep 300 </dev/null >/dev/null 2>&1 &\necho "$!" >>"${CC_MUSE_RESTORE_TEST_ROOT}/unity.pids"\nexit 0\n' "$2" >"$1"
+    chmod +x "$1"
+}
+
 if want stop; then
     begin stop_term_vanishes
     export FAKE_UNITY_MODE=timeout CC_MUSE_RESTORE_TEST_PROBE_TIMEOUT=2
     run
     check_rc 75
-    out_has "SIGTERM で終了しました"
+    out_has "SIGTERM を送りました"
+    out_has "起動したプロセスは終了しました"
     out_lacks "SIGKILL を送ります"
     check_state process_stop_failures 0
     check_state unity_exit_code timeout
@@ -484,7 +503,8 @@ if want stop; then
     run
     check_rc 75
     out_has "SIGKILL を送ります"
-    out_has "SIGKILL で終了しました"
+    out_has "SIGKILL を送りました"
+    out_has "起動したプロセスは終了しました"
     check_state process_stop_failures 0
     check_state license undeterminable
     end_case
@@ -498,6 +518,58 @@ if want stop; then
     check_state process_stop_failures 1
     summary_has "停止できなかった、または停止の対象を確認できなかったため判定不能"
     expect_unity_alive_then_cleanup
+    end_case
+
+    begin stop_no_pidfd_probe
+    export FAKE_UNITY_MODE=timeout CC_MUSE_RESTORE_TEST_PROBE_TIMEOUT=2 CC_MUSE_RESTORE_TEST_NO_PIDFD=1
+    run
+    check_rc 75
+    out_has "pidfd API"
+    out_lacks "を送りました"
+    check_state license undeterminable
+    check_state process_stop_failures 1
+    expect_unity_alive_then_cleanup
+    end_case
+
+    begin stop_pidfd_open_error_probe
+    export FAKE_UNITY_MODE=timeout CC_MUSE_RESTORE_TEST_PROBE_TIMEOUT=2 CC_MUSE_RESTORE_TEST_PIDFD_OPEN_ERROR=1
+    run
+    check_rc 75
+    out_has "pidfd_open に失敗しました（PermissionError）"
+    out_lacks "を送りました"
+    check_state license undeterminable
+    check_state process_stop_failures 1
+    expect_unity_alive_then_cleanup
+    end_case
+
+    begin stop_no_pidfd_blender
+    leave_child_stub "${H}/tools/blender/blender-4.5.17-linux-x64/blender" "Blender 4.5.17 LTS"
+    export CC_MUSE_RESTORE_TEST_NO_PIDFD=1
+    run
+    check_rc 71
+    check_state check.owned_process_blender___version NG
+    check_state process_stop_failures 1
+    unity_invoked && ng "unity invoked" || ok "unity not invoked"
+    expect_alive_then_cleanup "${ROOT}/unity.pids"
+    end_case
+
+    begin stop_no_pidfd_unity_cli
+    leave_child_stub "${H}/tools/unity-cli/bin/unity" "1.3.0"
+    export CC_MUSE_RESTORE_TEST_NO_PIDFD=1
+    run
+    check_rc 71
+    check_state check.owned_process_unity_cli___version NG
+    unity_invoked && ng "unity invoked" || ok "unity not invoked"
+    expect_alive_then_cleanup "${ROOT}/unity.pids"
+    end_case
+
+    begin stop_no_pidfd_github
+    export FAKE_SSH_MODE=hang CC_MUSE_RESTORE_TEST_GIT_TIMEOUT=2 CC_MUSE_RESTORE_TEST_NO_PIDFD=1
+    run
+    check_rc 71
+    check_state check.owned_process_git_ls_remote NG
+    unity_invoked && ng "unity invoked" || ok "unity not invoked"
+    expect_alive_then_cleanup "${ROOT}/ssh.pids"
     end_case
 
     begin stop_failure_overrides_exit_code
@@ -530,6 +602,33 @@ stat_start() { awk '{ sub(/.*\) /, ""); split($0, f, " "); print f[20] }' "/proc
 helper() { python3 -I "${HELPER}" stop "$@" --grace 2 --kill-wait 2 >"${CASE_DIR}/helper.txt" 2>&1; HRC=$?; }
 helper_has() { grep -qF -- "$1" "${CASE_DIR}/helper.txt" && ok "helper: $1" || ng "helper lacks: $1 ($(cat "${CASE_DIR}/helper.txt"))"; }
 alive() { ps -o stat= -p "$1" 2>/dev/null | grep -qv '^Z'; }
+helper_lacks() { grep -qF -- "$1" "${CASE_DIR}/helper.txt" && ng "helper has: $1 ($(cat "${CASE_DIR}/helper.txt"))" || ok "helper lacks: $1"; }
+helper_bg() { python3 -I "${HELPER}" stop "$@" --grace 2 --kill-wait 2 >"${CASE_DIR}/helper.txt" 2>&1 & HBG=$!; }
+
+# 停止の対象にするグループ: リーダー（sleep）と、SIGUSR1 で setsid するメンバー（python3）
+make_group() {
+    rm -f "${CASE_DIR}/member.pid" "${CASE_DIR}/leader.pid"
+    # サブシェルから起動し、テスト本体の子にしない（終了時のジョブ通知を出さない）
+    ( setsid bash -c 'python3 -I -c "
+import os, signal, time
+signal.signal(signal.SIGUSR1, lambda *a: os.setsid())
+for _ in range(600): time.sleep(0.5)
+" </dev/null >/dev/null 2>&1 & echo $! >"$1"; exec sleep 300' _ "${CASE_DIR}/member.pid" </dev/null >/dev/null 2>&1 &
+      echo "$!" >"${CASE_DIR}/leader.pid" )
+    LEADER="$(cat "${CASE_DIR}/leader.pid")"
+    echo "${LEADER}" >>"${WORK}/bg.pids"
+    wait_file "${CASE_DIR}/member.pid"
+    sleep 0.3
+    MEMBER="$(cat "${CASE_DIR}/member.pid")"
+    echo "${MEMBER}" >>"${WORK}/bg.pids"
+    LSTART="$(stat_start "${LEADER}")"
+}
+group_alive() {
+    alive "${LEADER}" && alive "${MEMBER}" && ok "leader and member not signalled" || ng "group was signalled"
+}
+cleanup_group() {
+    kill -KILL "${LEADER}" "${MEMBER}" 2>/dev/null
+}
 
 if want helper; then
     begin helper_unexpected_member
@@ -573,18 +672,76 @@ if want helper; then
     alive $$ && ok "test harness alive" || ng "harness"
     end_case
 
-    begin helper_no_pidfd_fallback
-    setsid bash -c 'trap "" TERM; (trap "" TERM; exec sleep 300) & echo $! >"$1"; exec sleep 300' _ "${CASE_DIR}/child.pid" &
-    LEADER=$!; BG_PIDS+=("${LEADER}")
-    sleep 0.3
-    CHILD="$(cat "${CASE_DIR}/child.pid")"; BG_PIDS+=("${CHILD}")
-    python3 -I "${HELPER}" stop --leader "${LEADER}" --start "$(stat_start "${LEADER}")" --pgid "${LEADER}" \
-        --grace 1 --kill-wait 2 --test-no-pidfd >"${CASE_DIR}/helper.txt" 2>&1; HRC=$?
-    [[ "${HRC}" == 0 ]] && ok "stopped without pidfd" || ng "helper exit ${HRC}"
-    helper_has "pidfd を使えないため"
-    helper_has "SIGKILL で終了しました"
-    { wait "${LEADER}"; } 2>/dev/null
-    alive "${CHILD}" && ng "child alive" || ok "child stopped"
+    # pidfd を使わない経路: フォールバックせず、シグナルを送らずに停止の失敗（終了コード 5）とする
+    begin helper_no_pidfd
+    make_group
+    helper --leader "${LEADER}" --start "${LSTART}" --pgid "${LEADER}" --test-no-pidfd
+    [[ "${HRC}" == 5 ]] && ok "no pidfd: failure (exit 5)" || ng "helper exit ${HRC}"
+    helper_has "pidfd API（os.pidfd_open・signal.pidfd_send_signal）を使えません"
+    helper_lacks "を送りました"
+    group_alive
+    cleanup_group
+    end_case
+
+    begin helper_pidfd_open_error
+    make_group
+    helper --leader "${LEADER}" --start "${LSTART}" --pgid "${LEADER}" --test-pidfd-open-error
+    [[ "${HRC}" == 5 ]] && ok "pidfd_open error: failure (exit 5)" || ng "helper exit ${HRC}"
+    helper_has "pidfd_open に失敗しました（PermissionError）"
+    helper_lacks "を送りました"
+    group_alive
+    cleanup_group
+    end_case
+
+    begin helper_target_exited
+    make_group
+    helper_bg --leader "${LEADER}" --start "${LSTART}" --pgid "${LEADER}" --test-pause-before-signal "${CASE_DIR}/pause"
+    if wait_file "${CASE_DIR}/pause"; then
+        kill -KILL "${MEMBER}" "${LEADER}" 2>/dev/null
+        sleep 0.3
+        rm -f "${CASE_DIR}/pause"
+    else
+        ng "pause not reached"
+    fi
+    wait "${HBG}"; HRC=$?
+    [[ "${HRC}" == 0 ]] && ok "already exited: exit 0" || ng "helper exit ${HRC}"
+    helper_has "シグナルを送る前に終了しました"
+    helper_lacks "を送りました"
+    cleanup_group
+    end_case
+
+    begin helper_identity_changed
+    make_group
+    helper_bg --leader "${LEADER}" --start "${LSTART}" --pgid "${LEADER}" --test-pause-before-signal "${CASE_DIR}/pause"
+    if wait_file "${CASE_DIR}/pause"; then
+        kill -USR1 "${MEMBER}"          # メンバーが setsid して、PGID・セッション ID が変わる
+        sleep 0.5
+        rm -f "${CASE_DIR}/pause"
+    else
+        ng "pause not reached"
+    fi
+    wait "${HBG}"; HRC=$?
+    [[ "${HRC}" == 5 ]] && ok "identity changed: failure (exit 5)" || ng "helper exit ${HRC}"
+    helper_has "PGID・セッション ID が記録と一致しなくなりました"
+    helper_lacks "を送りました: PID ${MEMBER}"
+    alive "${MEMBER}" && ok "changed process not signalled" || ng "changed process was signalled"
+    cleanup_group
+    end_case
+
+    begin helper_unreadable_identity
+    make_group
+    helper --leader "${LEADER}" --start "${LSTART}" --pgid "${LEADER}" --test-unreadable-pid "${MEMBER}"
+    [[ "${HRC}" == 5 ]] && ok "unreadable member: failure (exit 5)" || ng "helper exit ${HRC}"
+    helper_has "PID ${MEMBER} の識別情報を読み取れない"
+    helper_lacks "を送りました: PID ${MEMBER}"
+    alive "${MEMBER}" && ok "unreadable member not signalled" || ng "unreadable member was signalled"
+    cleanup_group
+    make_group
+    helper --leader "${LEADER}" --start "${LSTART}" --pgid "${LEADER}" --test-unreadable-pid "${LEADER}"
+    [[ "${HRC}" == 3 ]] && ok "unreadable leader: refused (exit 3)" || ng "helper exit ${HRC}"
+    helper_lacks "を送りました"
+    group_alive
+    cleanup_group
     end_case
 
     begin helper_bad_args

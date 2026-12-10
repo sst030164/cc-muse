@@ -3,7 +3,9 @@
 
 使い方（python3 -I で実行する。標準ライブラリのみ）:
   owned_group.py stop --leader PID --start TICKS --pgid PGID --grace SEC --kill-wait SEC
-                      [--test-pause-before-signal FILE] [--test-suppress-kill] [--test-no-pidfd]
+                      [--test-pause-before-signal FILE] [--test-suppress-kill]
+                      [--test-no-pidfd] [--test-pidfd-open-error] [--test-unreadable-pid PID]
+  （--test-* はテスト専用。restore_environment.sh はテスト用のルートを指定した場合だけ渡す）
 
 停止の対象にするのは、次をすべて満たすプロセスだけである（「自分が起動したグループのメンバー」）。
   - プロセスグループ ID が PGID、セッション ID が PGID（setsid で作った独立したセッション）
@@ -15,15 +17,20 @@
   - リーダーの PID のプロセスが存在し、starttime・PGID・セッション ID が記録と異なる（PID の再利用）
   - PGID のグループに、上の条件を満たさないプロセスがある（想定外のプロセス）
 
-シグナルは pidfd（os.pidfd_open・signal.pidfd_send_signal）で送る。pidfd を開いた後に識別情報を読み直し、
-一致した場合だけ送るため、PID が再利用されても別のプロセスには届かない。pidfd を使えない場合は、
-送信の直前に識別情報を読み直してから os.kill で送る（その旨を出力する）。
+シグナルは pidfd（os.pidfd_open・signal.pidfd_send_signal）でだけ送る（pidfd は必須。os.kill は使わない）。
+pidfd を開いた後と、SIGTERM・SIGKILL それぞれの送信の直前に、PGID・セッション ID・starttime が記録と一致することを
+確認する。各メンバーは次のいずれかに分類する。
+  - 停止できる: pidfd を保持し、識別情報が一致している
+  - 終了済み: プロセスが存在しない、ゾンビ、pidfd が終了を示す、または starttime が異なる（元のプロセスは終了し、
+    PID が別のプロセスに使われた）。シグナルは送らない
+  - 識別・停止できない: pidfd API がない、pidfd_open が権限エラーなどで失敗した、識別情報を読み取れない、
+    同じプロセスの PGID・セッション ID が変わった。シグナルは送らず、停止の失敗とする（終了コード 5）
 
 手順: SIGTERM → 終了の確認（最大 --grace 秒。新たに現れたメンバーにも SIGTERM）→ 残っている場合だけ SIGKILL
       → 終了の確認（最大 --kill-wait 秒）。
 
 終了コード: 0 停止した（または対象なし）/ 2 引数が不正 / 3 真正性を確認できないためシグナルを送っていない /
-            4 SIGKILL の後もプロセスが残っている
+            4 SIGKILL の後もプロセスが残っている / 5 識別・停止できないプロセスがある（そのプロセスにはシグナルを送っていない）
 出力: 1 行に 1 件、"種類<TAB>内容"。コマンドライン引数は読まない・出力しない。
 """
 
@@ -38,7 +45,10 @@ EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_REFUSED = 3
 EXIT_REMAINING = 4
-USE_PIDFD = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
+EXIT_UNIDENTIFIABLE = 5
+PIDFD_AVAILABLE = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
+TEST_PIDFD_OPEN_ERROR = False
+TEST_UNREADABLE_PIDS = set()
 
 
 def out(kind, message):
@@ -48,6 +58,8 @@ def out(kind, message):
 
 def read_stat(pid):
     """/proc/PID/stat を読む。存在しなければ None。"""
+    if pid in TEST_UNREADABLE_PIDS:
+        return {"pid": pid, "unreadable": True}
     try:
         with open("/proc/%d/stat" % pid, "rb") as f:
             data = f.read().decode("utf-8", "replace")
@@ -120,10 +132,13 @@ class Group:
                 and st["pid"] not in self.protected)
 
     def members(self):
-        """グループのメンバーを返す。条件を満たさないプロセスがあれば Refused。"""
+        """グループのメンバーを返す。条件を満たさないプロセスがあれば Refused。
+        識別情報を読み取れないプロセス（グループに属するか分からない）は unreadable に入れる。"""
         result = []
+        self.unreadable = []
         for st in all_processes():
             if st.get("unreadable"):
+                self.unreadable.append(st["pid"])
                 continue
             if st["pgid"] != self.pgid or st["state"] in ("Z", "X"):
                 continue
@@ -134,61 +149,81 @@ class Group:
         return result
 
 
+OK, GONE, FAILED = "ok", "gone", "failed"
+
+
 class Target:
-    """1 つのメンバー。pidfd を開いた後に識別情報を再確認する。"""
+    """1 つのメンバー。pidfd を開き、識別情報を確認する。状態は OK / GONE（終了済み）/ FAILED（識別・停止できない）。"""
 
     def __init__(self, group, st):
         self.group = group
         self.st = st
         self.fd = None
-        self.gone = False
-        if USE_PIDFD:
-            try:
-                self.fd = os.pidfd_open(st["pid"])
-            except ProcessLookupError:
-                self.gone = True
-                return
-            except OSError:
-                self.fd = None
-        if not self.same():
-            # pidfd を開く前に終了し、PID が別のプロセスに使われた（または終了した）
-            self.close()
-            self.gone = True
+        self.state = OK
+        self.reason = ""
+        if not PIDFD_AVAILABLE:
+            self.fail("pidfd API（os.pidfd_open・signal.pidfd_send_signal）を使えません")
+            return
+        try:
+            if TEST_PIDFD_OPEN_ERROR:
+                raise PermissionError(1, "テスト用に pidfd_open を失敗させました")
+            self.fd = os.pidfd_open(st["pid"])
+        except ProcessLookupError:
+            self.state = GONE
+            return
+        except OSError as e:
+            self.fail("pidfd_open に失敗しました（%s）" % type(e).__name__)
+            return
+        self.verify()
 
-    def same(self):
-        cur = read_stat(self.st["pid"])
-        return (cur is not None and not cur.get("unreadable")
-                and cur["start"] == self.st["start"] and self.group.is_member(cur))
+    def fail(self, reason):
+        self.state = FAILED
+        self.reason = reason
+        self.close()
 
-    def exited(self):
-        if self.gone:
-            return True
+    def verify(self):
+        """pidfd を保持した状態で、識別情報が記録と一致するかを確認する。状態を更新して返す。"""
+        if self.state != OK:
+            return self.state
         if self.fd is not None:
             p = select.poll()
             p.register(self.fd, select.POLLIN)
             if p.poll(0):
-                return True
-            return False
-        return not self.same()
+                self.state = GONE   # pidfd が終了を示している
+                self.close()
+                return self.state
+        cur = read_stat(self.st["pid"])
+        if cur is None or (not cur.get("unreadable") and cur["state"] in ("Z", "X")):
+            self.state = GONE
+            self.close()
+        elif cur.get("unreadable"):
+            self.fail("識別情報（/proc/%d/stat）を読み取れません" % self.st["pid"])
+        elif cur["start"] != self.st["start"]:
+            # starttime が異なる: 元のプロセスは終了し、PID が別のプロセスに使われた
+            self.state = GONE
+            self.close()
+        elif not self.group.is_member(cur):
+            self.fail("PGID・セッション ID が記録と一致しなくなりました（PGID %d、セッション ID %d）" % (cur["pgid"], cur["sid"]))
+        return self.state
+
+    def exited(self):
+        return self.verify() == GONE
 
     def send(self, sig, suppress=False):
-        if self.gone or self.exited():
-            self.gone = True
+        """送信の直前に識別情報を確認し、一致した場合だけ pidfd で送る。"""
+        if self.verify() != OK:
             return False
         if suppress:
             out("test", "テスト用の指定により %s を送りません: %s" % (sig.name, describe(self.st)))
             return False
         try:
-            if self.fd is not None:
-                signal.pidfd_send_signal(self.fd, sig)
-            else:
-                # pidfd を使えない場合: 送信の直前に識別情報を読み直す
-                if not self.same():
-                    self.gone = True
-                    return False
-                os.kill(self.st["pid"], sig)
+            signal.pidfd_send_signal(self.fd, sig)
         except ProcessLookupError:
-            self.gone = True
+            self.state = GONE
+            self.close()
+            return False
+        except OSError as e:
+            self.fail("pidfd_send_signal に失敗しました（%s）" % type(e).__name__)
             return False
         out("signal", "%s を送りました: %s" % (sig.name, describe(self.st)))
         return True
@@ -202,21 +237,79 @@ class Target:
             self.fd = None
 
 
-def wait_and_track(group, targets, sig, seconds, suppress):
-    """seconds 秒まで終了を待つ。新たに現れたメンバーにも sig を送る。残ったメンバーを返す。"""
-    deadline = time.monotonic() + seconds
-    while True:
-        for st in group.members():
-            if st["pid"] not in targets or targets[st["pid"]].st["start"] != st["start"]:
-                t = Target(group, st)
-                targets[st["pid"]] = t
-                if not t.gone:
-                    out("found", "新たなメンバー: %s" % describe(st))
-                    t.send(sig, suppress)
-        alive = [t for t in targets.values() if not t.exited()]
-        if not alive or time.monotonic() >= deadline:
-            return alive
-        time.sleep(0.1)
+class Stopper:
+    def __init__(self, group, suppress_kill):
+        self.group = group
+        self.suppress_kill = suppress_kill
+        self.targets = {}
+        self.reported = set()
+        self.unreadable_reported = set()
+
+    def track(self, st, announce):
+        """未追跡のメンバーを追跡に加える（pidfd を開いて識別する）。"""
+        key = (st["pid"], st["start"])
+        if key in self.targets:
+            return None
+        t = Target(self.group, st)
+        self.targets[key] = t
+        if announce and t.state != GONE:
+            out("found", "新たなメンバー: %s" % describe(st))
+        return t
+
+    def scan(self, sig):
+        """メンバーを列挙し、新たなメンバーを追跡に加える。sig があれば新たなメンバーに送る。"""
+        members = self.group.members()
+        for pid in self.group.unreadable:
+            if pid not in self.unreadable_reported:
+                self.unreadable_reported.add(pid)
+                out("unidentifiable", "PID %d の識別情報を読み取れないため、グループに属するか確認できません" % pid)
+        for st in members:
+            t = self.track(st, sig is not None)
+            if t is not None and sig is not None:
+                self.signal(t, sig)
+
+    def signal(self, t, sig):
+        suppress = self.suppress_kill and sig == signal.SIGKILL
+        if not t.send(sig, suppress):
+            self.report(t)
+
+    def report(self, t):
+        key = (t.st["pid"], t.st["start"])
+        if key in self.reported:
+            return
+        if t.state == GONE:
+            self.reported.add(key)
+            out("gone", "シグナルを送る前に終了しました: %s" % describe(t.st))
+        elif t.state == FAILED:
+            self.reported.add(key)
+            out("unidentifiable", "%s: %s。シグナルを送りません" % (describe(t.st), t.reason))
+
+    def live(self):
+        result = []
+        for t in self.targets.values():
+            state = t.verify()
+            if state == OK:
+                result.append(t)
+            else:
+                self.report(t)
+        return result
+
+    def failed(self):
+        return [t for t in self.targets.values() if t.state == FAILED] or self.unreadable_reported
+
+    def wait(self, sig, seconds):
+        """seconds 秒まで終了を待つ。新たに現れたメンバーにも sig を送る。停止できるもので残ったものを返す。"""
+        deadline = time.monotonic() + seconds
+        while True:
+            self.scan(sig)
+            alive = self.live()
+            if not alive or time.monotonic() >= deadline:
+                return alive
+            time.sleep(0.1)
+
+    def close(self):
+        for t in self.targets.values():
+            t.close()
 
 
 def stop(args):
@@ -227,46 +320,39 @@ def stop(args):
     except Refused as e:
         out("refused", "%s。シグナルは送っていません" % e)
         return EXIT_REFUSED
-    if not members:
+    if not members and not group.unreadable:
         out("none", "停止の対象はありません")
         return EXIT_OK
-    if not USE_PIDFD:
-        out("info", "pidfd を使えないため、送信の直前に識別情報を再確認して送ります")
 
-    if args.test_pause_before_signal:
-        with open(args.test_pause_before_signal, "w"):
-            pass
-        while os.path.exists(args.test_pause_before_signal):
-            time.sleep(0.1)
-
-    targets = {}
+    st_ = Stopper(group, args.test_suppress_kill)
     try:
-        for st in members:
-            t = Target(group, st)
-            targets[st["pid"]] = t
-            if t.gone:
-                out("gone", "シグナルを送る前に終了しました: %s" % describe(st))
-            else:
-                t.send(signal.SIGTERM)
-        alive = wait_and_track(group, targets, signal.SIGTERM, args.grace, False)
-        if not alive:
-            out("stopped", "SIGTERM で終了しました（%d 件）" % len(targets))
-            return EXIT_OK
-        out("kill", "SIGTERM から %d 秒以内に終了しなかったため SIGKILL を送ります（%d 件）" % (args.grace, len(alive)))
-        for t in alive:
-            t.send(signal.SIGKILL, args.test_suppress_kill)
-        alive = wait_and_track(group, targets, signal.SIGKILL, args.kill_wait, args.test_suppress_kill)
+        st_.scan(None)   # pidfd を開いて識別する（まだ送らない）
+        if args.test_pause_before_signal:
+            with open(args.test_pause_before_signal, "w"):
+                pass
+            while os.path.exists(args.test_pause_before_signal):
+                time.sleep(0.1)
+        for t in list(st_.targets.values()):
+            st_.signal(t, signal.SIGTERM)
+        alive = st_.wait(signal.SIGTERM, args.grace)
         if alive:
-            out("remaining", "SIGKILL の後も終了していません: %s" % "、".join(describe(t.st) for t in alive))
-            return EXIT_REMAINING
-        out("stopped", "SIGKILL で終了しました")
+            out("kill", "SIGTERM から %d 秒以内に終了しなかったため SIGKILL を送ります（%d 件）" % (args.grace, len(alive)))
+            for t in alive:
+                st_.signal(t, signal.SIGKILL)
+            alive = st_.wait(signal.SIGKILL, args.kill_wait)
+            if alive:
+                out("remaining", "SIGKILL の後も終了していません: %s" % "、".join(describe(t.st) for t in alive))
+                return EXIT_REMAINING
+        if st_.failed():
+            out("failed", "識別・停止できないプロセスがあります。手動で確認してください")
+            return EXIT_UNIDENTIFIABLE
+        out("stopped", "起動したプロセスは終了しました（%d 件）" % len(st_.targets))
         return EXIT_OK
     except Refused as e:
         out("refused", "%s。以降のシグナルは送っていません" % e)
         return EXIT_REFUSED
     finally:
-        for t in targets.values():
-            t.close()
+        st_.close()
 
 
 def main(argv):
@@ -283,13 +369,17 @@ def main(argv):
     ap.add_argument("--test-pause-before-signal")
     ap.add_argument("--test-suppress-kill", action="store_true")
     ap.add_argument("--test-no-pidfd", action="store_true")
+    ap.add_argument("--test-pidfd-open-error", action="store_true")
+    ap.add_argument("--test-unreadable-pid", type=int, action="append", default=[])
     try:
         args = ap.parse_args(argv)
     except SystemExit:
         return EXIT_USAGE
+    global PIDFD_AVAILABLE, TEST_PIDFD_OPEN_ERROR
     if args.test_no_pidfd:
-        global USE_PIDFD
-        USE_PIDFD = False
+        PIDFD_AVAILABLE = False
+    TEST_PIDFD_OPEN_ERROR = args.test_pidfd_open_error
+    TEST_UNREADABLE_PIDS.update(args.test_unreadable_pid)
     return stop(args)
 
 
