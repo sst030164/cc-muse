@@ -44,7 +44,7 @@ begin() {
   echo "== $CASE"
   # 実行前の /tmp/cc-muse-m0.* と、dbus-daemon・gnome-keyring-daemon の PID を記録
   compgen -G "/tmp/cc-muse-m0.*" >"$CASE_DIR/tmp_before.txt" || true
-  pgrep -x 'dbus-daemon|gnome-keyring-d' | sort >"$CASE_DIR/daemons_before.txt" || true
+  live_daemons >"$CASE_DIR/daemons_before.txt"
 }
 
 end_case() {
@@ -54,6 +54,9 @@ end_case() {
     FAILED=$((FAILED + 1)); FAILED_NAMES+=("$CASE"); echo "  => FAIL"
   fi
 }
+
+# 生存している（ゾンビでない）dbus-daemon・gnome-keyring-daemon の PID
+live_daemons() { ps -eo pid=,stat=,comm= | awk '$2 !~ /^Z/ && ($3 == "dbus-daemon" || $3 == "gnome-keyring-d") {print $1}' | sort; }
 
 result_dir() { find "$LOGROOT" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1; }
 
@@ -70,7 +73,7 @@ check_no_residue() {
   local now
   now=$(compgen -G "/tmp/cc-muse-m0.*" || true)
   if [[ $now == "$(cat "$CASE_DIR/tmp_before.txt")" ]]; then ok "no new /tmp/cc-muse-m0.*"; else ng "residual tmp dir: $now"; fi
-  pgrep -x 'dbus-daemon|gnome-keyring-d' | sort >"$CASE_DIR/daemons_after.txt" || true
+  live_daemons >"$CASE_DIR/daemons_after.txt"
   local extra
   extra=$(comm -13 "$CASE_DIR/daemons_before.txt" "$CASE_DIR/daemons_after.txt")
   if [[ -z $extra ]]; then ok "no new dbus-daemon/gnome-keyring-daemon"; else ng "residual daemons: $extra"; fi
@@ -155,7 +158,7 @@ begin normal
 with_existing timeout 180 python3 -I "$M0" --log-root "$LOGROOT" >"$CASE_DIR/stdout.txt" 2>"$CASE_DIR/stderr.txt"
 rc=$?
 check_rc $rc 0
-for c in P0 C1 C2 C3 D0 I1 I2 I3 I4 I5 I6 I7 I8 T1 T2 R1 N1 S1; do check_status $c PASS; done
+for c in P0 C1 C2 C3 D0 I1 I2 I3 I4 I5 I6 I7 I8 T1 T2 T3 R1 N1 S1; do check_status $c PASS; done
 grep -q 'M0 PASS (exit 0)' "$CASE_DIR/stdout.txt" && ok "summary verdict" || ng "summary verdict"
 if python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); b=d["checks"]["I7"]["detail"]["buses"]; v=list(b.values())[0]; sys.exit(0 if v["before"]["pid"]==int(sys.argv[2]) else 1)' \
    "$(result_dir)/result.json" "$EXIST_KR_PID"; then ok "I7 saw existing owner"; else ng "I7 did not see existing owner"; fi
@@ -191,6 +194,7 @@ for phase in after_dbus after_keyring after_store before_cleanup; do
     [[ $sig == INT ]] && exp=130 || exp=143
     check_rc "$rc" "$exp"
     check_status T2 PASS
+    check_status T3 PASS
     check_status R1 PASS
     check_status I6 PASS
     check_status I7 PASS
@@ -318,6 +322,240 @@ grep -q 'apt-get install -y --no-install-recommends' "$(result_dir)/m0.log" && o
 [[ -x /usr/bin/secret-tool ]] && ok "real secret-tool untouched" || ng "secret-tool masked outside namespace"
 check_no_residue
 end_case
+
+# ---------------------------------------------------------------------------
+# PR #10 レビュー対応の追加ケース
+# ---------------------------------------------------------------------------
+
+# スタブを作る: mkstub 名前 < 内容
+mkstub() { mkdir -p "$CASE_DIR/bin"; cat >"$CASE_DIR/bin/$1"; chmod 755 "$CASE_DIR/bin/$1"; }
+
+# テストのスタブが残したプロセスだけを止め、残した隔離ディレクトリを消す（テスト用の後始末）
+cleanup_stub_leftovers() {
+  local rj pids p left
+  rj="$(result_dir)/result.json"
+  pids=$(python3 -I -c 'import json,sys
+d=json.load(open(sys.argv[1])); c=d["checks"]
+s={x["pid"] for x in c.get("T2",{}).get("detail",{}).get("not_exited_after_15s",[])}
+s|={x["pid"] for x in c.get("T3",{}).get("detail",{}).get("unconfirmed",[])}
+print(" ".join(map(str,sorted(s))))' "$rj")
+  for p in $pids; do
+    if tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -qE "sleep 300|$CASE_DIR/bin/"; then kill -KILL "$p"; fi
+  done
+  sleep 0.3
+  left=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["info"].get("tmp_dir",""))' "$rj")
+  if [[ $left == /tmp/cc-muse-m0.* && -d $left ]]; then rm -rf "$left"; fi
+}
+
+check_detail() { # check_detail "python 式（d が result.json）" 説明
+  if python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if eval(sys.argv[2]) else 1)' \
+     "$(result_dir)/result.json" "$1"; then ok "$2"; else ng "$2"; fi
+}
+
+check_no_value_in_logs() { # 捕捉した値がログディレクトリのどのファイルにも無いこと
+  local f v
+  for f in "$CASE_DIR"/cap/*; do
+    [[ -s $f ]] || { ng "capture $(basename "$f") empty"; continue; }
+    v=$(cat "$f")
+    if grep -rqF -- "$v" "$LOGROOT"; then ng "$(basename "$f") found in logs"; else ok "$(basename "$f") not in any log/result file"; fi
+    if grep -qF -- "$v" "$CASE_DIR/stdout.txt" "$CASE_DIR/stderr.txt"; then ng "$(basename "$f") on stdout/stderr"; else ok "$(basename "$f") not on stdout/stderr"; fi
+  done
+}
+
+run_m0_stub() { # run_m0_stub [追加オプション...]
+  with_existing timeout 300 python3 -I "$M0" --log-root "$LOGROOT" --test-bin-dir "$CASE_DIR/bin" "$@" \
+    >"$CASE_DIR/stdout.txt" 2>"$CASE_DIR/stderr.txt"
+}
+
+# 秘密を標準エラーに出すラッパー（値はテストが検査のために捕捉する）
+make_leaky_wrappers() {
+  mkdir -p "$CASE_DIR/cap"
+  export M0_TEST_CAP="$CASE_DIR/cap"
+  mkstub gnome-keyring-daemon <<'EOF'
+#!/bin/bash
+if [[ ${1:-} == --version ]]; then exec /usr/bin/gnome-keyring-daemon --version; fi
+pw=$(cat)
+printf '%s' "$pw" >"$M0_TEST_CAP/password"
+printf 'stub: unlocking with password=%s\n' "$pw" >&2
+printf '%s' "$pw" | /usr/bin/gnome-keyring-daemon "$@"
+EOF
+  mkstub secret-tool <<'EOF'
+#!/bin/bash
+if [[ ${1:-} == store ]]; then
+  v=$(cat); printf '%s' "$v" >"$M0_TEST_CAP/test_value"
+  printf 'stub: storing value %s\n' "$v" >&2
+  printf '%s' "$v" | /usr/bin/secret-tool "$@"; exit $?
+fi
+out=$(/usr/bin/secret-tool "$@"); rc=$?
+[[ -n $out ]] && printf 'stub: lookup returned %s\n' "$out" >&2
+printf '%s' "$out"; exit $rc
+EOF
+}
+
+# A. run_cmd のタイムアウト後も子プロセスが残る（子は SIGTERM で終了する）
+begin cmd_timeout_child_remains
+mkstub secret-tool <<'EOF'
+#!/bin/bash
+if [[ ${1:-} == lookup ]]; then sleep 300 & exec sleep 300; fi
+exec /usr/bin/secret-tool "$@"
+EOF
+run_m0_stub --test-short-timeouts
+check_rc $? 1
+check_status I8 FAIL
+check_status T2 PASS
+check_status T3 PASS
+check_status R1 PASS
+check_detail 'any(x["name"]=="secret-tool" and x["timed_out"] and x["exit"] for x in d["checks"]["T3"]["detail"]["timed_out_commands"])' "timed-out command recorded and its exit confirmed"
+check_detail 'len(d["checks"]["T2"]["detail"]["signalled"])>=3' "leftover child of timed-out command signalled in cleanup"
+grep -q 'timeout: secret-tool (secret-tool lookup)' "$(result_dir)/m0.log" && ok "timeout logged" || ng "timeout not logged"
+existing_env_intact
+check_no_residue
+end_case
+
+# B. run_cmd のタイムアウト後、SIGTERM を無視する子が残る（SIGKILL を送らず exit 4、隔離ディレクトリを残す）
+begin cmd_timeout_term_ignored
+mkstub secret-tool <<'EOF'
+#!/bin/bash
+if [[ ${1:-} == lookup ]]; then trap '' TERM; sleep 300; exit 0; fi
+exec /usr/bin/secret-tool "$@"
+EOF
+run_m0_stub --test-short-timeouts
+check_rc $? 4
+check_status T2 FAIL
+check_status T3 FAIL
+check_status R1 FAIL
+check_detail 'd["checks"]["T2"]["detail"]["sigkill_sent"] is False' "no SIGKILL"
+check_detail 'any(x["name"]=="secret-tool" and x["timed_out"] and x["term_sent"] and x["exit"] is None for x in d["checks"]["T3"]["detail"]["unconfirmed"])' "unexited command recorded as unconfirmed"
+check_detail '"processes remain" in d["checks"]["R1"]["detail"]["remove"].get("kept_because","")' "tmp dir kept"
+grep -q 'did not exit after SIGTERM' "$(result_dir)/m0.log" && ok "not-exited logged" || ng "not-exited not logged"
+cleanup_stub_leftovers
+existing_env_intact
+check_no_residue
+end_case
+
+# C. launch_forking の起動元が終了しない（SIGTERM で停止される）
+begin launcher_hangs
+mkstub dbus-daemon <<'EOF'
+#!/bin/bash
+if [[ ${1:-} == --version ]]; then exec /usr/bin/dbus-daemon --version; fi
+exec sleep 300
+EOF
+run_m0_stub --test-short-timeouts
+check_rc $? 1
+check_status I1 FAIL
+check_status T2 PASS
+check_status T3 PASS
+check_status R1 PASS
+check_detail 'd["checks"]["I1"]["detail"].get("launcher_timed_out") is True' "launcher timeout reported in I1"
+check_detail 'any(x["kind"]=="launcher" and x["exit"] for x in d["checks"]["T3"]["detail"]["timed_out_commands"])' "launcher exit confirmed after SIGTERM"
+if grep -q 'gnome-keyring-daemon launcher' "$(result_dir)/m0.log"; then ng "keyring started"; else ok "keyring not started"; fi
+existing_env_intact
+check_no_residue
+end_case
+
+# C2. 起動元が SIGTERM を無視して終了しない（記録し、exit 4）
+begin launcher_hangs_term_ignored
+mkstub dbus-daemon <<'EOF'
+#!/bin/bash
+if [[ ${1:-} == --version ]]; then exec /usr/bin/dbus-daemon --version; fi
+trap '' TERM
+sleep 300
+EOF
+run_m0_stub --test-short-timeouts
+check_rc $? 4
+check_status T3 FAIL
+check_detail 'any(x["kind"]=="launcher" and x["exit"] is None and x["term_sent"] for x in d["checks"]["T3"]["detail"]["unconfirmed"])' "launcher recorded as not exited"
+check_detail 'd["checks"]["T2"]["detail"]["sigkill_sent"] is False' "no SIGKILL"
+cleanup_stub_leftovers
+existing_env_intact
+check_no_residue
+end_case
+
+# D. デーモンの起動失敗後に子孫が残る（キーリング: setsid した子を残して exit 1）
+begin keyring_start_fails_leaves_child
+mkstub gnome-keyring-daemon <<'EOF'
+#!/bin/bash
+if [[ ${1:-} == --version ]]; then exec /usr/bin/gnome-keyring-daemon --version; fi
+cat >/dev/null
+setsid sleep 300 </dev/null >/dev/null 2>&1 &
+echo "stub: fatal startup error" >&2
+exit 1
+EOF
+run_m0_stub
+check_rc $? 1
+check_status T1 FAIL
+check_status T2 PASS
+check_status T3 PASS
+check_status R1 PASS
+check_detail 'd["checks"]["T1"]["detail"]["reason"]=="gnome-keyring-daemon launcher failed" and any(x["comm"]=="sleep" for x in d["checks"]["T1"]["detail"]["other_descendants"])' "leftover child recorded at launch failure"
+check_detail '"stub: fatal" not in json.dumps(d)' "stderr text not stored"
+check_detail 'd["checks"]["T1"]["detail"]["stderr"]["bytes"]>0' "stderr size recorded"
+existing_env_intact
+check_no_residue
+end_case
+
+# D2. デーモンの起動失敗後に子孫が残る（D-Bus: 二重 fork した子を残して exit 1）
+begin dbus_start_fails_leaves_child
+mkstub dbus-daemon <<'EOF'
+#!/bin/bash
+if [[ ${1:-} == --version ]]; then exec /usr/bin/dbus-daemon --version; fi
+( setsid sleep 300 </dev/null >/dev/null 2>&1 & )
+echo "stub: Failed to start message bus: stub" >&2
+exit 1
+EOF
+run_m0_stub
+check_rc $? 1
+check_status I1 FAIL
+check_status T2 PASS
+check_status T3 PASS
+check_status R1 PASS
+check_detail 'any(x["comm"]=="sleep" for x in d["checks"]["I1"]["detail"]["other_descendants"])' "double-forked leftover recorded"
+check_detail '"dbus_failed_to_start" in d["checks"]["I1"]["detail"]["stderr"]["known"]' "known message classified by ID only"
+existing_env_intact
+check_no_residue
+end_case
+
+# E. 標準エラーにパスワード・テスト用の値を出すラッパー（保存されないこと）
+begin stderr_contains_secret
+make_leaky_wrappers
+run_m0_stub
+check_rc $? 0
+check_status S1 PASS
+check_status I8 PASS
+check_no_value_in_logs
+check_detail 'd["info"]["keyring"]["stderr"]["bytes"]>0' "stderr size recorded without content"
+existing_env_intact
+check_no_residue
+end_case
+
+# F. 例外メッセージに秘密を含める（記録されないこと）
+begin exception_contains_secret
+make_leaky_wrappers
+run_m0_stub --test-inject-exception
+check_rc $? 1
+check_status X FAIL
+check_status T2 PASS
+check_status T3 PASS
+check_status R1 PASS
+check_detail 'd["checks"]["X"]["detail"]["error"]["type"]=="RuntimeError" and "at" in d["checks"]["X"]["detail"]["error"]' "exception type and location recorded"
+check_no_value_in_logs
+existing_env_intact
+check_no_residue
+end_case
+
+# G. 秘密を含むログ出力を書き込み前に止める（S1 FAIL）
+begin log_secret_blocked
+make_leaky_wrappers
+run_m0_stub --test-log-secret
+check_rc $? 1
+check_status S1 FAIL
+check_detail 'd["checks"]["S1"]["detail"]["blocked_before_write"]>=1' "blocked count recorded"
+grep -q 'BLOCKED: message withheld' "$(result_dir)/m0.log" && ok "blocked marker in log" || ng "no blocked marker"
+check_no_value_in_logs
+existing_env_intact
+check_no_residue
+end_case
+unset M0_TEST_CAP
 
 # 6. ロック中の多重起動（exit 3）
 begin lock_busy

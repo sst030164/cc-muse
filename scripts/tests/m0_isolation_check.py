@@ -28,6 +28,7 @@ import glob
 import hmac
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -36,6 +37,7 @@ import stat
 import subprocess
 import sys
 import time
+import traceback
 
 PROG = "m0_isolation_check"
 VERSION = "1"
@@ -56,6 +58,7 @@ TIMEOUT_DAEMON_START = 10.0
 TIMEOUT_DBUS_SEND = 10.0
 TIMEOUT_SECRET_TOOL = 15.0
 TIMEOUT_TERM_WAIT = 15.0
+TIMEOUT_AFTER_TERM = 5.0  # run_cmd・launch_forking のタイムアウト後、SIGTERM の効果を待つ秒数
 TIMEOUT_APT = 900.0
 TIMEOUT_PAUSE = 300.0
 PROBE_SLEEP = 60  # プローブ子孫が自力で終了するまでの秒数（取り残し対策）
@@ -83,7 +86,7 @@ NOT_RUN = "NOT_RUN"
 REQUIRED_CHECKS = (
     "P0", "C1", "C2", "C3", "D0",
     "I1", "I2", "I3", "I4", "I5", "I6", "I7", "I8",
-    "T1", "T2", "R1", "N1", "S1",
+    "T1", "T2", "T3", "R1", "N1", "S1",
 )
 CHECK_TITLES = {
     "P0": "必要なパッケージ・コマンドがある",
@@ -101,6 +104,7 @@ CHECK_TITLES = {
     "I8": "secret-tool の store・lookup・clear が成功する",
     "T1": "D-Bus・キーリングのデーモンが監視プロセス（本プログラム）に引き取られ、識別情報を取得できる",
     "T2": "後片付けで、追跡したプロセスが SIGTERM だけで終了する",
+    "T3": "起動したすべての子プロセス・子孫の終了を確認できた（タイムアウトしたものを含む）",
     "R1": "後片付けの後に子孫プロセス・隔離ディレクトリ・ソケットが残っていない",
     "N1": "開始前から存在した D-Bus・キーリング・Unity 関連のプロセスが終了していない",
     "S1": "パスワード・テスト用の値がログ・コマンドライン引数・環境変数に現れない",
@@ -129,6 +133,15 @@ class Reporter:
         self.info = {}
         self.warnings = []
         self.test_mode = []
+        # 秘密情報（bytearray への参照）。書き出す前の確認に使う。値そのものは記録しない
+        self.secrets = []
+        self.blocked = 0
+
+    def contains_secret(self, text):
+        if not self.secrets:
+            return False
+        data = text.encode("utf-8", "replace") if isinstance(text, str) else text
+        return any(len(s) > 0 and bytes(s) in data for s in self.secrets)
 
     def open(self, log_dir):
         self.log_dir = log_dir
@@ -138,6 +151,10 @@ class Reporter:
 
     def log(self, msg):
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if self.contains_secret(msg):
+            # 書き込む前に止める（S1 は FAIL になる）
+            self.blocked += 1
+            msg = "[BLOCKED: message withheld because it contained secret material]"
         line = "[%s] %s" % (ts, msg)
         try:
             sys.stderr.write(line + "\n")
@@ -157,12 +174,18 @@ class Reporter:
             if detail:
                 prev.setdefault("later", []).append({"status": status, "detail": detail})
             return
+        if detail and self.contains_secret(json.dumps(detail, ensure_ascii=False, default=str)):
+            self.blocked += 1
+            detail = {"withheld": "detail contained secret material"}
         self.checks[cid] = {"status": status, "detail": detail if detail is not None else {}}
         self.log("CHECK %-3s %-4s %s" % (cid, status, CHECK_TITLES.get(cid, "")))
         if detail:
             self.log("      detail: %s" % json.dumps(detail, ensure_ascii=False, sort_keys=True))
 
     def warn(self, msg):
+        if self.contains_secret(msg):
+            self.blocked += 1
+            msg = "[BLOCKED: warning withheld because it contained secret material]"
         self.warnings.append(msg)
         self.log("WARN  " + msg)
 
@@ -464,8 +487,47 @@ def pidfd_exited(fd, timeout):
     return bool(p.poll(int(timeout * 1000)))
 
 
+# 自身が起動した子プロセス（Popen・fork）の記録。pid -> entry
+SPAWNED = {}
+REAPED = {}
+
+
+def register_spawn(pid, kind, name, purpose, popen=None):
+    """自身の直接の子を記録する。回収前の直接の子は PID が再利用されないため、
+    この時点で取得した pidfd は確実にそのプロセスを指す（所有権の根拠）。"""
+    st = read_stat(pid)
+    fd = None
+    if pidfd_supported():
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            fd = None
+    entry = {"pid": pid, "kind": kind, "name": name, "purpose": purpose,
+             "starttime": st["starttime"] if st else None, "pidfd": fd, "popen": popen,
+             "exit": None, "timed_out": False, "term_sent": False}
+    SPAWNED[pid] = entry
+    return entry
+
+
+def mark_exit(pid, how):
+    e = SPAWNED.get(pid)
+    if e is not None and e["exit"] is None:
+        e["exit"] = how
+
+
+def waitpid_mark(pid, flags=0):
+    try:
+        wp, status = os.waitpid(pid, flags)
+    except ChildProcessError:
+        return 0, 0
+    if wp == pid:
+        REAPED[pid] = status
+        mark_exit(pid, "reaped")
+    return wp, status
+
+
 def reap_all():
-    """自身の子でゾンビになったものを回収する。"""
+    """自身の子でゾンビになったものを回収し、終了を記録する。"""
     reaped = []
     while True:
         try:
@@ -474,44 +536,185 @@ def reap_all():
             break
         if pid == 0:
             break
+        REAPED[pid] = status
+        mark_exit(pid, "reaped")
         reaped.append((pid, status))
     return reaped
+
+
+def spawn_exited(entry):
+    """直接の子の終了を確認できたか。"""
+    if entry["exit"] is not None:
+        return True
+    p = entry["popen"]
+    if p is not None and p.poll() is not None:
+        entry["exit"] = "waited"
+        return True
+    if entry["pidfd"] is not None and pidfd_exited(entry["pidfd"], 0):
+        # 終了済み（未回収のゾンビを含む）。回収は reap_all で行う
+        reap_all()
+        if entry["exit"] is None:
+            entry["exit"] = "pidfd"
+        return True
+    return False
+
+
+def terminate_own_child(entry, wait):
+    """自身が起動した直接の子に SIGTERM を送り、wait 秒まで終了を待つ。SIGKILL は送らない。
+    送信は起動直後に取得した pidfd 経由で行う（PID の再利用で別のプロセスに送らない）。"""
+    if spawn_exited(entry):
+        return True
+    try:
+        if entry["pidfd"] is not None:
+            signal.pidfd_send_signal(entry["pidfd"], signal.SIGTERM)
+        elif entry["popen"] is not None:
+            entry["popen"].send_signal(signal.SIGTERM)
+        else:
+            return False
+        entry["term_sent"] = True
+    except ProcessLookupError:
+        pass
+    except OSError:
+        return False
+    deadline = time.monotonic() + wait
+    while True:
+        if spawn_exited(entry):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
+def close_spawn_pidfds():
+    for e in SPAWNED.values():
+        if e["pidfd"] is not None:
+            try:
+                os.close(e["pidfd"])
+            except OSError:
+                pass
+            e["pidfd"] = None
+
+
+def public_spawn(e):
+    return {"pid": e["pid"], "kind": e["kind"], "name": e["name"], "purpose": e["purpose"],
+            "timed_out": e["timed_out"], "term_sent": e["term_sent"], "exit": e["exit"]}
+
+
+# ---------------------------------------------------------------------------
+# 外部コマンドの出力の扱い
+#   標準エラー・想定外の標準出力は保存しない。記録するのは、バイト数・行数と、
+#   許可した定型メッセージに一致したかどうか（パターンの ID）だけとする。
+# ---------------------------------------------------------------------------
+
+KNOWN_STDERR = (
+    ("address_in_use", r"Address already in use"),
+    ("permission_denied", r"Permission denied"),
+    ("no_such_file", r"No such file or directory"),
+    ("dbus_failed_to_start", r"Failed to start message bus"),
+    ("dbus_unknown_option", r"[Uu]nknown (command line )?(argument|option)"),
+    ("dbus_cannot_autolaunch", r"[Cc]annot autolaunch"),
+    ("dbus_no_reply", r"NoReply|Did not receive a reply"),
+    ("dbus_service_unknown", r"ServiceUnknown|was not provided by any \.service files"),
+    ("keyring_bus_connect_failed", r"couldn't connect to dbus|Couldn't connect to session bus"),
+    ("keyring_control_dir", r"control directory"),
+    ("keyring_already_running", r"already running"),
+    ("secret_locked", r"[Ll]ocked"),
+    ("secret_not_found", r"No such secret|not found"),
+)
+
+
+def diag_stderr(data):
+    if not data:
+        return {"bytes": 0}
+    text = data.decode("utf-8", "replace")
+    known = [k for k, pat in KNOWN_STDERR if re.search(pat, text)]
+    return {"bytes": len(data), "lines": len(text.splitlines()), "known": known}
+
+
+DBUS_ERROR_RE = re.compile(r"\b(org\.freedesktop\.DBus\.Error\.[A-Za-z]+)\b")
+SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,200}$")
+DBUS_ADDRESS_RE = re.compile(r"^unix:path=(/[A-Za-z0-9._/-]{1,200})(,guid=[0-9a-f]{32})?$")
+VERSION_RE = re.compile(r"^[A-Za-z0-9 ._:+~()-]{1,80}$")
+
+
+def classify_dbus_error(rc, err, timed_out):
+    if timed_out:
+        return "timeout"
+    m = DBUS_ERROR_RE.search(err.decode("utf-8", "replace"))
+    return m.group(1) if m else "rc=%s" % rc
+
+
+def describe_exception(e):
+    """例外の種類・errno・発生箇所だけを返す（メッセージは秘密を含み得るため使わない）。"""
+    d = {"type": type(e).__name__}
+    if isinstance(e, OSError) and e.errno is not None:
+        d["errno"] = errno.errorcode.get(e.errno, str(e.errno))
+    tb = traceback.extract_tb(e.__traceback__) if e.__traceback__ else []
+    if tb:
+        fr = tb[-1]
+        d["at"] = "%s:%d %s" % (os.path.basename(fr.filename), fr.lineno, fr.name)
+    return d
 
 
 # ---------------------------------------------------------------------------
 # 外部コマンド（SIGTERM だけでタイムアウト処理する）
 # ---------------------------------------------------------------------------
 
-def run_cmd(argv, env, stdin_data=None, timeout=10.0):
+def _close_pipes(proc):
+    for f in (proc.stdin, proc.stdout, proc.stderr):
+        if f is not None:
+            try:
+                f.close()
+            except OSError:
+                pass
+
+
+def run_cmd(argv, env, stdin_data=None, timeout=10.0, purpose=""):
     """子プロセスを実行し、(rc, stdout_bytes, stderr_bytes, timed_out) を返す。
 
     stdin_data は標準入力でだけ渡す（引数・環境変数には入れない）。
-    タイムアウト時は SIGTERM だけを送り、SIGKILL は送らない。"""
+    タイムアウト時は SIGTERM だけを送り、SIGKILL は送らない。終了を確認できなかった子は
+    SPAWNED に未終了として残り、後片付けで再度確認される（T3）。
+    stderr_bytes は呼び出し側で diag_stderr() に通し、内容をそのまま記録しない。"""
     proc = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             close_fds=True)
+    entry = register_spawn(proc.pid, "command", os.path.basename(argv[0]), purpose, proc)
     try:
         out, err = proc.communicate(input=stdin_data, timeout=timeout)
+        mark_exit(proc.pid, "waited")
         return proc.returncode, out, err, False
     except subprocess.TimeoutExpired:
-        proc.send_signal(signal.SIGTERM)
-        try:
-            out, err = proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            out, err = b"", b""
+        entry["timed_out"] = True
+        R.log("timeout: %s (%s) pid=%d after %.0fs -> SIGTERM" % (entry["name"], purpose, proc.pid, timeout))
+        exited = terminate_own_child(entry, TIMEOUT_AFTER_TERM)
+        out, err = b"", b""
+        if exited:
+            try:
+                out, err = proc.communicate(timeout=1)
+            except subprocess.TimeoutExpired:
+                # 子孫がパイプを保持している。子孫は後片付けで追跡・停止する
+                pass
+        else:
+            R.log("timeout: %s pid=%d did not exit after SIGTERM (recorded; re-checked in cleanup; no SIGKILL)"
+                  % (entry["name"], proc.pid))
+        _close_pipes(proc)
         return proc.returncode, out, err, True
     except BaseException:
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGTERM)
+        terminate_own_child(entry, 0)
+        _close_pipes(proc)
         raise
 
 
-def launch_forking(argv, env, workdir, name, stdin_data=None, timeout=TIMEOUT_DAEMON_START):
+def launch_forking(argv, env, workdir, name, stdin_data=None, timeout=None, purpose=""):
     """--fork 型のデーモンを起動する。
 
     標準出力・標準エラーは隔離ディレクトリ内のファイル（0600）に向ける（デーモンがパイプを
     保持したままになって読み取りが止まることを避ける）。起動元（直接の子）の終了を待ち、
-    (rc, stdout_path, stderr_path) を返す。"""
+    タイムアウトした場合は SIGTERM で停止を試みる（SIGKILL は送らない）。
+    (proc, rc, stdout_path, stderr_path, timed_out) を返す。rc が None なら起動元の終了を確認できていない。"""
+    if timeout is None:
+        timeout = TIMEOUT_DAEMON_START
     out_path = os.path.join(workdir, name + ".stdout")
     err_path = os.path.join(workdir, name + ".stderr")
     out_fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
@@ -524,33 +727,46 @@ def launch_forking(argv, env, workdir, name, stdin_data=None, timeout=TIMEOUT_DA
     finally:
         os.close(out_fd)
         os.close(err_fd)
+    entry = register_spawn(proc.pid, "launcher", name, purpose or name, proc)
     R.log("started %s launcher pid=%d" % (name, proc.pid))
-    if stdin_data is not None:
-        try:
-            proc.stdin.write(stdin_data)
-        except BrokenPipeError:
-            pass
-        finally:
-            proc.stdin.close()
     try:
-        rc = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        rc = None
-    return proc, rc, out_path, err_path
+        if stdin_data is not None:
+            try:
+                proc.stdin.write(stdin_data)
+            except BrokenPipeError:
+                pass
+            finally:
+                proc.stdin.close()
+        try:
+            rc = proc.wait(timeout=timeout)
+            mark_exit(proc.pid, "waited")
+            return proc, rc, out_path, err_path, False
+        except subprocess.TimeoutExpired:
+            entry["timed_out"] = True
+            R.log("timeout: %s launcher pid=%d did not exit within %.0fs -> SIGTERM" % (name, proc.pid, timeout))
+            if terminate_own_child(entry, TIMEOUT_AFTER_TERM):
+                R.log("timeout: %s launcher pid=%d exited after SIGTERM" % (name, proc.pid))
+            else:
+                R.log("timeout: %s launcher pid=%d did not exit after SIGTERM (recorded; re-checked in cleanup; no SIGKILL)"
+                      % (name, proc.pid))
+            return proc, None, out_path, err_path, True
+    except BaseException:
+        terminate_own_child(entry, 0)
+        raise
 
 
 def read_small(path, limit=4096):
     try:
         with open(path, "rb") as fp:
-            return fp.read(limit).decode("utf-8", "replace")
+            return fp.read(limit)
     except OSError:
-        return ""
+        return b""
 
 
 def wait_lines(path, n, timeout):
     deadline = time.monotonic() + timeout
     while True:
-        lines = [x for x in read_small(path).splitlines() if x.strip()]
+        lines = [x for x in read_small(path).decode("utf-8", "replace").splitlines() if x.strip()]
         if len(lines) >= n or time.monotonic() >= deadline:
             return lines
         time.sleep(0.1)
@@ -564,9 +780,9 @@ def dbus_call(tools, address, env, method, *args):
     argv = [tools["dbus-send"], "--bus=" + address, "--print-reply",
             "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus",
             "org.freedesktop.DBus." + method] + list(args)
-    rc, out, err, to = run_cmd(argv, env, timeout=TIMEOUT_DBUS_SEND)
+    rc, out, err, to = run_cmd(argv, env, timeout=TIMEOUT_DBUS_SEND, purpose="dbus " + method)
     if rc != 0 or to:
-        return None, ("timeout" if to else err.decode("utf-8", "replace").strip()[:300])
+        return None, classify_dbus_error(rc, err, to)
     return out.decode("utf-8", "replace"), None
 
 
@@ -742,6 +958,7 @@ class M0:
         self.pending_signal = None
         self.cleanup_done = False
         self.subreaper_ok = False
+        self.my_starttime = read_stat(self.me)["starttime"]
         self.snap0 = None
         self.kdirs = []
         self.bus_addrs = []
@@ -814,6 +1031,22 @@ class M0:
                 out.append(pid)
         return out
 
+    def track_new_descendants(self, role):
+        """まだ記録していない子孫（ゾンビを除く）をすべて記録する。起動に失敗した場合に、
+        起動元・デーモンが残した子孫を漏れなく後片付けの対象にするため。"""
+        found = []
+        for pid in sorted(descendants()):
+            if pid in self.tracked:
+                continue
+            st = read_stat(pid)
+            if st is None or st["state"] in ("Z", "X"):
+                continue
+            if pid in SPAWNED and SPAWNED[pid]["kind"] == "command":
+                continue  # run_cmd の子（dbus-send など）は SPAWNED で終了を確認する
+            if self.track(pid, role):
+                found.append({"pid": pid, "comm": st["comm"]})
+        return found
+
     # --- 事前の記録・パッケージ -------------------------------------------
 
     def leftover_dirs(self):
@@ -824,14 +1057,13 @@ class M0:
 
     def check_packages(self):
         bin_dir = self.args.test_bin_dir or DEFAULT_BIN_DIR
-        if self.args.test_bin_dir:
-            R.test_mode.append("--test-bin-dir")
         missing_pkgs = []
         dpkg = shutil.which("dpkg-query", path="/usr/bin:/bin")
         pkg_state = {}
         if dpkg:
             for p in PACKAGES:
-                rc, out, _, _ = run_cmd([dpkg, "-W", "-f=${Status}", p], self.base_env(), timeout=30)
+                rc, out, _, _ = run_cmd([dpkg, "-W", "-f=${Status}", p], self.base_env(), timeout=30,
+                                         purpose="package check")
                 ok = rc == 0 and out.decode("utf-8", "replace").strip() == "install ok installed"
                 pkg_state[p] = ok
                 if not ok:
@@ -842,7 +1074,8 @@ class M0:
             self.install_packages(missing_pkgs)
             missing_pkgs = []
             for p in PACKAGES:
-                rc, out, _, _ = run_cmd([dpkg, "-W", "-f=${Status}", p], self.base_env(), timeout=30)
+                rc, out, _, _ = run_cmd([dpkg, "-W", "-f=${Status}", p], self.base_env(), timeout=30,
+                                         purpose="package check")
                 ok = rc == 0 and out.decode("utf-8", "replace").strip() == "install ok installed"
                 pkg_state[p] = ok
                 if not ok:
@@ -859,8 +1092,12 @@ class M0:
         versions = {}
         for t in ("dbus-daemon", "gnome-keyring-daemon"):
             if t in self.tools:
-                rc, out, _, _ = run_cmd([self.tools[t], "--version"], self.base_env(), timeout=10)
-                versions[t] = out.decode("utf-8", "replace").strip().splitlines()[:1]
+                rc, out, _, to = run_cmd([self.tools[t], "--version"], self.base_env(), timeout=10,
+                                         purpose="version")
+                first = (out.decode("utf-8", "replace").strip().splitlines() or [""])[0]
+                # 想定した書式の 1 行目だけを記録する
+                versions[t] = first if VERSION_RE.match(first) else {"unrecognized_bytes": len(out), "rc": rc,
+                                                                     "timeout": to}
         detail = {"packages": pkg_state, "tools": self.tools, "versions": versions}
         if missing_pkgs and not self.args.test_bin_dir:
             detail["missing_packages"] = missing_pkgs
@@ -885,7 +1122,7 @@ class M0:
                      ["apt-get", "-o", "DPkg::Lock::Timeout=120", "install", "-y",
                       "--no-install-recommends"] + list(PACKAGES)):
             R.log("run: %s" % " ".join(argv))
-            rc, out, err, to = run_cmd(argv, env, timeout=TIMEOUT_APT)
+            rc, out, err, to = run_cmd(argv, env, timeout=TIMEOUT_APT, purpose="apt-get")
             with open(apt_log, "ab") as fp:
                 os.chmod(apt_log, 0o600)
                 fp.write(out + err)
@@ -934,10 +1171,7 @@ class M0:
             try:
                 signal.pidfd_send_signal(fd, signal.SIGTERM)
                 exited = pidfd_exited(fd, 5.0)
-                try:
-                    wp, status = os.waitpid(gpid, 0 if exited else os.WNOHANG)
-                except ChildProcessError:
-                    wp, status = 0, 0
+                wp, status = waitpid_mark(gpid, 0 if exited else os.WNOHANG)
                 c2[gpid] = {"ok": exited and wp == gpid and os.WIFSIGNALED(status)
                             and os.WTERMSIG(status) == signal.SIGTERM,
                             "exited": exited, "reaped": wp == gpid}
@@ -982,6 +1216,7 @@ class M0:
                 os._exit(0)
             except BaseException:
                 os._exit(1)
+        register_spawn(pid, "fork", "probe", pattern)
         os.close(w)
         data = b""
         deadline = time.monotonic() + 5
@@ -996,14 +1231,16 @@ class M0:
                     break
         os.close(r)
         if pattern != "direct":
-            try:
-                os.waitpid(pid, 0)
-            except ChildProcessError:
-                pass
+            waitpid_mark(pid, 0)
         try:
-            return int(data.strip())
+            gpid = int(data.strip())
         except ValueError:
             return None
+        st = read_stat(gpid)
+        if gpid not in SPAWNED and st is not None and st["ppid"] == self.me:
+            # 引き取った孫（自身の直接の子になったもの）も記録する
+            register_spawn(gpid, "fork", "probe-grandchild", pattern)
+        return gpid
 
     @staticmethod
     def _probe_sleep():
@@ -1039,29 +1276,41 @@ class M0:
         want = "unix:path=" + sock
         argv = [self.tools["dbus-daemon"], "--session", "--fork", "--print-address=1",
                 "--print-pid=1", "--address=" + want]
-        _, rc, out_path, err_path = launch_forking(argv, self.daemon_env(),
-                                                   os.path.join(self.tmp, "supervisor"), "dbus-daemon")
-        lines = wait_lines(out_path, 2, TIMEOUT_DAEMON_START)
-        R.log("dbus-daemon launcher rc=%s stdout=%s stderr=%s" % (
-            rc, json.dumps(lines), json.dumps(read_small(err_path, 600))))
-        addr = lines[0].strip() if lines else ""
-        printed_pid = None
-        if len(lines) >= 2:
-            try:
-                printed_pid = int(lines[1].strip())
-            except ValueError:
-                pass
+        # 起動前から存在する子孫（これまでのコマンドが残したものなど）を先に記録し、起動で現れたものと区別する
+        self.track_new_descendants("other-descendant")
+        _, rc, out_path, err_path, timed_out = launch_forking(
+            argv, self.daemon_env(), os.path.join(self.tmp, "supervisor"), "dbus-daemon")
+        lines = wait_lines(out_path, 2, 0 if timed_out else TIMEOUT_DAEMON_START)
+        # 標準出力は想定した書式（アドレス・PID）の行だけを採用する。標準エラーは内容を記録しない
+        addr, printed_pid = "", None
+        if lines and DBUS_ADDRESS_RE.match(lines[0].strip()):
+            addr = lines[0].strip()
+        if len(lines) >= 2 and lines[1].strip().isdigit():
+            printed_pid = int(lines[1].strip())
+        stdout_diag = {"lines": len(lines), "address_format_ok": bool(addr),
+                       "pid_format_ok": printed_pid is not None}
+        stderr_diag = diag_stderr(read_small(err_path))
+        R.log("dbus-daemon launcher rc=%s timed_out=%s address=%s pid=%s stdout=%s stderr=%s" % (
+            rc, timed_out, addr or "-", printed_pid, json.dumps(stdout_diag), json.dumps(stderr_diag)))
         # 追跡: 自身の子孫に現れた dbus-daemon（--fork で親を失い、subreaper の自身に引き取られる）
         cands = self.new_descendants_with_exe("dbus-daemon")
         for pid in cands:
             self.track(pid, "dbus-daemon")
+        leftovers = self.track_new_descendants("dbus-launch-leftover")
         tracked = [p for p, t in self.tracked.items() if t["role"] == "dbus-daemon"]
-        R.info["dbus"] = {"launcher_rc": rc, "printed_address": addr, "printed_pid": printed_pid,
-                          "tracked_pids": tracked}
+        R.info["dbus"] = {"launcher_rc": rc, "launcher_timed_out": timed_out, "address": addr,
+                          "printed_pid": printed_pid, "tracked_pids": tracked, "other_descendants": leftovers,
+                          "stdout": stdout_diag, "stderr": stderr_diag}
+        if timed_out or rc != 0:
+            R.set("I1", FAIL, {"reason": "dbus-daemon launcher failed", "launcher_rc": rc,
+                               "launcher_timed_out": timed_out, "stderr": stderr_diag,
+                               "tracked": tracked, "other_descendants": leftovers})
+            raise Abort()
         addr_ok = addr == want or addr.startswith(want + ",")
         if not addr_ok:
             R.set("I1", FAIL, {"reason": "printed address is not the isolated socket",
-                               "printed_address": addr, "expected_prefix": want})
+                               "printed_address": addr or {"unexpected_format": stdout_diag},
+                               "expected_prefix": want})
             raise Abort()
         self.bus_address = want
         # I1
@@ -1073,7 +1322,7 @@ class M0:
             i1_ok = (stat.S_ISSOCK(sst.st_mode) and sst.st_uid == self.uid
                      and stat.S_IMODE(pst.st_mode) == 0o700 and pst.st_uid == self.uid)
         except OSError as e:
-            i1, i1_ok = {"socket": sock, "error": str(e)}, False
+            i1, i1_ok = {"socket": sock, "error": describe_exception(e)}, False
         R.set("I1", PASS if i1_ok else FAIL, i1)
         # T1（D-Bus 分）
         t1 = {"dbus_tracked": tracked,
@@ -1123,16 +1372,39 @@ class M0:
         env = self.daemon_env()
         env["DBUS_SESSION_BUS_ADDRESS"] = self.bus_address
         self.password = bytearray(base64.b64encode(os.urandom(32)))
-        _, rc, out_path, err_path = launch_forking(argv, env, os.path.join(self.tmp, "supervisor"),
-                                                   "gnome-keyring-daemon", stdin_data=bytes(self.password))
-        lines = wait_lines(out_path, 1, 3)
-        R.log("gnome-keyring-daemon launcher rc=%s stdout=%s stderr=%s" % (
-            rc, json.dumps(lines), json.dumps(read_small(err_path, 600))))
+        R.secrets.append(self.password)
+        self.track_new_descendants("other-descendant")
+        _, rc, out_path, err_path, timed_out = launch_forking(
+            argv, env, os.path.join(self.tmp, "supervisor"), "gnome-keyring-daemon",
+            stdin_data=bytes(self.password))
+        raw_lines = wait_lines(out_path, 1, 0 if timed_out else 3)
+        # 標準出力は GNOME_KEYRING_CONTROL=<パス> の行だけを採用する。標準エラーは内容を記録しない
+        printed_ctl, unexpected = [], 0
+        for x in raw_lines:
+            k, _, v = x.strip().partition("=")
+            if k == "GNOME_KEYRING_CONTROL" and SAFE_PATH_RE.match(v):
+                printed_ctl.append(v)
+            elif k == "SSH_AUTH_SOCK" and SAFE_PATH_RE.match(v):
+                pass
+            else:
+                unexpected += 1
+        stdout_diag = {"lines": len(raw_lines), "unexpected_lines": unexpected}
+        stderr_diag = diag_stderr(read_small(err_path))
+        R.log("gnome-keyring-daemon launcher rc=%s timed_out=%s control=%s stdout=%s stderr=%s" % (
+            rc, timed_out, printed_ctl, json.dumps(stdout_diag), json.dumps(stderr_diag)))
         cands = self.new_descendants_with_exe("gnome-keyring-daemon")
         for pid in cands:
             self.track(pid, "gnome-keyring-daemon")
+        leftovers = self.track_new_descendants("keyring-launch-leftover")
         tracked = [p for p, t in self.tracked.items() if t["role"] == "gnome-keyring-daemon"]
-        R.info["keyring"] = {"launcher_rc": rc, "printed": lines, "tracked_pids": tracked}
+        R.info["keyring"] = {"launcher_rc": rc, "launcher_timed_out": timed_out, "printed_control": printed_ctl,
+                             "tracked_pids": tracked, "other_descendants": leftovers,
+                             "stdout": stdout_diag, "stderr": stderr_diag}
+        if timed_out or rc != 0:
+            R.set("T1", FAIL, {"reason": "gnome-keyring-daemon launcher failed", "launcher_rc": rc,
+                               "launcher_timed_out": timed_out, "stderr": stderr_diag,
+                               "tracked": tracked, "other_descendants": leftovers})
+            raise Abort()
         if len(tracked) != 1:
             R.set("T1", FAIL, {"keyring_tracked": tracked})
             R.set("I3", FAIL, {"reason": "tracked gnome-keyring-daemon is not exactly one", "tracked": tracked})
@@ -1150,8 +1422,9 @@ class M0:
                 s = os.lstat(os.path.join(ctl, n))
                 ctl_items[n] = {"socket": stat.S_ISSOCK(s.st_mode), "uid": s.st_uid}
         except OSError as e:
-            ctl_items["<error>"] = str(e)
-        printed_ctl = [x.split("=", 1)[1] for x in lines if x.startswith("GNOME_KEYRING_CONTROL=")]
+            ctl_items["<error>"] = describe_exception(e)
+        ctl_items = {(k if re.match(r"^[A-Za-z0-9._<>-]{1,64}$", k) else "<unexpected-name>"): v
+                     for k, v in ctl_items.items()}
         i5_ok = (ctl_items.get("control", {}).get("socket") is True
                  and ctl_items["control"]["uid"] == self.uid
                  and printed_ctl in ([], [ctl]))
@@ -1177,12 +1450,22 @@ class M0:
         env = self.client_env()
         attrs = ["cc-muse-m0", self.session_id]
         self.test_value = bytearray(base64.b64encode(os.urandom(24)))
+        R.secrets.append(self.test_value)
         keyrings = os.path.join(self.tmp, "data", "keyrings")
         before = snapshot_dirs([keyrings])
         detail = {}
-        rc, _, err, to = run_cmd([st, "store", "--label=cc-muse-m0 test item"] + attrs, env,
-                                 stdin_data=bytes(self.test_value), timeout=TIMEOUT_SECRET_TOOL)
-        detail["store"] = {"rc": rc, "timeout": to, "stderr": err.decode("utf-8", "replace")[:300]}
+
+        def step(name, args, stdin_data=None):
+            rc, out, err, to = run_cmd([st] + args, env, stdin_data=stdin_data,
+                                       timeout=TIMEOUT_SECRET_TOOL, purpose="secret-tool " + name)
+            # 標準エラーは内容を記録しない（バイト数・行数・許可した定型メッセージの ID だけ）
+            detail[name] = {"rc": rc, "timeout": to, "stderr": diag_stderr(err)}
+            if to:
+                R.set("I8", FAIL, detail)
+                raise Abort()
+            return rc, out
+
+        rc, _ = step("store", ["store", "--label=cc-muse-m0 test item"] + attrs, bytes(self.test_value))
         after = snapshot_dirs([keyrings])
         i4 = {"dir": keyrings, "before": sorted((before[keyrings] or {}).get("files", {})),
               "after": sorted((after[keyrings] or {}).get("files", {})),
@@ -1190,22 +1473,29 @@ class M0:
         files_after = (after[keyrings] or {}).get("files", {})
         i4_ok = rc == 0 and bool(files_after) and bool(i4["changed"])
         R.set("I4", PASS if i4_ok else FAIL, i4)
+        self.test_hooks_after_store()
         self.pause("after_store")
-        rc2, out2, err2, to2 = run_cmd([st, "lookup"] + attrs, env, timeout=TIMEOUT_SECRET_TOOL)
+        rc2, out2 = step("lookup", ["lookup"] + attrs)
         match = rc2 == 0 and hmac.compare_digest(out2.rstrip(b"\n"), bytes(self.test_value))
-        detail["lookup"] = {"rc": rc2, "timeout": to2, "value_matches": match,
-                            "stderr": err2.decode("utf-8", "replace")[:300]}
+        detail["lookup"]["value_matches"] = match
         del out2
-        rc3, _, err3, to3 = run_cmd([st, "clear"] + attrs, env, timeout=TIMEOUT_SECRET_TOOL)
-        detail["clear"] = {"rc": rc3, "timeout": to3, "stderr": err3.decode("utf-8", "replace")[:300]}
-        rc4, out4, _, to4 = run_cmd([st, "lookup"] + attrs, env, timeout=TIMEOUT_SECRET_TOOL)
-        gone = rc4 != 0 and not out4 and not to4
-        detail["lookup_after_clear"] = {"rc": rc4, "timeout": to4, "item_gone": gone}
+        rc3, _ = step("clear", ["clear"] + attrs)
+        rc4, out4 = step("lookup_after_clear", ["lookup"] + attrs)
+        gone = rc4 != 0 and not out4
+        detail["lookup_after_clear"]["item_gone"] = gone
         del out4
-        i8_ok = rc == 0 and not to and match and rc3 == 0 and not to3 and gone
+        i8_ok = rc == 0 and match and rc3 == 0 and gone
         R.set("I8", PASS if i8_ok else FAIL, detail)
         if not (i4_ok and i8_ok):
             raise Abort()
+
+    def test_hooks_after_store(self):
+        """テスト用: 秘密情報を含む例外・ログ出力が、書き込まれる前に止まることを確かめる。"""
+        if self.args.test_log_secret:
+            R.log("test hook: this message embeds the test value %s" % self.test_value.decode("ascii"))
+        if self.args.test_inject_exception:
+            raise RuntimeError("test hook: injected failure carrying %s and %s" % (
+                self.test_value.decode("ascii"), self.password.decode("ascii")))
 
     def bus_connections(self):
         """補強材料: 専用 D-Bus の接続者がすべて自身の子孫か。"""
@@ -1266,18 +1556,22 @@ class M0:
             except Interrupted:
                 pass
         reap_all()
-        # 追跡外の子孫（プローブ・secret-tool の残りなど）も、自身の子孫であるため追跡に加える
+        # 追跡外の子孫（プローブ、タイムアウトした secret-tool やその子など）も、自身の子孫であるため追跡に加える
         for pid in sorted(descendants()):
             if pid not in self.tracked:
                 st = read_stat(pid)
                 if st and st["state"] not in ("Z", "X"):
                     self.track(pid, "other-descendant")
-        order = sorted(self.tracked, key=lambda p: {"gnome-keyring-daemon": 0, "other-descendant": 1,
+        order = sorted(self.tracked, key=lambda p: {"gnome-keyring-daemon": 0,
                                                      "dbus-daemon": 2}.get(self.tracked[p]["role"], 1))
         signalled, skipped = [], []
         for pid in order:
             t = self.tracked[pid]
             if not proc_alive_same(pid, t["ident"]["starttime"]):
+                continue
+            # 所有権の確認: 自身の子孫であり、かつ自身より後に起動したもの（開始前から存在したものではない）
+            if pid not in descendants() or t["ident"]["starttime"] < self.my_starttime:
+                skipped.append({"pid": pid, "role": t["role"], "reason": "ownership not confirmed"})
                 continue
             fd = t["pidfd"]
             if fd is None:
@@ -1299,7 +1593,7 @@ class M0:
             except ProcessLookupError:
                 pass
             except OSError as e:
-                skipped.append({"pid": pid, "role": t["role"], "reason": str(e)})
+                skipped.append({"pid": pid, "role": t["role"], "reason": describe_exception(e)})
         deadline = time.monotonic() + TIMEOUT_TERM_WAIT
         remaining = set(signalled)
         while remaining and time.monotonic() < deadline:
@@ -1311,6 +1605,16 @@ class M0:
             if remaining:
                 time.sleep(0.1)
         reap_all()
+        # T3: 自身が起動した直接の子（コマンド・起動元・fork）と追跡した子孫のすべてについて、終了を確認できたか
+        unconfirmed = []
+        for e in SPAWNED.values():
+            if not spawn_exited(e):
+                unconfirmed.append(public_spawn(e))
+        for pid, t in self.tracked.items():
+            fd = t["pidfd"]
+            gone = (fd is not None and pidfd_exited(fd, 0)) or not proc_alive_same(pid, t["ident"]["starttime"])
+            if not gone and pid not in SPAWNED:
+                unconfirmed.append({"pid": pid, "kind": "descendant", "role": t["role"]})
         for t in self.tracked.values():
             if t["pidfd"] is not None:
                 try:
@@ -1318,6 +1622,12 @@ class M0:
                 except OSError:
                     pass
                 t["pidfd"] = None
+        timed_out_cmds = [public_spawn(e) for e in SPAWNED.values() if e["timed_out"]]
+        t3 = {"spawned_total": len(SPAWNED), "tracked_total": len(self.tracked),
+              "unconfirmed": unconfirmed, "timed_out_commands": timed_out_cmds}
+        t3_ok = not unconfirmed
+        R.set("T3", PASS if t3_ok else FAIL, t3)
+        close_spawn_pidfds()
         not_exited = [{"pid": p, "role": self.tracked[p]["role"]} for p in sorted(remaining)]
         t2 = {"signalled": [{"pid": p, "role": self.tracked[p]["role"]} for p in signalled],
               "not_exited_after_15s": not_exited, "not_signalled": skipped, "sigkill_sent": False}
@@ -1331,17 +1641,17 @@ class M0:
         removed = False
         rm_detail = {"path": self.tmp}
         live_desc = [p for p in descendants() if (read_stat(p) or {}).get("state") not in ("Z", "X", None)]
-        if self.tmp and not live_desc and not skipped:
+        if self.tmp and not live_desc and not skipped and t3_ok:
             ok, why = self.safe_to_remove()
             rm_detail["checks"] = why
             if ok:
                 try:
                     shutil.rmtree(self.tmp)
                 except OSError as e:
-                    rm_detail["error"] = "%s: %s" % (type(e).__name__, e)
+                    rm_detail["error"] = describe_exception(e)
                 removed = not os.path.lexists(self.tmp)
         elif self.tmp:
-            rm_detail["kept_because"] = "processes remain"
+            rm_detail["kept_because"] = "processes remain or exit not confirmed"
             R.log("cleanup: プロセスが残っているため隔離ディレクトリを残す: %s" % self.tmp)
         rm_detail["removed"] = removed
         # R1: 残留確認
@@ -1356,7 +1666,7 @@ class M0:
         R.set("R1", PASS if r1_ok else FAIL, r1)
         self.cleanup_done = True
         R.log("cleanup: end")
-        return t2_ok and r1_ok
+        return t2_ok and r1_ok and t3_ok
 
     def safe_to_remove(self):
         why = {}
@@ -1502,7 +1812,27 @@ def parse_args(argv):
     p.add_argument("--test-pause-at", choices=PAUSE_PHASES, default=None,
                    help=argparse.SUPPRESS)
     p.add_argument("--test-bin-dir", default=None, help=argparse.SUPPRESS)
+    # 以下はテスト専用（結果は TEST MODE となり、M0 の結果として無効）
+    p.add_argument("--test-short-timeouts", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--test-inject-exception", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--test-log-secret", action="store_true", help=argparse.SUPPRESS)
     return p.parse_args(argv)
+
+
+def apply_test_options(args):
+    global TIMEOUT_DAEMON_START, TIMEOUT_DBUS_SEND, TIMEOUT_SECRET_TOOL, TIMEOUT_TERM_WAIT, TIMEOUT_AFTER_TERM
+    for flag, name in ((args.test_pause_at, "--test-pause-at"), (args.test_bin_dir, "--test-bin-dir"),
+                       (args.test_short_timeouts, "--test-short-timeouts"),
+                       (args.test_inject_exception, "--test-inject-exception"),
+                       (args.test_log_secret, "--test-log-secret")):
+        if flag and name not in R.test_mode:
+            R.test_mode.append(name)
+    if args.test_short_timeouts:
+        TIMEOUT_DAEMON_START = 3.0
+        TIMEOUT_DBUS_SEND = 3.0
+        TIMEOUT_SECRET_TOOL = 3.0
+        TIMEOUT_TERM_WAIT = 4.0
+        TIMEOUT_AFTER_TERM = 2.0
 
 
 def acquire_lock(log_root):
@@ -1535,6 +1865,7 @@ def main(argv):
     log_dir = os.path.join(args.log_root, "%s_%d" % (ts, os.getpid()))
     os.mkdir(log_dir, 0o700)
     R.open(log_dir)
+    apply_test_options(args)
 
     m0 = M0(args)
 
@@ -1564,8 +1895,10 @@ def main(argv):
             except Interrupted:
                 pass
     except Exception as e:  # 予期しない例外でも後片付けする
-        R.log("unexpected error: %s: %s" % (type(e).__name__, e))
-        R.set("X", FAIL, {"error": "%s: %s" % (type(e).__name__, e)})
+        # 例外のメッセージは秘密を含み得るため記録しない（種類・errno・発生箇所だけ）
+        desc = describe_exception(e)
+        R.log("unexpected error: %s" % json.dumps(desc))
+        R.set("X", FAIL, {"error": desc})
         if not m0.cleanup_done:
             try:
                 m0.cleanup()
@@ -1584,6 +1917,9 @@ def main(argv):
         interrupted = m0.pending_signal
 
     # S1: ログ・結果に秘密が現れないこと（プロセス側の確認は run の中で行う）
+    if R.blocked:
+        R.set("S1", FAIL, {"blocked_before_write": R.blocked,
+                           "note": "secret material reached the logging layer and was withheld"})
     if R.status("S1") != FAIL:
         R.set("S1", PASS if (m0.password or m0.test_value) else NOT_RUN,
               {"checked": "process cmdline/environ, log files"} if (m0.password or m0.test_value) else {})
@@ -1592,7 +1928,7 @@ def main(argv):
         if cid not in R.checks:
             R.checks[cid] = {"status": NOT_RUN, "detail": {}}
 
-    if R.status("T2") == FAIL or R.status("R1") == FAIL:
+    if R.status("T2") == FAIL or R.status("R1") == FAIL or R.status("T3") == FAIL:
         final = EXIT_CLEANUP_INCOMPLETE
     elif rc == EXIT_PRECONDITION:
         final = EXIT_PRECONDITION
@@ -1618,7 +1954,7 @@ def main(argv):
     summary_text = "\n".join(summary) + "\n"
 
     # 書き出す前に、結果・要約・ログに秘密が含まれないことを確認する
-    leak_targets = [os.path.join(log_dir, "m0.log")]
+    leak_targets = [os.path.join(log_dir, n) for n in sorted(os.listdir(log_dir))]
     secrets = [bytes(x) for x in (m0.password, m0.test_value) if x]
     leaked_text = any(s in result_text.encode() or s in summary_text.encode() for s in secrets)
     hits = m0.finish_leak_check(leak_targets)

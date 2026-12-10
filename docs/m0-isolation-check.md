@@ -27,9 +27,27 @@
 | 既存の D-Bus・キーリング・認証ブローカーを終了しない | シグナルを送るのは自身の子孫だけ（後述の T2）。既存のセッションバスには `NameHasOwner`・`GetNameOwner`・`GetConnectionUnixProcessID` の問い合わせだけを行う（サービスの起動を伴わない） |
 | OS のセキュリティ設定を変更しない | `ptrace_scope` は読むだけ（結果に記録） |
 | 既存のキーリングファイルを削除しない | 既存のキーリングディレクトリは、ファイル名・種類・サイズ・更新時刻・inode だけを見る（内容を読まない）。変化を検出しても戻さない |
-| 秘密情報をログに出さない | キーリングのパスワード（`os.urandom(32)`）とテスト用の値（`os.urandom(24)`）はメモリ上にだけ置き、標準入力でだけ渡す。結果を書く前に、ログ・結果・要約に含まれないことを自ら確認する（S1） |
-| 処理対象は自身が起動したプロセスだけ | 自身を subreaper にし、子孫（`/proc` の親子関係で自身につながるもの）だけを対象にする。停止は pidfd を取得し、取得後に starttime・uid・exe・boot_id を再確認してから `pidfd_send_signal(SIGTERM)` で行う。**SIGKILL は送らない** |
+| 秘密情報をログに出さない | キーリングのパスワード（`os.urandom(32)`）とテスト用の値（`os.urandom(24)`）はメモリ上にだけ置き、標準入力でだけ渡す。外部コマンドの出力と例外は 2.1 のとおり内容を記録しない。さらに、ログの各行・確認項目の詳細を書き込む前に秘密が含まれないかを調べ、含まれていれば書かずに止める（S1 は FAIL）。結果を書く前にも、ログディレクトリの全ファイル・結果・要約に含まれないことを確認する（S1） |
+| 処理対象は自身が起動したプロセスだけ | 自身を subreaper にし、子孫（`/proc` の親子関係で自身につながり、かつ自身より後に起動したもの）だけを対象にする。停止は pidfd を取得し、取得後に starttime・uid・exe・boot_id を再確認してから `pidfd_send_signal(SIGTERM)` で行う。自身が直接起動したコマンド・起動元は、起動直後（回収前で PID が再利用されない時点）に取得した pidfd で停止する。所有権を確認できないもの（`exe` を読めないものを含む）にはシグナルを送らず、失敗として報告し、隔離ディレクトリを残す。**SIGKILL は送らない** |
 | 成立しなければ停止する。自動フォールバックしない | subreaper・pidfd・隔離（C1〜C3・D0・I1〜I5・T1）のいずれかが成立しなければ、以降の処理を行わずに後片付けして失敗を報告する。既定のアドレス・既定の保存先での再試行はしない |
+
+### 2.1 外部コマンドの出力・例外の扱い
+
+| 対象 | 記録するもの | 記録しないもの |
+| --- | --- | --- |
+| `dbus-daemon`・`gnome-keyring-daemon`・`secret-tool`・`dbus-send` の標準エラー | バイト数・行数と、許可した定型メッセージ（`Address already in use`、`Failed to start message bus` など）に一致したパターンの ID | 標準エラーの本文 |
+| `dbus-daemon` の標準出力 | 書式（`unix:path=<パス>,guid=<16 進>`・PID）に一致した場合だけ、その値 | 書式に合わない行（行数だけ記録） |
+| `gnome-keyring-daemon` の標準出力 | `GNOME_KEYRING_CONTROL=<パス>`（パスの書式に一致した場合） | その他の行（行数だけ記録） |
+| `dbus-send` の失敗 | D-Bus のエラー名（`org.freedesktop.DBus.Error.*`）、終了コード、タイムアウト | メッセージ本文 |
+| `--version` | 1 行目が版の書式に一致した場合だけ、その行 | 書式に合わない出力（バイト数だけ記録） |
+| 例外 | 種類、`errno` の名前、発生箇所（ファイル名・行・関数名） | 例外のメッセージ |
+
+### 2.2 タイムアウトした子プロセス
+
+- 外部コマンド（`run_cmd`）がタイムアウトした場合、および `--fork` 型デーモンの起動元（`launch_forking`）が時間内に終了しない場合は、SIGTERM を送り 5 秒待つ。
+  終了しなければ「未終了」として記録し（ログと結果の T3）、後片付けで再度 SIGTERM の対象にする
+- 起動した直接の子（コマンド・起動元・プローブ）と追跡した子孫のすべてについて、終了（回収、または pidfd による終了の確認）を確認できない限り T3 は PASS にならず、M0 は成立しない（終了コード 4）
+- デーモンの起動元が失敗した場合（終了コードが 0 以外、またはタイムアウト）は、その時点で新しく現れた子孫をすべて記録してから停止し、後片付けで SIGTERM の対象にする
 
 `--install-packages` を指定した場合だけ、OS パッケージ（`gnome-keyring`・`libsecret-1-0`・`libsecret-tools`）を `apt-get` で導入する（設計 4.1 の実測済みの手順 2・3）。既定では導入せず、不足していれば終了コード 3 で止まる。
 
@@ -116,12 +134,13 @@ D=$(ls -1d /home/hatch/workspace/logs/cc-muse/m0/*_* | tail -n 1); cat "$D/summa
 | I7 | 既存のセッションバス（呼び出し元の `DBUS_SESSION_BUS_ADDRESS` が `unix:` の場合と `/run/user/<uid>/bus`）の `org.freedesktop.secrets` の所有者 PID が開始前と後で一致（無ければ「なし」のまま。既存のバスが無ければ成立） |
 | I8 | `store`・`lookup`（値が一致）・`clear` が成功し、`clear` の後の `lookup` で見つからない |
 | T1 | D-Bus・キーリングのデーモンがそれぞれ 1 つだけ子孫に現れ、自身に引き取られ（`ppid` が自身）、pidfd と識別情報（pid・starttime・boot_id・uid・exe・ppid・sid・pgid・祖先）を取得できる。D-Bus は `--print-pid` の出力と一致 |
-| T2 | 後片付けで、生存している子孫すべてに pidfd 経由で SIGTERM を送れ、15 秒以内に全て終了する（SIGKILL は送らない） |
+| T2 | 後片付けで、生存している子孫すべてに pidfd 経由で SIGTERM を送れ、15 秒以内に全て終了する（SIGKILL は送らない）。所有権を確認できない子孫があれば FAIL |
+| T3 | 自身が起動した直接の子（外部コマンド・デーモンの起動元・プローブ）と追跡した子孫のすべてについて、終了を確認できた。タイムアウトしたコマンドは `timed_out_commands` に記録する |
 | R1 | 後片付けの後に、自身の子孫、隔離ディレクトリ、隔離ディレクトリ内のパスを持つ UNIX ソケットが残っていない |
 | N1 | 開始前から存在した `dbus-daemon`・`gnome-keyring-d`・`unity` などのプロセスが、同じ starttime で生存している |
-| S1 | 子孫を含む全プロセスのコマンドライン・環境変数、ログ・結果・要約に、パスワード・テスト用の値が現れない |
+| S1 | 子孫を含む全プロセスのコマンドライン・環境変数、ログディレクトリの全ファイル・結果・要約に、パスワード・テスト用の値が現れない。ログの書き込み前の確認で止めた行・詳細が 1 つでもあれば FAIL |
 
-**M0 の成立**: 上記 18 項目がすべて PASS で、終了コードが 0 であること（`summary.txt` の 1 行目が `M0 PASS (exit 0)`）。
+**M0 の成立**: 上記 19 項目がすべて PASS で、終了コードが 0 であること（`summary.txt` の 1 行目が `M0 PASS (exit 0)`）。
 
 ## 6. 出力
 
@@ -157,6 +176,7 @@ M0 isolation check: M0 PASS (exit 0)
   I8  PASS    secret-tool の store・lookup・clear が成功する
   T1  PASS    D-Bus・キーリングのデーモンが監視プロセス（本プログラム）に引き取られ、識別情報を取得できる
   T2  PASS    後片付けで、追跡したプロセスが SIGTERM だけで終了する
+  T3  PASS    起動したすべての子プロセス・子孫の終了を確認できた（タイムアウトしたものを含む）
   R1  PASS    後片付けの後に子孫プロセス・隔離ディレクトリ・ソケットが残っていない
   N1  PASS    開始前から存在した D-Bus・キーリング・Unity 関連のプロセスが終了していない
   S1  PASS    パスワード・テスト用の値がログ・コマンドライン引数・環境変数に現れない
@@ -166,9 +186,9 @@ log: /home/hatch/workspace/logs/cc-muse/m0/<YYYYmmdd_HHMMSS>_<PID>
 `m0.log` の主な行（コンテナでの例）:
 
 ```text
-dbus-daemon launcher rc=0 stdout=["unix:path=/tmp/cc-muse-m0.XXXXXXXX/runtime/bus,guid=...", "<PID>"] stderr=""
+dbus-daemon launcher rc=0 timed_out=False address=unix:path=/tmp/cc-muse-m0.XXXXXXXX/runtime/bus,guid=... pid=<PID> stdout={"lines": 2, "address_format_ok": true, "pid_format_ok": true} stderr={"bytes": 0}
 tracked pid=<PID> role=dbus-daemon exe=/usr/bin/dbus-daemon ppid=<自身> ... pidfd=yes
-gnome-keyring-daemon launcher rc=0 stdout=["GNOME_KEYRING_CONTROL=/tmp/cc-muse-m0.XXXXXXXX/runtime/keyring"] stderr=""
+gnome-keyring-daemon launcher rc=0 timed_out=False control=['/tmp/cc-muse-m0.XXXXXXXX/runtime/keyring'] stdout={"lines": 1, "unexpected_lines": 0} stderr={"bytes": 0}
 tracked pid=<PID> role=gnome-keyring-daemon exe=/usr/bin/gnome-keyring-daemon ppid=<自身> ... pidfd=yes
 CHECK I4  PASS ...  detail: {"after": ["login.keyring", "user.keystore"], ...}
 cleanup: SIGTERM -> pid=<PID> role=gnome-keyring-daemon
@@ -183,7 +203,7 @@ cleanup: SIGTERM -> pid=<PID> role=dbus-daemon
 | 1 | 確認項目のいずれかが FAIL・NOT_RUN（後片付けは完了） |
 | 2 | 引数の誤り |
 | 3 | 前提条件を満たさない（パッケージ・コマンドの不足、別の M0 が実行中、ログディレクトリを作れない）。何も起動していない |
-| 4 | 後片付けが完了しない（T2・R1 が FAIL）。SIGTERM で終了しないプロセスや隔離ディレクトリが残っている |
+| 4 | 後片付けが完了しない（T2・T3・R1 のいずれかが FAIL）。SIGTERM で終了しないプロセス、終了を確認できない子プロセス、所有権を確認できない子孫、隔離ディレクトリのいずれかが残っている |
 | 129・130・143 | SIGHUP・SIGINT・SIGTERM で中断（後片付けは完了。完了しない場合は 4） |
 
 ## 7. 失敗した場合の対応
@@ -203,11 +223,12 @@ cleanup: SIGTERM -> pid=<PID> role=dbus-daemon
 | I4 | キーリングファイルが隔離ディレクトリにできない（`XDG_DATA_HOME` が効かない。U1）。I6 と合わせて、既定の場所に作られていないかを確認 |
 | I6 | 既存のキーリングディレクトリに変化があった。**検証プログラムは何も戻さない・削除しない**。`changes` に示されたファイル（名前・サイズ・更新時刻。内容は含まない）をユーザーが確認する。M0 の実行中に他の処理がキーリングを使った可能性もあるため、他の処理が無いときに再実行して再現するかを確認 |
 | I7 | 既存のセッションバスの `org.freedesktop.secrets` の所有者が変わった。既存のバスには問い合わせしかしていないため、他の処理の影響の可能性も含めて報告する |
-| I8 | `secret-tool` の操作が失敗。`stderr`（値は含まない）を報告 |
-| T1 | `--fork` したデーモンが子孫として見つからない、複数ある、引き取られていない、pidfd を取得できない。`tracked_pids`・識別情報を報告 |
-| T2・R1（終了コード 4） | SIGTERM で 15 秒以内に終了しないプロセスがある、または隔離ディレクトリが残った。**SIGKILL は送っていない**。結果の `not_exited_after_15s` の PID が `/tmp/cc-muse-m0.` を含むコマンドラインの `dbus-daemon`・`gnome-keyring-daemon` であることを `ps -o pid,ppid,lstart,comm -p <PID>` で確認したうえで手動で終了し、隔離ディレクトリ（`info.tmp_dir`）を確認して削除する |
+| I8 | `secret-tool` の操作が失敗。各操作の終了コード・タイムアウト・標準エラーの分類（`known` のパターン ID。本文は記録しない）を報告。本文が必要な場合は、秘密を扱わない状態で手動で再現する |
+| T1 | `--fork` したデーモンが子孫として見つからない、複数ある、引き取られていない、pidfd を取得できない、またはキーリングの起動元が失敗した。`tracked_pids`・`other_descendants`・識別情報・標準エラーの分類を報告 |
+| T2・T3・R1（終了コード 4） | SIGTERM で 15 秒以内に終了しないプロセスがある、または隔離ディレクトリが残った。**SIGKILL は送っていない**。結果の `not_exited_after_15s`（T2）・`unconfirmed`（T3）の PID が `/tmp/cc-muse-m0.` を含むコマンドラインの `dbus-daemon`・`gnome-keyring-daemon` であることを `ps -o pid,ppid,lstart,comm -p <PID>` で確認したうえで手動で終了し、隔離ディレクトリ（`info.tmp_dir`）を確認して削除する |
 | N1 | 開始前から存在したプロセスが終了した。検証プログラムは子孫以外にシグナルを送らないため、他の要因（ブローカーの自然終了など）を確認する。結果を報告する |
-| S1 | 秘密情報の露出を検出した。結果ファイルは判定だけに置き換えられる。報告し、実装を見直す |
+| S1 | 秘密情報の露出を検出した、またはログの書き込み前に秘密を含む行を止めた（`blocked_before_write`）。露出を検出した場合、結果ファイルは判定だけに置き換えられる。報告し、実装を見直す |
+| X | 予期しない例外。種類・`errno`・発生箇所だけが記録される（メッセージは記録しない）。後片付けは行われる |
 | 警告「以前の実行の隔離ディレクトリが残っている」 | 以前の M0 が SIGKILL などで後片付けできずに終了した跡。検証プログラムは削除しない。中のソケットを使うプロセスが無いことを確認して手動で削除する |
 
 **制限**: 検証プログラム自体が SIGKILL された場合（OOM killer を含む）は後片付けできない。その場合、D-Bus・キーリングのデーモンは init（または上位の subreaper）に引き取られて残る。
@@ -220,13 +241,25 @@ cleanup: SIGTERM -> pid=<PID> role=dbus-daemon
 
 | ケース | 確認内容 |
 | --- | --- |
-| normal | 全 18 項目 PASS、終了コード 0。擬似の既存バス・キーリングデーモンが生存し、所有者・ファイルが不変。I7・N1 が既存のものを記録。ログのモード |
+| normal | 全 19 項目 PASS、終了コード 0。擬似の既存バス・キーリングデーモンが生存し、所有者・ファイルが不変。I7・N1 が既存のものを記録。ログのモード |
 | interrupt_<phase>_<INT/TERM> | `after_dbus`・`after_keyring`・`after_store`・`before_cleanup` の各時点で SIGINT・SIGTERM。終了コード 130・143、T2・R1・I6・I7・N1 が PASS、隔離ディレクトリ・デーモンが残らない。`after_keyring` で `ps -eo args` とコマンドラインに秘密らしい値が無い |
 | dbus_ignores_address | `--address` を捨てる `dbus-daemon` のラッパー: I1 FAIL・終了コード 1、キーリングを起動しない（フォールバックしない）、後片付け完了 |
 | existing_keyring_modified | `store` の後に擬似の既存キーリングファイルを変更: I6 FAIL、変更したファイル・他のファイルをそのまま残す、変化を報告 |
 | term_ignored | SIGTERM を無視する子孫を残すキーリングのスタブ: 終了コード 4、`sigkill_sent: false`、隔離ディレクトリを残す（テストの後始末でスタブだけを停止） |
 | version_check_forks | `--version` で子孫を残すキーリングのスタブ: subreaper をパッケージ確認より前に設定しているため、その子孫も追跡され、後片付けで SIGTERM により終了する（init に逃げない） |
 | missing_tool | テスト用のマウント名前空間の中だけで `secret-tool` を隠す: P0 FAIL・終了コード 3、導入方法の案内、何も起動しない（名前空間の外の `secret-tool` は不変） |
+| cmd_timeout_child_remains | `secret-tool lookup` がタイムアウトし、SIGTERM で本体は終了するが子が残る: タイムアウトを記録、残った子を後片付けで SIGTERM、T2・T3・R1 PASS、I8 FAIL・終了コード 1 |
+| cmd_timeout_term_ignored | タイムアウトした `secret-tool` が SIGTERM を無視する: 未終了として記録（T3 の `unconfirmed`）、SIGKILL なし、終了コード 4、隔離ディレクトリを残す |
+| launcher_hangs | `dbus-daemon` の起動元が終了しない: SIGTERM で停止し終了を確認、I1 FAIL（`launcher_timed_out`）、キーリングは起動しない、終了コード 1 |
+| launcher_hangs_term_ignored | 起動元が SIGTERM を無視する: 未終了として記録、終了コード 4 |
+| keyring_start_fails_leaves_child | キーリングの起動元が `setsid` した子を残して失敗: 子を記録して後片付けで停止、標準エラーの本文を保存しない（バイト数のみ）、終了コード 1 |
+| dbus_start_fails_leaves_child | `dbus-daemon` の起動元が二重 fork した子を残して失敗: 同上。定型メッセージはパターン ID でだけ記録 |
+| stderr_contains_secret | キーリング・`secret-tool` のラッパーがパスワード・テスト用の値を標準エラーに出す: 値がログディレクトリのどのファイルにも、標準出力・標準エラーにも現れない。S1 PASS |
+| exception_contains_secret | 秘密を含むメッセージの例外を発生させる: 種類・発生箇所だけを記録し、値は現れない。後片付け完了、終了コード 1 |
+| log_secret_blocked | 秘密を含む行をログに書こうとする: 書き込み前に止め（`BLOCKED`）、S1 FAIL、値は現れない |
+
+追加の各ケースでも、擬似の既存セッションバス・キーリングデーモンの生存と所有者、既存キーリングファイルの不変を確認する。
+テストのスタブが残した、SIGTERM を無視するプロセスは、テストの後始末でだけ停止する（検証プログラムは SIGKILL を送らない）。
 | lock_busy | ロック中の起動: 終了コード 3、何も起動しない |
 | bad_args | 引数の誤り: 終了コード 2 |
 | test_mode_marked | `--test-bin-dir` 使用時に `TEST MODE` と表示 |
