@@ -62,7 +62,12 @@ TIMEOUT_TERM_WAIT = 15.0
 MAX_LIFETIME = 3 * 3600
 HEARTBEAT_INTERVAL = 5.0
 SCAN_INTERVAL = 0.2
-TRACKED_KEEP = 300          # 追跡記録に残す件数の目安（超えた分は終了済みの古い記録から外す）
+# 追跡記録の件数（終了済みの記録も cleanup の確認に使うため、自動では削除しない）
+TRACKED_JOB_LIMIT = 1000    # この件数に達したら、新しい Unity CLI ジョブを受け付けない
+TRACKED_HARD_LIMIT = 2000   # この件数に達したら、実行中の Unity CLI ジョブを停止する（記録はやめない）
+TRACKED_COUNT_MAX = 5000    # 読む側（inspect・stop-tracked）が受け付ける件数の上限（超えた記録は不正として扱う）
+TRACKED_FILE_MAX = 4 << 20  # 読む側が受け付ける追跡記録ファイルの大きさの上限（バイト）
+STOP_RESCAN_ROUNDS = 10     # 停止中に前の段の役割のプロセスが現れた場合に戻る回数の上限
 TIMEOUT_URL = 30.0          # auth login の URL の出現（起動から）
 TIMEOUT_LOGIN = 330.0       # auth login（URL の出現から）
 TIMEOUT_ACTIVATE = 120.0    # license activate
@@ -813,16 +818,19 @@ def tracked_pairs(session_id, boot_id, sup, entries):
 
 
 def load_tracked(path, session_id, boot_id):
-    """追跡記録を読む。セッション ID・boot_id が一致しなければ InvalidFile。"""
-    d = read_kv(path)
+    """追跡記録を読む。セッション ID・boot_id が一致しなければ InvalidFile。
+
+    ファイルの大きさ（TRACKED_FILE_MAX）・件数（TRACKED_COUNT_MAX）を超える記録は、安全に読めないため不正とする
+    （一部だけを読んで停止対象がないと判断しない）。"""
+    d = read_kv(path, limit=TRACKED_FILE_MAX)
     if d.get("session_id") != session_id or d.get("boot_id") != boot_id:
         raise InvalidFile("session_id/boot_id mismatch")
     try:
         n = int(d.get("count", ""))
     except ValueError:
         raise InvalidFile("count")
-    if n < 0 or n > 10000:
-        raise InvalidFile("count")
+    if n < 0 or n > TRACKED_COUNT_MAX:
+        raise InvalidFile("count exceeds %d" % TRACKED_COUNT_MAX)
     for k in ("supervisor_pid", "supervisor_starttime"):
         if not re.match(r"^[0-9]{1,20}$", d.get(k, "")):
             raise InvalidFile(k)
@@ -1221,6 +1229,10 @@ class Supervisor:
         self.last_heartbeat = 0.0
         self.handled_requests = set()
         self.runner = CommandRunner(self.log)
+        self.tracked_job_limit = int(getattr(a, "tracked_limit", TRACKED_JOB_LIMIT))
+        self.tracked_hard_limit = int(getattr(a, "tracked_hard_limit", TRACKED_HARD_LIMIT))
+        self.limit_state = ""      # "" / job_limit / hard_limit（supervisor/self の tracked_limit に記録する）
+        self.unreadable_logged = False
 
     # --- ログ・記録 ----------------------------------------------------------
 
@@ -1253,28 +1265,44 @@ class Supervisor:
                                           ("state", self.state), ("heartbeat_at", now_epoch())])
         self.last_heartbeat = time.monotonic()
 
-    def prune_tracked(self):
-        """終了済みの記録が増えすぎた場合に、古いものから外す（実行中・追跡不能の記録は外さない）。"""
-        excess = len(self.order) - TRACKED_KEEP
-        if excess <= 0 or self.state in ("stopping", "stopped", "stop_incomplete"):
-            return   # 停止中は外さない（停止結果に挙げた記録を追跡記録に残す）
-        keep = []
-        for k in self.order:
-            e = self.tracked[k]
-            if excess > 0 and e["state"] == "exited" and e.get("identified", True) and e.get("pidfd") is None:
-                del self.tracked[k]
-                if self.cur.get(e["pid"]) == k:
-                    del self.cur[e["pid"]]
-                excess -= 1
-                continue
-            keep.append(k)
-        self.order = keep
-
     def write_tracked(self):
-        self.prune_tracked()
+        # 終了済みの記録も削除しない（cleanup の整合性の確認・停止結果との照合に使う）
         entries = [self.tracked[k] for k in self.order]
         write_kv(self.path("tracked"), tracked_pairs(self.session_id, self.boot_id,
                                                      {"pid": self.me, "starttime": self.my_start}, entries))
+        size = -1
+        try:
+            size = os.path.getsize(self.path("tracked"))
+        except OSError:
+            pass
+        if (len(entries) > TRACKED_COUNT_MAX or size > TRACKED_FILE_MAX) and not self.unreadable_logged:
+            # 記録は続ける。読む側は不正として扱い、cleanup は 88（手動確認）になる。隠さずに記録する
+            self.unreadable_logged = True
+            self.info["tracked_limit"] = "unreadable:count=%d,size=%d" % (len(entries), size)
+            self.log("TRACKED RECORD TOO LARGE: count=%d size=%d (readers accept count<=%d size<=%d); "
+                     "records are kept, cleanup will require manual confirmation" % (
+                         len(entries), size, TRACKED_COUNT_MAX, TRACKED_FILE_MAX))
+            self.write_self()
+
+    def check_tracked_limit(self):
+        """追跡記録の件数の上限（新しいジョブの拒否・実行中のジョブの停止）。記録は削除しない。"""
+        n = len(self.order)
+        if n >= self.tracked_hard_limit and self.limit_state != "hard_limit":
+            self.limit_state = "hard_limit"
+            if not self.info.get("tracked_limit", "").startswith("unreadable"):
+                self.info["tracked_limit"] = "hard_limit_reached:%d" % n
+            self.log("tracked record limit: count=%d reached the hard limit %d; new Unity CLI jobs are refused and "
+                     "a running job is stopped (records are kept)" % (n, self.tracked_hard_limit))
+            self.write_self()
+        elif n >= self.tracked_job_limit and self.limit_state == "":
+            self.limit_state = "job_limit"
+            self.info["tracked_limit"] = "job_limit_reached:%d" % n
+            self.log("tracked record limit: count=%d reached %d; new Unity CLI jobs are refused (records are kept, "
+                     "cleanup is still possible)" % (n, self.tracked_job_limit))
+            self.write_self()
+        if self.limit_state == "hard_limit" and self.job is not None and not self.job.final \
+                and self.job.state != "terminating":
+            self.terminate_job("tracked_limit")
 
     # --- 追跡（8.3） ---------------------------------------------------------
 
@@ -1401,6 +1429,20 @@ class Supervisor:
                     fd, status, reason = None, "error", "test: pidfd_open error"
                 else:
                     fd, status, reason = open_verified(ident, self.boot_id_file)
+                    # 識別情報の読み取りと pidfd の取得の間に exec した（実行ファイルが変わった）場合は、同じプロセス
+                    # （PID・starttime が同じ）の識別情報を読み直して取り直す。読み直しても一致しなければ追跡不能とする
+                    for _retry in range(5):
+                        if fd is not None or reason != "exe mismatch":
+                            break
+                        time.sleep(0.02)
+                        try:
+                            again = identity(pid, self.boot_id)
+                        except Unreadable:
+                            break
+                        if again is None or again["starttime"] != ident["starttime"] or not again["exe"]:
+                            break
+                        ident = again
+                        fd, status, reason = open_verified(ident, self.boot_id_file)
                 if status == "gone":
                     return False
                 if fd is None:
@@ -1483,6 +1525,7 @@ class Supervisor:
         changed = self.refresh_exec() or changed
         if changed:
             self.write_tracked()
+            self.check_tracked_limit()
         self.poll_job()
         self.drain()
         if time.monotonic() - self.last_heartbeat >= HEARTBEAT_INTERVAL:
@@ -1689,46 +1732,63 @@ class Supervisor:
             self.job.final_reason = "stop"
             self.log("stop: Unity CLI job %s attempt=%s is running; it is stopped first" % (self.job.kind, self.job.attempt))
         results = {"stopped": [], "not_exited": [], "unidentified": [], "already_exited": []}
-        # 停止の順序（7.7）: 認証ブローカー → Unity CLI → その他 → キーリング → D-Bus
-        groups = [("broker",), ("unity-cli",), ("other",), ("gnome-keyring-daemon",), ("dbus-daemon",)]
-        for _round in range(3):
+        # 停止の順序（7.7）: Unity CLI → 認証ブローカー → その他 → キーリング → D-Bus。
+        #   ブローカーを起動・再起動し得るのは実行中の Unity CLI のため、先に CLI を止めて終了を待ち、その後に子孫を
+        #   走査し直してから（CLI の終了処理の間に起動・再生成されたブローカーも記録してから）ブローカーを止める。
+        #   各段の後に走査し直し、前の段の役割のプロセスが新たに現れた場合はその段に戻る（戻る回数には上限を設ける）。
+        levels = [("unity-cli",), ("broker",), ("other",), ("gnome-keyring-daemon",), ("dbus-daemon",)]
+        attempted = set()     # SIGTERM を送った・識別できなかった・既に終了していた記録（再送しない）
+        back_rounds = 0
+        passes = 0
+        capped = False
+        i = 0
+        while i < len(levels):
             self.reap()
             self.scan()
             self.refresh_exec()
-            any_signalled = False
-            for roles in groups:
-                # SIGTERM の後に終了しなかったものには再送しない（猶予を重ねて待たない）
-                keys = [k for k in self.order if self.tracked[k]["role"] in roles and self.tracked[k]["state"] == "running"
-                        and k not in results["not_exited"]]
-                signalled = []
-                for k in keys:
-                    r = self.term_one(k)
-                    if r == "signalled":
-                        signalled.append(k)
-                    elif r == "gone":
-                        results["already_exited"].append(k)
-                    elif r == "unidentified" and k not in results["unidentified"]:
-                        results["unidentified"].append(k)
-                if signalled:
-                    any_signalled = True
-                    self.wait_exit(signalled)
-                    for k in signalled:
-                        e = self.tracked[k]
-                        if e["state"] == "running":
-                            if k not in results["not_exited"]:
-                                results["not_exited"].append(k)
-                            e["result"] = "not_exited_after_sigterm"
-                        else:
-                            results["stopped"].append(k)
-                            e["result"] = "stopped"
-                self.poll_job()
-            self.reap()
-            self.scan()
-            new = [k for k in self.order if self.tracked[k]["state"] == "running"
-                   and self.tracked[k]["role"] != "untrackable"
-                   and k not in results["not_exited"] and k not in results["unidentified"]]
-            if not new or not any_signalled:
-                break
+            self.write_tracked()
+            pending = [k for k in self.order if self.tracked[k]["state"] == "running" and k not in attempted]
+            earlier = [j for j in range(i) if any(self.tracked[k]["role"] in levels[j] for k in pending)]
+            if earlier and not capped:
+                back_rounds += 1
+                self.log("stop: new %s process(es) appeared after stopping later stages; going back (round %d)" % (
+                    levels[earlier[0]][0], back_rounds))
+                i = earlier[0]
+            keys = [k for k in pending if self.tracked[k]["role"] in levels[i]]
+            if not keys:
+                i += 1
+                continue
+            signalled = []
+            for k in keys:
+                attempted.add(k)
+                r = self.term_one(k)
+                if r == "signalled":
+                    signalled.append(k)
+                elif r == "gone":
+                    results["already_exited"].append(k)
+                elif r == "unidentified" and k not in results["unidentified"]:
+                    results["unidentified"].append(k)
+            if signalled:
+                self.wait_exit(signalled)
+                for k in signalled:
+                    e = self.tracked[k]
+                    if e["state"] == "running":
+                        results["not_exited"].append(k)
+                        e["result"] = "not_exited_after_sigterm"
+                    else:
+                        results["stopped"].append(k)
+                        e["result"] = "stopped"
+            self.poll_job()
+            passes += 1
+            if not capped and (back_rounds >= STOP_RESCAN_ROUNDS or passes >= STOP_RESCAN_ROUNDS * len(levels)):
+                capped = True
+                self.log("stop: processes keep appearing (rescan limit reached); the remaining stages are signalled once "
+                         "and anything still running is reported")
+            if capped:
+                i += 1
+            # capped でなければ同じ段をもう一度確認する（同じ役割のプロセスが新たに現れていれば、それも止める）
+        self.reap()
+        self.scan()
         # 追跡不能なプロセスにはシグナルを送らない。他のプロセスの停止に伴って終了するかを猶予の間だけ待つ
         untrackable = [k for k in self.order if self.tracked[k]["role"] == "untrackable"]
         deadline = time.monotonic() + self.term_wait
@@ -1859,6 +1919,8 @@ class Supervisor:
             return "job_running"
         if self.running("unity-cli"):
             return "previous_cli_still_running"
+        if len(self.order) >= self.tracked_job_limit or self.limit_state:
+            return "tracked_limit"
         return None
 
     def start_job(self, kind, attempt, request_id):
@@ -2894,7 +2956,9 @@ def cmd_stop_tracked(a):
         print("result\tpidfd_unavailable")
         return EXIT_PRECONDITION
     # 停止の順序（7.7）: 認証ブローカー → Unity CLI → その他 → キーリング → D-Bus
-    order = {"broker": 0, "unity-cli": 1, "other": 2, "untrackable": 2, "gnome-keyring-daemon": 3, "dbus-daemon": 4}
+    # 停止の順序は stop_all と同じ（Unity CLI → ブローカー → その他 → キーリング → D-Bus）。監視プロセスの消失後は
+    # 新しい子孫を引き取れないため走査し直しはできない。追跡外のブローカーは inspect が報告する
+    order = {"unity-cli": 0, "broker": 1, "other": 2, "untrackable": 2, "gnome-keyring-daemon": 3, "dbus-daemon": 4}
     idx = sorted(range(len(entries)), key=lambda i: order.get(entries[i]["role"], 2))
     results = {}
     for level in sorted(set(order.get(entries[i]["role"], 2) for i in idx)):
@@ -2988,6 +3052,8 @@ def parse_args(argv):
     s.add_argument("--login-timeout", type=positive_float, default=TIMEOUT_LOGIN)
     s.add_argument("--activate-timeout", type=positive_float, default=TIMEOUT_ACTIVATE)
     s.add_argument("--status-timeout", type=positive_float, default=TIMEOUT_STATUS)
+    s.add_argument("--tracked-limit", type=int, default=TRACKED_JOB_LIMIT)
+    s.add_argument("--tracked-hard-limit", type=int, default=TRACKED_HARD_LIMIT)
 
     s = sub.add_parser("baseline")
     common(s)

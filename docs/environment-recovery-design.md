@@ -513,9 +513,10 @@ URL が 30 秒以内に現れない場合は、監視プロセスに CLI の停�
 | --- | --- | --- |
 | `exited` かつ `exit_code=0` | サインイン成功 | `logged_in`、0 |
 | `exited` かつ `exit_code≠0` | サインイン失敗 | `prepared`、84 |
-| `timed_out`・`cancelled` | タイムアウト・中止 | `prepared`、84 |
+| `timed_out`・`cancelled` かつ `cli_exited=yes` | タイムアウト・中止 | `prepared`、84 |
+| `timed_out`・`cancelled` かつ `cli_exited=no`（SIGTERM の後も CLI が終了していない） | **結果不明**（7.11） | `login_started` のまま、89。追加の login は受け付けない |
 | `running` で、監視プロセスが生存・識別情報一致・`heartbeat_at` が 30 秒以内 | 待機を続ける | — |
-| `running` のまま期限 + 30 秒を過ぎた | 結果不明 | 監視プロセスに CLI の停止を依頼、`prepared`、89 |
+| `running` のまま期限 + 30 秒を過ぎた | 監視プロセスに CLI の停止を依頼し、試行の完了（最終結果と `cli_exited=yes`）を待つ（SIGTERM 後の猶予 + 10 秒） | 完了を確認できれば最終結果で判定。確認できなければ**結果不明**: `login_started` のまま、89（7.11） |
 | 監視プロセスが消失（8.5 の再確認で一致しない・存在しない）し、最終結果がない | **終了コード不明**。安全側で停止 | `cleanup_pending`、89 |
 | 結果ファイルがない・読めない・セッション ID や boot_id が一致しない | 結果不明 | 状態は変えずに 89 |
 
@@ -524,7 +525,7 @@ URL が 30 秒以内に現れない場合は、監視プロセスに CLI の停�
 #### タイムアウト・中断・後片付け
 
 - タイムアウトは監視プロセスが管理する。期限を過ぎたら CLI に SIGTERM を送り（8.5）、15 秒で終了しなければ報告して `state=timed_out` を書く（SIGKILL は送らない）
-- `login`（URL 表示前）の中断: 監視プロセスに CLI の停止を依頼してから終了する（状態は `prepared`）
+- `login`（URL 表示前）の中断: 監視プロセスに CLI の停止を依頼し、CLI の終了と試行の完了を確認できた場合だけ `prepared` に戻す。確認できなければ `login_started` のまま（結果不明。7.11）
 - `login --detach` の終了後・`login-wait` の中断: CLI と監視プロセスは動作を続ける。`login-wait` を再実行して判定できる
 - 監視プロセスの消失: 監視プロセスが起動時から追跡していたプロセスの記録（8.3）は残るため、`cleanup` はその記録に基づいて 8.5 の確認を行う。確認できないものは終了させず報告する
 - URL の一時ファイルは、表示直後・判定後・`cleanup` のいずれかで必ず削除する
@@ -559,7 +560,7 @@ URL が 30 秒以内に現れない場合は、監視プロセスに CLI の停�
 ### 7.7 cleanup
 
 1. 監視プロセスの識別情報を再確認し（8.5）、停止を依頼する（`supervisor/request` に `stop` を書いて SIGUSR1。応答がなければ SIGTERM）
-2. 監視プロセスは、自身が起動時から追跡しているプロセスを 8.5 の手順で停止する（認証ブローカー → ログイン CLI の残り → キーリング → D-Bus の順）。
+2. 監視プロセスは、自身が起動時から追跡しているプロセスを 8.5 の手順で停止する（**実行中の Unity CLI → 認証ブローカー → その他 → キーリング → D-Bus** の順。理由は 7.11「停止の順序」）。
    結果（停止したもの、終了しなかったもの、識別できなかったもの）を `supervisor/stop-result` に原子的に書いて終了する
 3. 監視プロセスが消失している場合は、状態ファイルと `supervisor/tracked`（8.3）の記録に基づき、スクリプト自身が 8.5 の確認を行って停止する
 4. すべての停止を確認できたら、URL・結果ファイルを含む隔離ディレクトリを削除する（6.2）
@@ -666,11 +667,15 @@ CLI の終了は `waitpid`（subreaper の回収処理）で受け取る（`Pope
 
 ```
 prepared ─login（URL 表示）→ login_started ─login-wait（exit 0）→ logged_in ─activate（Personal・Assigned）→ activated ─cleanup→ cleaned ─verify（有効）→ verified
- ↑   │                        │                                  │
- │   └ URL が出ない・失敗（84）  ├ 失敗・timed_out・cancelled（84）→ prepared   ├ activate 失敗（85）・status 不一致（86）→ logged_in のまま
- │                            ├ 期限 + 30 秒で未確定（89）→ prepared       └ 成否不明 → activate_state=unknown（次回は status を先に確認）
+ ↑                            │                                  │
+ │                            ├ 試行の完了を確認（CLI 終了済み）: 失敗・timed_out・cancelled・URL なし（84）→ prepared
+ │                            │                                  ├ activate 失敗（85）・status 不一致（86）→ logged_in のまま
+ │                            │                                  └ 成否不明 → activate_state=unknown（次回は status を先に確認）
  └────────────────────────────┤ 監視プロセスの消失（89）→ cleanup_pending
-                              └ heartbeat の途絶・結果ファイルの不正（89）→ 状態は変えない
+                              └ 結果不明（89）→ login_started のまま（追加の login は 80 で拒否。login-wait で再確認・cleanup で終了）:
+                                CLI が SIGTERM の後も終了しない、停止依頼後に終了を確認できない、依頼に応答がない、
+                                heartbeat の途絶、結果ファイルの欠落・破損・不一致
+login は依頼を送る前に login_started にする（URL の表示前でも）。prepared に戻すのは試行の完了を確認できた場合と、依頼が受け付けられなかった場合（CLI 未起動）だけ
 login・activate 直前の隔離の再確認の失敗（83）→ 後片付け → aborted（未完了なら cleanup_pending）
 cleanup: activated（または activate_state=ok）からは cleaned、それより前は aborted、未完了は cleanup_pending（88）
 verify: 無効（198）→ 87、判定不能 → 90（いずれも cleaned のまま。再実行できる）
@@ -687,7 +692,10 @@ verify: 無効（198）→ 87、判定不能 → 90（いずれも cleaned の�
 | 認証ブローカーの識別 | 8.3: 起動時から追跡した子孫 | 所有の根拠は従来どおり継続追跡だけで、役割（表示・停止順）の判定にだけ、コマンドラインに `--internal-auth-broker-serve` を含むかを使う（記録はしない）。開始後に現れた追跡外のブローカー（同じ引数）は `inspect` で `untracked_broker` として報告するだけで、シグナルを送らない |
 | exec 後の識別情報 | 8.4 | fork 直後に記録した子孫が後から exec した場合、pidfd が終了しておらず starttime が一致するときに限り、実行ファイル・役割を更新する |
 | PID の再利用 | 8.4 | 走査で、記録済みの PID が終了済み、または starttime が異なる場合は、別の記録として追加する（古い記録は終了済みにする） |
-| 追跡記録の件数 | 8.3 | 終了済み・pidfd を閉じた記録が 300 件を超えた場合、古いものから追跡記録から外す（停止処理の間は外さない）。CLI のスタブ・実際の CLI が短命のプロセスを多数起動しても記録が増え続けないようにするため |
+| 追跡記録の件数（PR #13 レビュー対応） | 8.3 | 終了済みの記録も**自動では削除しない**（cleanup の整合性の確認・停止結果との照合に必要なため）。件数が 1000 に達したら新しい Unity CLI の依頼を拒否し（`tracked_limit`。スクリプトは 80・状態 `prepared`・理由 `login_refused:tracked_limit`）、2000 に達したら実行中の Unity CLI を停止する（結果の理由 `tracked_limit`）。いずれも記録・子孫の追跡は続け、ブローカーを見失わない。到達は監視プロセスのログと `supervisor/self` の `tracked_limit` に記録し、`status` に表示する。cleanup は上限に関係なく実行できる。読む側（`inspect`・`stop-tracked`）は 4 MiB・5000 件を超える追跡記録を不正として扱い（一部だけを読んで判断しない）、cleanup は 88。監視プロセスは超えたことをログと `supervisor/self` に記録する |
+| ログインの結果不明（PR #13 レビュー対応） | 7.4・10.3 | 依頼を送る前に `login_started` にし、`prepared` に戻すのは、結果ファイル（セッション ID・boot_id・試行番号・依頼 ID・監視プロセスの PID・starttime を照合）が最終結果で `cli_exited=yes` の場合だけとした。停止を依頼しただけ・SIGTERM を送っただけでは戻さない。URL 発行のタイムアウト、login-wait の期限切れ、URL 表示前の Ctrl+C では、停止を依頼した後に試行の完了を待ち（SIGTERM 後の猶予 + 10 秒）、確認できなければ結果不明（89・`login_started`）として保持する。結果不明の間は追加の login を 80 で拒否し、自動で再試行しない。監視プロセスは、終了しなかった CLI が後で終了したときに結果ファイルの `cli_exited` を更新するため、`login-wait` の再実行で判定し直せる。監視プロセスの消失は `cleanup_pending` |
+| 停止の順序（PR #13 レビュー対応） | 7.7: ブローカー → ログイン CLI の残り | **Unity CLI → ブローカー → その他 → キーリング → D-Bus** に統一した（7.7・README・`license_supervisor.py` の `stop_all`・`stop-tracked`）。理由: ブローカーを起動・再起動し得るのは実行中の Unity CLI であり、ブローカーを先に止めると、動いている CLI が代わりのブローカーを起動し得る。CLI を先に止めて終了を待ち、子孫を走査し直してから（CLI の終了処理の間に起動されたブローカーも引き取って記録してから）ブローカーを止める。各段の後に走査し直し、前の段の役割のプロセスが新たに現れたらその段に戻り、同じ段に新たに現れたものも止める（戻る・繰り返す回数には上限 10 を設け、超えた場合は残りを報告して 88）。CLI が SIGTERM で終了しなくても、後の段の停止は続ける。監視プロセスの消失後（`stop-tracked`）は同じ順序で、走査し直しはできないため、追跡外のブローカーは報告だけ行う |
+| exec の途中の子孫の記録 | 8.4 | 識別情報の読み取りと pidfd の取得の間に子孫が exec した（実行ファイルが変わった）場合、同じ PID・starttime のプロセスの識別情報を読み直して取り直す（最大 5 回）。以前は追跡不能として記録され、シグナルを送れずに cleanup が 88 になることがあった |
 | login-wait の heartbeat 途絶 | 7.4 の表に明記なし | 結果ファイル・監視プロセスの heartbeat が 30 秒を超えて途絶えた場合は、状態を変えずに 89（再実行で判定できる） |
 | URL 表示前の login の中断 | 10.3: CLI の停止を依頼、`prepared` | 同じ。試行回数は依頼の前に加算しているため 1 回分を消費する（自動で再試行しないため、URL を受け取れなかった試行も数える） |
 | activate の中断 | 10.3: 直接の子に SIGTERM | 監視プロセスに停止（`cancel`）を依頼する。`activate_state=unknown` とし、次回は status を先に確認する |
@@ -854,7 +862,7 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 | `prepare`（監視プロセス起動前） | 作成した隔離ディレクトリを削除 | `aborted` |
 | `prepare`（監視プロセス起動後） | 監視プロセスに停止を依頼（7.7 の手順）し、完了を確認できれば隔離ディレクトリを削除 | `aborted`（未完了なら `cleanup_pending`） |
 | `prepare`（隔離の検証の失敗） | 6.8 と同じ | 同上 |
-| `login`（URL 表示前） | 監視プロセスに CLI の停止を依頼 | `prepared` |
+| `login`（URL 表示前） | 監視プロセスに CLI の停止を依頼し、CLI の終了と試行の完了を確認する | `prepared`（確認できなければ `login_started` のまま。結果不明） |
 | `login --detach`（URL 表示後に終了した後） | 対象外（CLI と監視プロセスは意図的に動作を続ける） | `login_started` |
 | `login-wait` | 何もしない（待機をやめるだけ。再実行で判定できる） | 変更なし |
 | `activate` | 監視プロセスに実行中の `unity-cli` の停止（SIGTERM）を依頼する。有効化の成否は不明として `activate_state=unknown` を記録し、次回は `license status` を先に確認する | `logged_in` |
@@ -968,13 +976,13 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 | 81 | パッケージ導入の失敗・タイムアウト。理由（`apt_lock_timeout`・`apt_lock_contention`・`apt_failed`・`apt_timeout`・`dpkg_interrupted`・`packages_missing_after_install`）をログと状態ファイルに記録する（7.2.1） |
 | 82 | D-Bus・キーリング・監視プロセスの起動失敗（`dbus-daemon`・`python3` がない、subreaper・pidfd が使えない場合を含む） |
 | 83 | 隔離の検証の失敗（6.7 の I1〜I8。`secret-tool` による確認の失敗を含む）。Unity CLI は起動していない |
-| 84 | ユーザーの準備未完了、URL が出力されない、サインインの失敗・タイムアウト・中止、試行回数超過 |
+| 84 | ユーザーの準備未完了、URL が出力されない、サインインの失敗・タイムアウト・中止（いずれも CLI の終了を確認した場合）、試行回数超過 |
 | 85 | `license activate` の失敗（有効化上限の可能性を含む）・タイムアウト。activate 中の監視プロセスの消失（`cleanup_pending`） |
 | 86 | `license status` が Unity Personal / Assigned でない、または判定できない（成否不明の activate の後の確認を含む） |
 | 87 | コールド状態での Unity Editor 起動確認でライセンス無効（198） |
 | 90 | コールド状態での Unity Editor 起動確認で判定できない（タイムアウト・その他の失敗。STEP 9-3b-3 で追加。7.11） |
 | 88 | 後片付けの未完了（識別できない・終了しないプロセス、削除できないディレクトリ） |
-| 89 | ログインの結果不明（監視プロセスの消失、結果ファイルの欠落・不一致、期限超過） |
+| 89 | ログインの結果不明（監視プロセスの消失、依頼への応答なし、結果ファイルの欠落・破損・不一致、heartbeat の途絶、SIGTERM 後も CLI が終了しない・停止依頼後に終了を確認できない）。消失以外は `login_started` のまま保持し、追加の login を拒否する |
 | 130 / 143 | SIGINT / SIGTERM による中断 |
 
 ## 12. run_pipeline.sh との役割分担

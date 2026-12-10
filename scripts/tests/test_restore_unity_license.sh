@@ -102,16 +102,26 @@ make_unity_stubs() {
         cat <<'STUB'
 R="$(cd "$(dirname "$0")/../../.." && pwd)"
 S="$R/stub"
+# 待機に sleep を使わない（待機のたびに子プロセスを作ると、監視プロセスの追跡記録が増え続けるため）
+exec {SNZ}<> <(:)
+snooze() { read -r -t "$1" -u "${SNZ}" _ || true; }
+spawn_broker() { ( setsid "$0" --internal-auth-broker-serve </dev/null >/dev/null 2>&1 & ); }
 if [[ "${1:-}" == --internal-auth-broker-serve ]]; then
     echo "$$" >>"$S/broker-pids"
-    if [[ -e "$S/broker-ignore-term" ]]; then trap '' TERM; else trap 'echo "broker-term $$" >>"$S/cli-term"; exit 0' TERM; fi
+    broker_term() {
+        echo "broker-term $$" >>"$S/cli-term"
+        # 終了の直前に代わりのブローカーを 1 回だけ起動する（ブローカーの再生成）
+        if [[ -e "$S/broker-respawn-once" ]]; then rm -f "$S/broker-respawn-once"; spawn_broker; echo "broker-respawn $$" >>"$S/cli-term"; fi
+        exit 0
+    }
+    if [[ -e "$S/broker-ignore-term" ]]; then trap '' TERM; else trap broker_term TERM; fi
     [[ -e "$S/broker-pipe" ]] && echo "broker started"
-    while :; do sleep 0.2; [[ -e "$S/broker-pipe" ]] && echo "broker heartbeat $RANDOM"; done
+    while :; do snooze 0.2; [[ -e "$S/broker-pipe" ]] && echo "broker heartbeat $RANDOM"; done
 fi
 if [[ "${1:-}" == --helper ]]; then
     echo "$$" >>"$S/helper-pids"
     trap 'exit 0' TERM
-    while :; do sleep 0.2; done
+    while :; do snooze 0.2; done
 fi
 key="${1:-}-${2:-}"
 printf '%s\n' "$*" >>"$S/cli-calls"
@@ -119,17 +129,25 @@ printf '%s\n' "$*" >>"$S/cli-calls"
 echo "$key $$" >>"$S/cli-pids"
 mode=ok
 if [[ -s "$S/mode.$key" ]]; then mode="$(head -n 1 "$S/mode.$key")"; sed -i '1d' "$S/mode.$key"; fi
-on_term() { echo "term $key $$" >>"$S/cli-term"; exit 143; }
+on_term() {
+    echo "term $key $$" >>"$S/cli-term"
+    # CLI の終了処理の中でブローカーを起動する（CLI の停止後にブローカーが再生成される場合）
+    if [[ -e "$S/cli-spawn-broker-on-term" ]]; then spawn_broker; echo "cli-respawn $$" >>"$S/cli-term"; fi
+    exit 143
+}
 trap on_term TERM
-forever() { while :; do sleep 0.1; done; }
-wait_approve() { while [[ ! -e "$S/approve" ]]; do sleep 0.1; done; }
+forever() { while :; do snooze 0.1; done; }
+wait_approve() { while [[ ! -e "$S/approve" ]]; do snooze 0.1; done; }
 case "$key" in
 auth-login)
     case "$mode" in
         ignore-term) trap '' TERM; echo "Open: $URL"; forever ;;
         nourl-fail) echo "Error: network unreachable"; exit 2 ;;
         nourl-hang) echo "Starting sign-in"; forever ;;
+        nourl-ignore-term) trap '' TERM; echo "Starting sign-in"; forever ;;
         hang) echo "Visit $URL"; forever ;;
+        hang-broker) echo "Visit $URL"; spawn_broker; forever ;;
+        hang-broker-ignore-term) echo "Visit $URL"; spawn_broker; trap '' TERM; forever ;;   # 無視の設定をブローカーに引き継がない
     esac
     echo "Opening the browser for sign-in"
     echo "If the browser does not open, visit: $URL"
@@ -139,7 +157,7 @@ auth-login)
     wait_approve
     case "$mode" in
         fail) echo "Error: authentication failed"; exit 3 ;;
-        ok-broker) ( setsid "$0" --internal-auth-broker-serve </dev/null >/dev/null 2>&1 & ) ;;
+        ok-broker) spawn_broker ;;
         ok-broker-pipe) touch "$S/broker-pipe"; ( setsid "$0" --internal-auth-broker-serve </dev/null 2>/dev/null & ) ;;
     esac
     echo "Logged in successfully as tester@example.invalid"
@@ -1634,12 +1652,37 @@ t_login_term_ignored() {
     echo ignore-term >"${R}/stub/mode.auth-login"
     run login --user-ready --detach; expect_rc 0
     local cli2; cli2="$(cli_pid_of auth-login)"
-    run login-wait; expect_rc 84; expect_out 'SIGTERM の後も終了していません'
+    # SIGTERM を送っただけ（CLI が終了していない）では prepared に戻さない: 結果不明（89）、login_started のまま
+    run login-wait; expect_rc 89; expect_phase login_started; expect_out 'SIGTERM の後も終了していません'
+    expect_out '結果不明として扱います'
+    [[ "$(state_val reason)" == login_timed_out_cli_not_exited ]] && ok "reason recorded" || ng "reason $(state_val reason)"
     expect_alive "${cli2}" "CLI ignoring SIGTERM is not killed (no SIGKILL)"
-    # 終了しない CLI がある間は、次のサインインを受け付けない
-    run login --user-ready --detach; expect_rc 84; expect_out 'previous_cli_still_running'
+    # 結果不明の間は追加の login を受け付けない（CLI も起動しない）
+    local calls; calls="$(cli_calls "auth login")"
+    run login --user-ready --detach; expect_rc 80; expect_out '追加の login は受け付けません'
+    [[ "$(cli_calls "auth login")" == "${calls}" ]] && ok "no additional CLI started" || ng "additional CLI started"
+    run login-wait; expect_rc 89; expect_phase login_started
+    # （テストの外部操作で）CLI が終了すると、監視プロセスが終了を記録し、login-wait の再実行で試行の完了を確認できる
+    kill -KILL "${cli2}"
+    local i; for (( i = 0; i < 80; i++ )); do [[ "$(result_val login-result cli_exited)" == yes ]] && break; sleep 0.1; done
+    [[ "$(result_val login-result cli_exited)" == yes ]] && ok "supervisor recorded CLI exit later" || ng "cli_exited not updated"
+    run login-wait; expect_rc 84; expect_phase prepared
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    end_case
+}
+
+# 結果不明（SIGTERM で終了しない CLI）のまま cleanup: CLI を止められなければ 88、SIGKILL は送らない
+t_login_unknown_cleanup() {
+    begin login_unknown_cleanup || return 0
+    fast_env CC_MUSE_RESTORE_TEST_LOGIN_TIMEOUT=2 CC_MUSE_RESTORE_TEST_LOGIN_GRACE=8
+    prepare_ok || { end_case; return; }
+    echo ignore-term >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach; expect_rc 0
+    local cli2; cli2="$(cli_pid_of auth-login)"
+    run login-wait; expect_rc 89; expect_phase login_started
     run cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso
     expect_alive "${cli2}" "CLI still alive after cleanup (no SIGKILL)"
+    run login --user-ready --detach; expect_rc 80
     kill -KILL "${cli2}"; sleep 0.3
     run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
     end_case
@@ -2048,6 +2091,203 @@ t_job_existing_processes() {
     end_case
 }
 
+# --- PR #13 レビュー対応: 追跡記録の上限・ログイン結果不明・停止順 ------------------------------
+
+tracked_count() { awk -F'\t' '$1 == "count" { print $2; exit }' "$(iso_now)/supervisor/tracked" 2>/dev/null; }
+self_val() { awk -F'\t' -v k="$1" '$1 == k { print $2; exit }' "$(iso_now)/supervisor/self" 2>/dev/null; }
+
+# 追跡記録の件数が上限に達している: 新しい Unity CLI の起動を拒否し、記録は削除せず、cleanup はできる
+t_tracked_limit_refuse() {
+    begin tracked_limit_refuse || return 0
+    fast_env CC_MUSE_RESTORE_TEST_SUP_FLAGS="tracked-limit=1"
+    prepare_ok || { end_case; return; }
+    local n0; n0="$(tracked_count)"
+    run login --user-ready --detach; expect_rc 80; expect_out '追跡記録の件数が上限'; expect_phase prepared
+    [[ "$(state_val reason)" == login_refused:tracked_limit ]] && ok "state reason tracked_limit" || ng "reason $(state_val reason)"
+    [[ ! -e "${R}/stub/cli-calls" ]] && ok "Unity CLI not started at the limit" || ng "CLI started"
+    grep -q 'reached\|tracked_limit' "$(sup_log_file)" && ok "limit logged by supervisor" || ng "limit not logged"
+    [[ "$(self_val tracked_limit)" == job_limit_reached:* || "$(self_val tracked_limit)" == hard_limit_reached:* ]] \
+        && ok "limit recorded in supervisor/self ($(self_val tracked_limit))" || ng "supervisor/self tracked_limit=$(self_val tracked_limit)"
+    (( $(tracked_count) >= n0 )) && ok "tracked records not removed ($(tracked_count) >= ${n0})" || ng "tracked records decreased"
+    run status; expect_rc 0; expect_out '追跡記録の上限'
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    end_case
+}
+
+# 実行中に上限（停止する件数）に達した: 実行中の CLI を停止し、終了を確認してから prepared。以後の login は拒否。cleanup はできる
+t_tracked_limit_hard() {
+    begin tracked_limit_hard || return 0
+    fast_env CC_MUSE_RESTORE_TEST_SUP_FLAGS="tracked-hard-limit=1"
+    prepare_ok || { end_case; return; }
+    echo hang >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach
+    case "${RC}" in
+        0) run login-wait; expect_rc 84 ;;
+        84|80) ok "login stopped at the limit (${RC})" ;;
+        *) ng "login rc ${RC}" ;;
+    esac
+    expect_phase prepared
+    if [[ -n "$(cli_pid_of auth-login)" ]]; then
+        expect_dead "$(cli_pid_of auth-login)" "CLI stopped at the hard limit"
+        [[ "$(result_val login-result reason)" == tracked_limit* ]] && ok "result reason tracked_limit" || ng "result reason $(result_val login-result reason)"
+        [[ "$(result_val login-result cli_exited)" == yes ]] && ok "CLI exit confirmed before prepared" || ng "cli_exited $(result_val login-result cli_exited)"
+    fi
+    run login --user-ready --detach; expect_rc 80; expect_out '追跡記録の件数が上限'
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    end_case
+}
+
+# 追跡記録が安全に読める大きさ・件数を超える場合は不正として扱い（一部だけを読まない）、cleanup は 88。シグナルは送らない
+t_tracked_oversize() {
+    begin tracked_oversize || return 0
+    prepare_ok || { end_case; return; }
+    local sup dpid kpid iso; sup="$(state_val supervisor_pid)"; dpid="$(tracked_pid dbus-daemon)"; kpid="$(tracked_pid gnome-keyring-daemon)"; iso="$(iso_now)"
+    kill -KILL "${sup}"; sleep 0.5
+    cp -p "${iso}/supervisor/tracked" "${CASE_DIR}/tracked.orig"
+    # 大きさの上限（4 MiB）を超える
+    { cat "${CASE_DIR}/tracked.orig"; python3 -I -c 'import sys; sys.stdout.write("x" * (5 << 20) + "\n")' | sed 's/^/updated_at_pad\t/'; } >"${iso}/supervisor/tracked.new"
+    chmod 600 "${iso}/supervisor/tracked.new"; mv "${iso}/supervisor/tracked.new" "${iso}/supervisor/tracked"
+    run cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso
+    expect_out 'too large'
+    expect_alive "${dpid}" "no signal sent with an unreadable tracked record (dbus)"
+    # 件数の上限（5000）を超える
+    sed 's/^count\t.*/count\t6000/' "${CASE_DIR}/tracked.orig" >"${iso}/supervisor/tracked"; chmod 600 "${iso}/supervisor/tracked"
+    run cleanup; expect_rc 88; expect_out 'count exceeds'
+    expect_alive "${dpid}" "no signal sent (count over limit)"
+    # 元の記録に戻せば、記録に基づいて停止できる
+    cp -p "${CASE_DIR}/tracked.orig" "${iso}/supervisor/tracked"
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso
+    expect_dead "${dpid}" dbus; expect_dead "${kpid}" keyring
+    end_case
+}
+
+# URL の発行がタイムアウトし、CLI が SIGTERM の後も残る: prepared に戻さず結果不明（89）、追加の login を拒否
+t_login_url_timeout_cli_alive() {
+    begin login_url_timeout_cli_alive || return 0
+    fast_env CC_MUSE_RESTORE_TEST_URL_TIMEOUT=2 CC_MUSE_RESTORE_TEST_TERM_WAIT=2
+    prepare_ok || { end_case; return; }
+    echo nourl-ignore-term >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach; expect_rc 89; expect_phase login_started
+    expect_out '結果不明として扱います'
+    [[ "$(state_val reason)" == login_url_timeout_unknown ]] && ok "reason login_url_timeout_unknown" || ng "reason $(state_val reason)"
+    local cli; cli="$(cli_pid_of auth-login)"
+    expect_alive "${cli}" "CLI still running (no SIGKILL)"
+    grep -q "term auth-login ${cli}" "${R}/stub/cli-term" || ok "CLI ignored SIGTERM (no term record)"
+    run login --user-ready --detach; expect_rc 80; expect_out '追加の login は受け付けません'
+    [[ "$(cli_calls 'auth login')" == 1 ]] && ok "no automatic / additional login" || ng "auth login calls $(cli_calls 'auth login')"
+    kill -KILL "${cli}"
+    local i; for (( i = 0; i < 80; i++ )); do [[ "$(result_val login-result cli_exited)" == yes ]] && break; sleep 0.1; done
+    run login-wait; expect_rc 84; expect_phase prepared
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    end_case
+}
+
+# login-wait の期限を過ぎても CLI が終了しない（監視プロセスの SIGTERM を無視）: 停止依頼だけでは prepared にしない
+t_login_wait_expiry_cli_alive() {
+    begin login_wait_expiry_cli_alive || return 0
+    fast_env CC_MUSE_RESTORE_TEST_LOGIN_TIMEOUT=2 CC_MUSE_RESTORE_TEST_LOGIN_GRACE=1 CC_MUSE_RESTORE_TEST_TERM_WAIT=3
+    prepare_ok || { end_case; return; }
+    echo ignore-term >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach; expect_rc 0
+    local cli; cli="$(cli_pid_of auth-login)"
+    run login-wait; expect_rc 89; expect_phase login_started
+    case "$(state_val reason)" in
+        login_result_unknown|login_timed_out_cli_not_exited) ok "reason $(state_val reason)" ;;
+        *) ng "reason $(state_val reason)" ;;
+    esac
+    expect_alive "${cli}" "CLI alive after the deadline (no SIGKILL)"
+    run login --user-ready; expect_rc 80
+    run cleanup; expect_rc 88; expect_phase cleanup_pending
+    kill -KILL "${cli}"; sleep 0.3
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso
+    end_case
+}
+
+# URL の表示前に Ctrl+C し、CLI が SIGTERM の後も生存: 結果不明として login_started を保持（prepared に戻さない）
+t_login_interrupt_cli_alive() {
+    begin login_interrupt_cli_alive || return 0
+    fast_env CC_MUSE_RESTORE_TEST_URL_TIMEOUT=60 CC_MUSE_RESTORE_TEST_TERM_WAIT=2
+    prepare_ok || { end_case; return; }
+    echo nourl-ignore-term >"${R}/stub/mode.auth-login"
+    python3 -I -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+        env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" bash "${SCRIPT}" login --user-ready >"${CASE_DIR}/out.bg" 2>&1 &
+    local job=$!
+    wait_cli auth-login 100 || ng "CLI not started"
+    local cli; cli="$(cli_pid_of auth-login)"
+    sleep 0.3
+    kill -INT "${job}"; wait "${job}"; RC=$?; OUT="${CASE_DIR}/out.bg"
+    expect_rc 130; expect_phase login_started
+    [[ "$(state_val reason)" == login_interrupted_unknown ]] && ok "reason login_interrupted_unknown" || ng "reason $(state_val reason)"
+    expect_alive "${cli}" "CLI alive right after Ctrl+C"
+    expect_alive "$(state_val supervisor_pid)" "supervisor alive"
+    run login --user-ready --detach; expect_rc 80
+    kill -KILL "${cli}"; sleep 0.3
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso
+    end_case
+}
+
+# 停止の順序: 実行中の Unity CLI → 認証ブローカー（二重 fork + setsid）→ … → D-Bus
+t_stop_order_cli_broker() {
+    begin stop_order_cli_broker || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    echo hang-broker >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/broker-pids" 50 || ng "broker not started"
+    local cli br sup; cli="$(cli_pid_of auth-login)"; br="$(head -n 1 "${R}/stub/broker-pids")"; sup="$(state_val supervisor_pid)"
+    sleep 0.6
+    [[ "$(awk '{print $6}' "/proc/${br}/stat")" == "${br}" ]] && ok "broker has its own session (setsid)" || ng "broker sid"
+    [[ "$(tracked_pid broker)" == "${br}" ]] && ok "broker tracked" || ng "broker not tracked"
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    expect_dead "${cli}" cli; expect_dead "${br}" broker
+    awk '/stop: start/{ on = 1 } on && /SIGTERM -> /{ for (i = 1; i <= NF; i++) if ($i ~ /^role=/) print $i }' "$(sup_log_file)" | tr '\n' ' ' >"${CASE_DIR}/stop-order"
+    grep -qE '^role=unity-cli role=broker .*role=dbus-daemon $' "${CASE_DIR}/stop-order" \
+        && ok "stop order: unity-cli, broker, ..., dbus ($(cat "${CASE_DIR}/stop-order"))" || ng "stop order $(cat "${CASE_DIR}/stop-order")"
+    grep -n '' "${R}/stub/cli-term" | grep -E "term auth-login|broker-term" | cut -d: -f2- | awk '{print $1}' | tr '\n' ' ' >"${CASE_DIR}/term-order"
+    grep -qE '^term broker-term' "${CASE_DIR}/term-order" && ok "CLI got SIGTERM before the broker" || ng "term order $(cat "${CASE_DIR}/term-order")"
+    end_case
+}
+
+# CLI の停止後（終了処理の中）にブローカーが再生成される・ブローカーが自分の代わりを起動する: 走査し直して停止する
+t_stop_broker_respawn() {
+    begin stop_broker_respawn || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    echo hang-broker >"${R}/stub/mode.auth-login"
+    touch "${R}/stub/cli-spawn-broker-on-term" "${R}/stub/broker-respawn-once"
+    run login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/broker-pids" 50 || ng "broker not started"
+    sleep 0.6
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    local n b; n="$(wc -l <"${R}/stub/broker-pids")"
+    (( n >= 3 )) && ok "brokers started incl. respawns (${n})" || ng "brokers ${n}"
+    while read -r b; do expect_dead "${b}" "broker ${b}"; done <"${R}/stub/broker-pids"
+    grep -q '^cli-respawn ' "${R}/stub/cli-term" && ok "CLI spawned a broker while stopping" || ng "no cli respawn"
+    grep -q '^broker-respawn ' "${R}/stub/cli-term" && ok "broker respawned itself" || ng "no broker respawn"
+    local nb; nb="$(grep -c 'SIGTERM -> .*role=broker' "$(sup_log_file)")"
+    (( nb >= 3 )) && ok "all brokers signalled by the supervisor (${nb})" || ng "broker SIGTERMs ${nb}"
+    grep -q 'SIGKILL\b.*sent\|kill -9' "$(sup_log_file)" && ng "SIGKILL in log" || ok "no SIGKILL"
+    end_case
+}
+
+# CLI が SIGTERM を無視しても、ブローカー以降は停止する（CLI は報告だけ。88）
+t_stop_cli_ignores_term() {
+    begin stop_cli_ignores_term || return 0
+    fast_env CC_MUSE_RESTORE_TEST_TERM_WAIT=2
+    prepare_ok || { end_case; return; }
+    echo hang-broker-ignore-term >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/broker-pids" 50 || ng "broker not started"
+    local cli br; cli="$(cli_pid_of auth-login)"; br="$(head -n 1 "${R}/stub/broker-pids")"
+    sleep 0.6
+    run cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso
+    expect_alive "${cli}" "CLI ignoring SIGTERM is not killed"
+    expect_dead "${br}" "broker stopped although the CLI did not exit"
+    kill -KILL "${cli}"; sleep 0.3
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    end_case
+}
+
 # 監視プロセスの子孫の走査で、PID が再利用された新しい子孫を見落とさないこと（Supervisor.scan の単体確認）
 t_scan_pid_reuse() {
     begin scan_pid_reuse || return 0
@@ -2135,6 +2375,7 @@ t_login_fail
 t_login_no_url
 t_login_timeout_limit
 t_login_term_ignored
+t_login_unknown_cleanup
 t_login_wait_interrupt
 t_login_interrupt_before_url
 t_login_result_files
@@ -2157,6 +2398,15 @@ t_run_failure
 t_run_interrupt
 t_job_lock_contention
 t_job_existing_processes
+t_tracked_limit_refuse
+t_tracked_limit_hard
+t_tracked_oversize
+t_login_url_timeout_cli_alive
+t_login_wait_expiry_cli_alive
+t_login_interrupt_cli_alive
+t_stop_order_cli_broker
+t_stop_broker_respawn
+t_stop_cli_ignores_term
 
 echo
 echo "passed: ${PASSED}, failed: ${FAILED}"

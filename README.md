@@ -1051,8 +1051,8 @@ scripts/restore_unity_license.sh run
 | `prepare` | 前提確認（root、ロック `/home/hatch/workspace/state/cc-muse/.restore.lock`、`run_pipeline.sh` のロック、Blender・Unity Editor の実行中の確認）→ 既存の復旧セッションの確認 → 開始前の記録（既存のキーリングディレクトリの一覧・既存セッションバスの `org.freedesktop.secrets` の所有者・関連プロセス）→ パッケージ確認（`gnome-keyring`・`libsecret-1-0`・`libsecret-tools`。不足時のみ apt）→ 隔離ディレクトリ `/tmp/cc-muse-license.XXXXXXXX`（0700）の作成 → セッション監視プロセスの起動 → 監視プロセスによる専用 D-Bus・一時キーリングの起動 → 隔離の検証（I1〜I9。I9 は追跡不能な子孫が残っていないこと）→ 状態 `prepared` |
 | `status` | 復旧セッションの有無、セッション ID、状態、監視プロセスの生存と識別情報の一致、heartbeat、D-Bus・キーリングなど追跡プロセスの状態、隔離ディレクトリの状態、後片付けの要否を表示する。**読み取りのみ**（ロック・ログ・状態ファイルを作成・変更しない）。秘密情報は表示しない |
 | `cleanup` | 監視プロセスに停止を依頼し（識別情報を再確認して pidfd で SIGUSR1。応答がなければ SIGTERM）、監視プロセスが起動時から追跡したプロセスだけを SIGTERM で停止させる（順序: 実行中の Unity CLI → 認証ブローカー → その他の追跡プロセス → キーリング → D-Bus。SIGKILL は送らない）。監視プロセスが消失している場合は、追跡記録に基づき識別情報を再確認してスクリプト側で SIGTERM を送る。終了と回収を確認できたら隔離ディレクトリだけを削除する。追跡外の認証ブローカーは報告だけ行う。既存のライセンスファイルは削除せず、ログアウト・返却もしない。`activated` からは `cleaned`、それより前からは `aborted`、未完了は `cleanup_pending`（88）。再実行しても安全 |
-| `login --user-ready [--detach]` | 状態 `prepared`、試行回数 3 回未満、監視プロセスの生存・識別情報・heartbeat、隔離の再確認（I1〜I3・I5〜I7）を確認し、監視プロセスに `unity-cli auth login` の起動を依頼する（専用の `DBUS_SESSION_BUS_ADDRESS` だけを渡す。`HOME` は変えない）。URL（最大 30 秒）を**端末にだけ**表示して状態 `login_started`（期限 = URL 発行 + 330 秒）。`--detach` はここで 0 で終了し、なしの場合は続けて `login-wait` と同じ判定を行う。`--user-ready` がなければ 84 |
-| `login-wait` | 監視プロセスが原子的に書く結果ファイル（`supervisor/login-result`）を、セッション ID・boot_id・試行番号・依頼 ID・所有者・0600 を確認してから読み、成功なら `logged_in`、失敗・タイムアウト・中止は `prepared`（84）、結果不明は 89（監視プロセスの消失は `cleanup_pending`）。Unity CLI に対して `wait` しない。Ctrl+C で待機だけを中止でき、CLI と監視プロセスは動き続ける。結果確定後の再実行は同じ判定を返す |
+| `login --user-ready [--detach]` | 状態 `prepared`、試行回数 3 回未満、監視プロセスの生存・識別情報・heartbeat、隔離の再確認（I1〜I3・I5〜I7）を確認し、監視プロセスに `unity-cli auth login` の起動を依頼する（専用の `DBUS_SESSION_BUS_ADDRESS` だけを渡す。`HOME` は変えない）。依頼の前に状態を `login_started` にし（試行の完了を確認するまで追加の login を受け付けない）、URL（最大 30 秒）を**端末にだけ**表示する（期限 = URL 発行 + 330 秒）。URL が出ない場合は CLI の停止を依頼し、終了を確認できた場合だけ `prepared`（84）、確認できなければ結果不明（89、`login_started` のまま）。`--detach` はここで 0 で終了し、なしの場合は続けて `login-wait` と同じ判定を行う。`--user-ready` がなければ 84 |
+| `login-wait` | 監視プロセスが原子的に書く結果ファイル（`supervisor/login-result`）を、セッション ID・boot_id・試行番号・依頼 ID・監視プロセスの PID と starttime・所有者・0600 を確認してから読み、成功なら `logged_in`、失敗・タイムアウト・中止は Unity CLI の終了（`cli_exited=yes`）を確認できた場合だけ `prepared`（84）、結果不明は 89（監視プロセスの消失は `cleanup_pending`）。Unity CLI に対して `wait` しない。Ctrl+C で待機だけを中止でき、CLI と監視プロセスは動き続ける。結果確定後の再実行は同じ判定を返す |
 | `activate` | 状態 `logged_in` と監視プロセス・隔離を再確認し、監視プロセスに `license activate --personal --accept-eula`（120 秒）と `license status`（60 秒）を依頼する。`Unity Personal` と `Assigned` を確認できれば `activated`。activate の失敗（有効化上限の可能性を含む）は 85、status の不一致・判定不能は 86。成否が不明な場合（タイムアウト・中断）は、次の `activate` で `license activate` を再実行せず先に `license status` を確認する。自動での再試行・返却はしない |
 | `verify` | 状態 `cleaned`（隔離ディレクトリと復旧セッションのプロセスが残っていないこと）を確認し、`DBUS_*`・`GNOME_KEYRING_*` を外した状態で、`restore_environment.sh` と同じ最小プロジェクトとライセンス判定（`scripts/lib/license_probe.sh`）で Unity Editor を起動する。有効なら `verified`、無効（198）は 87、判定不能は 90。ライセンスファイルの有無だけでは判定しない |
 | `run` | `prepare` → 準備完了の確認（`yes` の入力、30 分）→ `login` → 完了の判定 → `activate` → `cleanup` → `verify` を 1 回のロックで行う。途中で失敗・中断した場合も `cleanup` を行う |
@@ -1080,12 +1080,12 @@ scripts/restore_unity_license.sh run
 | 81 | パッケージ導入の失敗（`apt_lock_timeout`・`apt_lock_contention`・`apt_failed`・`apt_timeout`・`dpkg_interrupted`・`packages_missing_after_install`） |
 | 82 | D-Bus・キーリング・監視プロセスの起動失敗（`dbus-daemon`・`python3` がない、subreaper・pidfd が使えない） |
 | 83 | 隔離の検証の失敗（I1〜I9。login・activate の直前の再確認を含む。失敗時は後片付けする） |
-| 84 | `--user-ready` の指定なし・準備未完了、URL が出力されない、サインインの失敗・タイムアウト・中止、試行回数（3 回）超過 |
+| 84 | `--user-ready` の指定なし・準備未完了、URL が出力されない、サインインの失敗・タイムアウト・中止（いずれも Unity CLI の終了を確認した場合）、試行回数（3 回）超過 |
 | 85 | `license activate` の失敗・タイムアウト（有効化上限の可能性を含む。Unity ID のアカウントページで不要な有効化を解除してから再実行する可能性を案内する） |
 | 86 | `license status` が Unity Personal / Assigned でない、または判定できない |
 | 87 | コールド状態の Unity Editor 起動でライセンス無効（198） |
 | 88 | 後片付けの未完了（識別できない・SIGTERM で終了しないプロセス、終了を確認できない追跡不能なプロセス、追跡記録の欠落・破損・不一致、追跡記録と停止結果の不整合、隔離ディレクトリを参照するプロセス、参照していないことを確認できない読み取り不能なプロセス。下記「後片付けの判定」を参照）。隔離ディレクトリを残し、状態を `cleanup_pending` とする。確認後に `cleanup` を再実行する（追跡不能なプロセスは終了を確認できれば再実行で完了する。監視プロセスの起動後に追跡記録が失われた場合は、自動では完了しないため、残っているプロセスと隔離ディレクトリを手動で確認する） |
-| 89 | ログインの結果不明（監視プロセスの消失、結果ファイルの欠落・破損・不一致、heartbeat の途絶、期限超過） |
+| 89 | ログインの結果不明（監視プロセスの消失、依頼への応答なし、結果ファイルの欠落・破損・不一致、heartbeat の途絶、SIGTERM の後も Unity CLI が終了しない・停止を依頼した後に終了を確認できない）。監視プロセスの消失は `cleanup_pending`、それ以外は `login_started` のまま保持し、追加の `login` を 80 で拒否する（自動では再試行しない）。`login-wait` の再実行で判定し直すか、`cleanup` を実行する |
 | 90 | コールド状態の Unity Editor 起動でライセンスを判定できない（タイムアウトなど） |
 | 130 / 143 | SIGINT / SIGTERM による中断（prepare の途中なら、起動したものを停止して隔離ディレクトリを削除する。URL 表示前の login と activate は実行中の Unity CLI の停止を監視プロセスに依頼する。login-wait は待機をやめるだけ） |
 

@@ -149,6 +149,8 @@ if [[ -n "${CC_MUSE_RESTORE_TEST_ROOT:-}" ]]; then
             no-pidfd|pidfd-open-error|no-subreaper) SUP_TEST_ARGS+=("--test-${_f}") ;;
             untrackable-comm=[A-Za-z0-9_.-]*) SUP_TEST_ARGS+=("--test-untrackable-comm" "${_f#untrackable-comm=}") ;;
             pidfd-fail-comm=[A-Za-z0-9_.-]*) SUP_TEST_ARGS+=("--test-pidfd-fail-comm" "${_f#pidfd-fail-comm=}") ;;
+            tracked-limit=[0-9]*) SUP_TEST_ARGS+=("--tracked-limit" "${_f#tracked-limit=}") ;;
+            tracked-hard-limit=[0-9]*) SUP_TEST_ARGS+=("--tracked-hard-limit" "${_f#tracked-hard-limit=}") ;;
         esac
     done
     for _f in ${CC_MUSE_RESTORE_TEST_HELPER_FLAGS:-}; do
@@ -1533,6 +1535,43 @@ recheck_isolation_or_abort() {
 # ============================================================================
 # login（7.3・7.4）
 # ============================================================================
+# ログインの試行の扱い（PR #13 レビュー対応）:
+#   依頼を送る前に状態を login_started にし、その試行が完了したこと（結果ファイルの最終結果と、現在の Unity CLI が
+#   終了したこと（cli_exited=yes））を確認できた場合だけ prepared に戻す。停止を依頼しただけでは戻さない。
+#   確認できない場合は「結果不明」として login_started のまま保持し、追加の login は受け付けない（自動の再試行もしない）。
+#   login-wait の再実行で、その時点の結果ファイルから判定し直せる。
+
+# 現在の試行が完了したか（最終結果があり、Unity CLI の終了を監視プロセスが確認している）。JR を更新する
+login_attempt_settled() {
+    load_result login-result login "$1" "$2"
+    result_final && [[ "${JR[cli_exited]:-}" == yes ]]
+}
+
+# 停止を依頼した後、試行の完了を待つ（SIGTERM 後の終了待ち + 余裕）。$1: 試行 $2: 依頼 ID。戻り値 0 完了 / 1 確認できない
+wait_login_settled() {
+    local i n=$(( (TERM_WAIT_SEC + 10) * 5 ))
+    for (( i = 0; i < n; i++ )); do
+        login_attempt_settled "$1" "$2" && return 0
+        if (( i % 10 == 9 )) && ! supervisor_alive; then
+            login_attempt_settled "$1" "$2" && return 0
+            return 1
+        fi
+        sleep 0.2
+    done
+    login_attempt_settled "$1" "$2"
+}
+
+# 結果不明として保持して終了する（監視プロセスが消失していれば cleanup_pending）。$1: 理由 $2: 説明
+login_unknown_or_lost() {
+    local kind
+    if ! supervisor_alive && ! helper_is supervisor alive; then
+        kind="$(helper_value supervisor || echo unknown)"
+        login_supervisor_lost "${kind}"
+    fi
+    set_phase login_started "${EXIT_LOGIN_UNKNOWN}" "$1"
+    fail "${EXIT_LOGIN_UNKNOWN}" "$2。Unity CLI の終了とこの試行の結果を確認できないため、結果不明として扱います（状態は login_started のまま。追加の login は受け付けず、自動では再試行しません）。scripts/restore_unity_license.sh login-wait で再確認するか、cleanup を実行してください"
+}
+
 cmd_login() {
     local user_ready="$1" detach="$2"
     if [[ "${user_ready}" != yes ]]; then
@@ -1547,7 +1586,7 @@ cmd_login() {
             log "復旧セッション ${S_SESSION_ID} はサインイン済みです（状態 ${S_PHASE}）。何もしません"
             FINISHED=1; exit "${EXIT_OK}" ;;
         login_started)
-            fail "${EXIT_PREREQ}" "サインインの完了待ちです（試行 ${S_LOGIN_ATTEMPTS}）。scripts/restore_unity_license.sh login-wait で判定してください" ;;
+            fail "${EXIT_PREREQ}" "サインインの試行 ${S_LOGIN_ATTEMPTS} が完了していません（${S_REASON:-完了待ち}）。この試行の完了を確認するまで追加の login は受け付けません。scripts/restore_unity_license.sh login-wait で判定するか、cleanup を実行してください" ;;
         *)
             fail "${EXIT_PREREQ}" "login を実行できる状態ではありません（状態 ${S_PHASE}）。status で確認してください" ;;
     esac
@@ -1579,11 +1618,19 @@ do_login() {
     write_current_state || fail "${EXIT_PREREQ}" "状態ファイルを書き込めません: ${CURRENT_STATE}"
     remove_login_url
     LOGIN_PENDING=1
+    # 依頼の前に login_started にする（この試行の完了を確認するまで、中断・強制終了されても追加の login を受け付けない）
+    set_phase login_started 0 login_requested
     if ! send_job_request login login "${attempt}" "${rid}"; then
-        fail "${EXIT_LOGIN}" "監視プロセスがログインの依頼に ${JOB_RESPONSE_SEC} 秒以内に応答しませんでした（試行 ${attempt}）"
+        LOGIN_PENDING=0
+        login_unknown_or_lost login_request_unanswered "監視プロセスがログインの依頼に ${JOB_RESPONSE_SEC} 秒以内に応答しませんでした（試行 ${attempt}。Unity CLI が起動したかどうかを確認できません）"
     fi
     if [[ "${RESP_ACCEPTED}" != yes ]]; then
+        # 受け付けられなかった依頼では、監視プロセスは Unity CLI を起動していない
         LOGIN_PENDING=0
+        if [[ "${RESP_REASON}" == tracked_limit ]]; then
+            set_phase prepared "${EXIT_PREREQ}" "login_refused:tracked_limit"
+            fail "${EXIT_PREREQ}" "追跡記録の件数が上限に達しているため、監視プロセスが新しい Unity CLI の起動を拒否しました（試行 ${attempt}。追跡記録は削除していません）。scripts/restore_unity_license.sh cleanup を実行してから、prepare からやり直してください"
+        fi
         set_phase prepared "${EXIT_LOGIN}" "login_refused:${RESP_REASON}"
         fail "${EXIT_LOGIN}" "監視プロセスがログインの依頼を受け付けませんでした（理由: ${RESP_REASON:-不明}、試行 ${attempt}）"
     fi
@@ -1611,25 +1658,31 @@ do_login() {
         sleep 0.2
     done
     if [[ -z "${url}" ]]; then
-        load_result login-result login "${attempt}" "${rid}"
-        if ! result_final; then
-            request_job_cancel login "${attempt}" || true
-        fi
         LOGIN_PENDING=0
+        if ! login_attempt_settled "${attempt}" "${rid}"; then
+            result_final || request_job_cancel login "${attempt}" || true
+            if ! wait_login_settled "${attempt}" "${rid}"; then
+                report_cli_messages
+                login_unknown_or_lost login_url_timeout_unknown "Unity CLI が ${URL_TIMEOUT_SEC} 秒以内に URL を出力しませんでした（試行 ${attempt}）。停止を依頼しましたが、終了を確認できません"
+            fi
+        fi
         report_cli_messages
-        if result_final && [[ "${JR[state]}" == exited ]]; then
+        if [[ "${JR[state]}" == exited ]]; then
             set_phase prepared "${EXIT_LOGIN}" login_no_url
             fail "${EXIT_LOGIN}" "Unity CLI が URL を出力せずに終了しました（終了コード ${JR[exit_code]}、試行 ${attempt}）。自動では再試行しません。再試行する場合は login --user-ready を再実行してください（残り $((LOGIN_MAX_ATTEMPTS - attempt)) 回）"
         fi
         set_phase prepared "${EXIT_LOGIN}" login_url_timeout
-        fail "${EXIT_LOGIN}" "Unity CLI が ${URL_TIMEOUT_SEC} 秒以内に URL を出力しませんでした（試行 ${attempt}。CLI の停止を依頼しました）。自動では再試行しません（残り $((LOGIN_MAX_ATTEMPTS - attempt)) 回）"
+        fail "${EXIT_LOGIN}" "Unity CLI が ${URL_TIMEOUT_SEC} 秒以内に URL を出力しませんでした（試行 ${attempt}。CLI の終了を確認しました）。自動では再試行しません（残り $((LOGIN_MAX_ATTEMPTS - attempt)) 回）"
     fi
     if [[ ! "${url}" =~ ^https://[^[:space:]]{1,4000}$ ]]; then
         url=""
-        request_job_cancel login "${attempt}" || true
         LOGIN_PENDING=0
+        request_job_cancel login "${attempt}" || true
+        if ! wait_login_settled "${attempt}" "${rid}"; then
+            login_unknown_or_lost login_url_invalid_unknown "Unity CLI の URL の形式が想定と異なるため表示しませんでした（試行 ${attempt}）。停止を依頼しましたが、終了を確認できません"
+        fi
         set_phase prepared "${EXIT_LOGIN}" login_url_invalid
-        fail "${EXIT_LOGIN}" "Unity CLI の URL の形式が想定と異なるため、表示しません（試行 ${attempt}。CLI の停止を依頼しました）"
+        fail "${EXIT_LOGIN}" "Unity CLI の URL の形式が想定と異なるため、表示しません（試行 ${attempt}。CLI の終了を確認しました）"
     fi
     load_result login-result login "${attempt}" "${rid}"
     S_LOGIN_URL_AT="${JR[url_at]:-}"
@@ -1693,14 +1746,20 @@ do_login_wait() {
     local attempt="${S_LOGIN_ATTEMPTS}" rid="${S_LOGIN_RID}" limit now hb kind sup_age
     CURRENT_STEP="login-wait"
     section "サインインの完了の判定（試行 ${attempt}）"
-    [[ "${S_LOGIN_DEADLINE}" =~ ^[0-9]+$ && -n "${rid}" ]] || fail "${EXIT_LOGIN_UNKNOWN}" "状態ファイルにサインインの期限・依頼 ID の記録がないため、判定できません"
-    limit=$((S_LOGIN_DEADLINE + LOGIN_WAIT_GRACE_SEC))
-    log "サインインの完了を待っています（期限 $(date -d "@${S_LOGIN_DEADLINE}" '+%H:%M:%S' 2>/dev/null || echo "${S_LOGIN_DEADLINE}")。Ctrl+C で待機だけを中止できます。Unity CLI と監視プロセスは動作を続けます）"
+    [[ -n "${rid}" ]] || fail "${EXIT_LOGIN_UNKNOWN}" "状態ファイルにサインインの依頼 ID の記録がないため、判定できません（状態は変更しません）"
+    if [[ "${S_LOGIN_DEADLINE}" =~ ^[0-9]+$ ]]; then
+        limit=$((S_LOGIN_DEADLINE + LOGIN_WAIT_GRACE_SEC))
+        log "サインインの完了を待っています（期限 $(date -d "@${S_LOGIN_DEADLINE}" '+%H:%M:%S' 2>/dev/null || echo "${S_LOGIN_DEADLINE}")。Ctrl+C で待機だけを中止できます。Unity CLI と監視プロセスは動作を続けます）"
+    else
+        # URL の表示前に中断・結果不明になった試行: 監視プロセスの URL の期限の判定を待つ
+        limit=$(( $(date +%s) + URL_TIMEOUT_SEC + TERM_WAIT_SEC + LOGIN_WAIT_GRACE_SEC ))
+        log "URL を表示していない試行（試行 ${attempt}）の結果を確認します"
+    fi
     while :; do
         load_result login-result login "${attempt}" "${rid}"
         if [[ "${JR_STATUS}" != ok ]]; then
-            if [[ "${JR_STATUS}" == missing ]] && ! supervisor_alive && ! helper_is supervisor alive; then
-                login_supervisor_lost
+            if ! supervisor_alive && ! helper_is supervisor alive; then
+                login_supervisor_lost "$(helper_value supervisor || echo unknown)"
             fi
             report_cli_messages
             fail "${EXIT_LOGIN_UNKNOWN}" "ログインの結果を判定できません（${JR_DETAIL}）。状態は変更しません。status で確認し、必要なら cleanup を実行してください"
@@ -1720,6 +1779,10 @@ do_login_wait() {
             timed_out|cancelled)
                 report_cli_messages
                 report_login_failure_detail
+                if [[ "${JR[cli_exited]:-}" != yes ]]; then
+                    # 停止を依頼した（SIGTERM を送った）だけでは prepared に戻さない
+                    login_unknown_or_lost "login_${JR[state]}_cli_not_exited" "サインインは ${JR[state]} になりましたが、Unity CLI（PID ${JR[cli_pid]:-?}）は SIGTERM の後も終了していません（試行 ${attempt}。SIGKILL は送りません）"
+                fi
                 set_phase prepared "${EXIT_LOGIN}" "login_${JR[state]}"
                 fail "${EXIT_LOGIN}" "サインインが完了しませんでした（試行 ${attempt}、${JR[state]}）。自動では再試行しません。再試行する場合は login --user-ready を再実行してください（残り $((LOGIN_MAX_ATTEMPTS - attempt)) 回）" ;;
         esac
@@ -1732,6 +1795,10 @@ do_login_wait() {
             login_supervisor_lost "${kind}"
         fi
         now="$(date +%s)"
+        if [[ -z "${S_LOGIN_DEADLINE}" && "${JR[deadline]:-}" =~ ^[0-9]+$ ]]; then
+            S_LOGIN_URL_AT="${JR[url_at]:-}"; S_LOGIN_DEADLINE="${JR[deadline]}"
+            limit=$((S_LOGIN_DEADLINE + LOGIN_WAIT_GRACE_SEC))
+        fi
         hb="${JR[heartbeat_at]:-0}"
         [[ "${hb}" =~ ^[0-9]+$ ]] || hb=0
         sup_age="$(helper_value heartbeat_age || echo 999999)"
@@ -1741,9 +1808,11 @@ do_login_wait() {
         fi
         if (( now > limit )); then
             request_job_cancel login "${attempt}" || true
+            if wait_login_settled "${attempt}" "${rid}"; then
+                continue   # 試行の完了を確認できた。最終結果で判定する
+            fi
             report_cli_messages
-            set_phase prepared "${EXIT_LOGIN_UNKNOWN}" login_result_unknown
-            fail "${EXIT_LOGIN_UNKNOWN}" "期限（URL の発行から ${LOGIN_TIMEOUT_SEC} 秒 + ${LOGIN_WAIT_GRACE_SEC} 秒）を過ぎても結果が確定しません。CLI の停止を依頼しました（状態 prepared）"
+            login_unknown_or_lost login_result_unknown "期限（URL の発行から ${LOGIN_TIMEOUT_SEC} 秒 + ${LOGIN_WAIT_GRACE_SEC} 秒）を過ぎても結果が確定しません（試行 ${attempt}）。停止を依頼しましたが、終了を確認できません"
         fi
         test_hook login_wait_poll
         sleep "${POLL_SEC}"
@@ -1756,7 +1825,7 @@ login_supervisor_lost() {
     fail "${EXIT_LOGIN_UNKNOWN}" "監視プロセス（PID ${S_SUP_PID}）が消失し（${1:-gone}）、ログインの最終結果がありません。Unity CLI の終了コードは不明です。scripts/restore_unity_license.sh cleanup を実行してください（追跡記録に基づいて停止します）"
 }
 
-# login の中断（URL の表示前）: CLI の停止を依頼して prepared に戻す（10.3）
+# login の中断（URL の表示前）: CLI の停止を依頼し、終了を確認できた場合だけ prepared に戻す（10.3）
 interrupt_login() {
     local status="$1"
     LOGIN_PENDING=0
@@ -1765,7 +1834,16 @@ interrupt_login() {
     request_job_cancel login "${S_LOGIN_ATTEMPTS}" || true
     remove_login_url
     rm -f -- "${S_ISO}/login/messages" 2>/dev/null || true
-    [[ "${S_PHASE}" == prepared ]] && set_phase prepared "${status}" login_interrupted
+    [[ "${S_PHASE}" == login_started ]] || return 0
+    if wait_login_settled "${S_LOGIN_ATTEMPTS}" "${S_LOGIN_RID}"; then
+        set_phase prepared "${status}" login_interrupted
+    elif ! supervisor_alive && ! helper_is supervisor alive; then
+        set_phase cleanup_pending "${status}" supervisor_lost_during_login
+        warn "監視プロセスが消失しています。scripts/restore_unity_license.sh cleanup を実行してください"
+    else
+        set_phase login_started "${status}" login_interrupted_unknown
+        warn "Unity CLI の終了を確認できないため、結果不明として扱います（状態 login_started のまま。追加の login は受け付けません）。login-wait で再確認するか、cleanup を実行してください"
+    fi
     return 0
 }
 
@@ -2132,7 +2210,7 @@ cmd_status() {
         FINISHED=1; exit "${EXIT_PREREQ}"
     fi
     load_state
-    local d line need="no" age kind
+    local d line need="no" age kind tl
     say "==================== Unity ライセンス復旧セッション ===================="
     case "${STATE_STATUS}" in
         none)
@@ -2198,6 +2276,10 @@ cmd_status() {
             say "  停止結果     : $(helper_value stop_result || echo '?')（理由 $(helper_value stop_reason || echo '?')、終了しない: $(helper_value stop_not_exited || echo '?')、識別できない: $(helper_value stop_unidentified || echo '?')）"
         fi
         say "追跡プロセス   : $(helper_value tracked || echo '?')"
+        tl="$(read_state_value "${S_ISO}/supervisor/self" tracked_limit 2>/dev/null || true)"
+        if [[ -n "${tl}" ]]; then
+            say "追跡記録の上限 : ${tl}（新しい Unity CLI は起動しません。記録は削除していません。cleanup は実行できます）"
+        fi
         while IFS= read -r line; do
             if [[ "${line}" == proc$'\t'* ]]; then
                 line="${line#proc$'\t'}"
