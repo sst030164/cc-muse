@@ -967,6 +967,22 @@ scripts/tests/test_restore_environment.sh
 実際の Unity・GitHub・`/home/hatch` には触れない（`/home/hatch/tools` がある環境では実行を拒否する）。スクリプトは、目印ファイルを置いたテスト用のルートを
 環境変数 `CC_MUSE_RESTORE_TEST_ROOT` で指定した場合だけ読み取り先を置き換える（実環境では指定しない）。
 
+### Muse での検証結果（STEP 9-3b-1、2026-12-10）
+
+対象コミット `b807be5` を Muse の実機で検証した。検証時点の環境は、VM 交換直後で machine-id が変化し、ライセンスが無効な状態だった。
+
+| 段階 | コマンド | 終了コード | 処理時間 | 結果 |
+| --- | --- | --- | --- | --- |
+| A | `--check-only --skip-network --skip-unity` | 0 | 3 秒 | OK 20 件、WARN 3 件（`keyring_tools`: VM 交換でキーリング関連パッケージが消失中、`apt_state`: プラットフォーム側の apt が実行中、`git_ssh_command`: ランタイムによる `core.sshCommand` の除去を検知し、書き戻さなかった）、SKIP 2 件（`github`・`license`）、NG なし。ライセンスは「未確認」と記録された |
+| B | `--check-only --skip-unity` | 0 | 3 秒 | GitHub への SSH 接続・`git ls-remote` が成功。ローカル main と origin/main の差分を WARN として検知した（pull は実行していない） |
+| C | `--check-only` | 74 | 6 秒 | Unity Editor の実際の終了コード 198 を検出し、ライセンス無効を正しく判定した。Editor の起動 3 秒、ピークメモリ（子プロセス込み）308 MiB、最小 MemAvailable 1,009 MiB。`process_stop_failures` は 0 件で、残留プロセスはなかった。Editor 終了後に残った Licensing Client は停止対象として識別したが、シグナル送信前に自己終了した |
+
+- ログ: `/home/hatch/workspace/logs/cc-muse/restore/20261210_133753_2179/`（段階 A）、`20261210_133759_2789/`（段階 B）、`20261210_133805_3444/`（段階 C）。ログディレクトリは 0700、ファイルは 0600
+- 状態履歴には 3 回分が `unchecked`・`unchecked`・`invalid` として記録された。machine-id の記録形式は、ログ（`summary.txt`・`restore.log`）では SHA-256 の先頭 12 文字、状態ファイル（`environment-status.tsv`・`machine-id-history.tsv`、0600）では生値である（設計書 10.5・10.6）
+- 既存環境への影響はなかった: 既存の Unity 検証用プロジェクトと WebGL 成果物のチェックサムは実行前後で一致し、Git 作業ツリーはクリーンのまま、Git・SSH 設定の変更・パッケージ導入・ライセンス再認証はいずれも行われなかった
+
+**未検証事項**: ライセンス有効時の実機判定（終了コード 0）、判定不能時（75）の実機動作、実際の Unity プロセスへの SIGTERM・SIGKILL による停止、root 以外のユーザーでの動作、ライセンス復旧処理（未実装）。
+
 ## 実行環境
 
 Muse の OS・ハードウェア・ストレージ・ディレクトリ配置、Blender・Unity の詳細、WebGL ビルド設定、
@@ -993,5 +1009,5 @@ Unity ライセンス運用などは [docs/environment.md](docs/environment.md) 
 | Unity プロジェクト（リポジトリ） | `unity/` に雛形・`SampleHouseBuilder.cs`・Unity が生成した設定ファイル（`ProjectSettings` 一式、`packages-lock.json`）を反映済み。Muse の検証用コピーでコンパイル・シーン生成（正常系・異常系）を検証済み。`WebGLBuilder.cs` による WebGL ビルドを Muse で検証済み（2026-12-09） |
 | 一括実行パイプライン | `scripts/run_pipeline.sh` を Muse で正常系の一気通貫実行に成功（2026-12-09、351 秒）。認証ブローカー判定の修正版での再実行と異常系は未検証 |
 | Unity テスト用プロジェクト（Muse） | `/home/hatch/workspace/tests/cc-muse/` で FBX 連携・WebGL ビルドを検証済み |
-| 環境確認・ライセンス判定 | `scripts/restore_environment.sh` を実装（STEP 9-3b-1。開発環境のスタブテストのみ実施、Muse では未検証）。ライセンス復旧（`restore_unity_license.sh`）は未実装 |
+| 環境確認・ライセンス判定 | `scripts/restore_environment.sh` を実装（STEP 9-3b-1）。Muse 実機で検証済み（2026-12-10、段階 A〜C。ライセンス無効時に終了コード 74 で正しく判定。有効時の判定は未検証）。ライセンス復旧（`restore_unity_license.sh`）は未実装 |
 | Git LFS | 未設定 |

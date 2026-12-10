@@ -273,8 +273,13 @@ machine-id の変化だけでライセンス無効と断定せず、Unity Editor
 | 中断時の状態 | ライセンス確認の途中で中断した場合は `license` を `interrupted` と記録する |
 | ロックの対象 | `run_pipeline.sh` のロックファイル（`logs/cc-muse/pipeline/.run_pipeline.lock`）がなければ作成する（ログ領域内） |
 
-**検証状況**: 開発環境（Claude Code on the web）のスタブテスト `scripts/tests/test_restore_environment.sh` のみ。Muse の実機（実際の Unity Editor・ライセンス、
-GitHub への SSH 接続、実際の `/proc`、メモリ・処理時間）では未検証。
+**検証状況**: 開発環境（Claude Code on the web）のスタブテスト `scripts/tests/test_restore_environment.sh` に加え、2026-12-10 に Muse の実機で検証した
+（対象コミット `b807be5`、README の「Muse での検証結果（STEP 9-3b-1）」を参照）。検証時点は VM 交換直後でライセンスが無効な状態であり、
+段階 A（`--check-only --skip-network --skip-unity`、終了コード 0、OK 20 件・WARN 3 件・SKIP 2 件）、段階 B（`--check-only --skip-unity`、終了コード 0、
+GitHub への SSH 接続・`git ls-remote` 成功、ローカルとリモートの main の差分を WARN として検知）、段階 C（`--check-only`、終了コード 74、
+Unity Editor の実際の終了コード 198 を検出してライセンス無効を判定。起動 3 秒、ピークメモリ 308 MiB、`process_stop_failures` 0 件、残留プロセスなし）を確認した。
+既存の検証用プロジェクト・WebGL 成果物への影響はなく、Git 作業ツリー・Git・SSH 設定も変更されなかった。
+未検証: ライセンス有効時の実機判定（0）、判定不能時（75）の実機動作、実際の Unity プロセスへの SIGTERM・SIGKILL による停止、root 以外のユーザーでの動作。
 
 ## 6. 一時キーリングと D-Bus の隔離
 
@@ -756,7 +761,7 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 | ファイル | `restore.log`（全体）、`summary.txt`、`unity_license_probe.log`（Editor の `-logFile`）、`apt.log`、`unity_cli.log`（許可リストで絞った行のみ） |
 | 出力しないもの | キーリングのパスワード、トークン、サインイン URL、Unity CLI の出力（許可リストの定型文以外）、`secret-tool lookup` の結果、コマンドライン引数（ブローカー判定時）、SSH 秘密鍵の内容、Git 設定の値（`user.*` 以外） |
 | URL の一時保持 | 隔離ディレクトリ内の `login/url`（0600）に限る。表示直後・判定後・`cleanup` で削除する（7.4） |
-| machine-id | 全体は状態ファイル（0600）にのみ記録し、ログには SHA-256 の先頭 12 文字を出力する |
+| machine-id | ログ（`restore.log`・`summary.txt`）には SHA-256 の先頭 12 文字だけを出力する。全体（生値）は状態ファイル（`environment-status.tsv`・`machine-id-history.tsv`）にのみ記録し、状態ファイルの権限は 0600 とする。ドキュメントや PR 説明には実際の値を記載しない |
 | 権限 | ログディレクトリ 0700、ファイル 0600 |
 | シェルの設定 | `set -x` を使わない。秘密を扱う関数ではデバッグ出力を行わない |
 
@@ -764,8 +769,8 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 
 | ファイル | 内容 |
 | --- | --- |
-| `/home/hatch/workspace/state/cc-muse/environment-status.tsv` | 最新の確認結果（時刻、boot_id、machine-id、各項目の結果、ライセンス判定、Unity 起動の時間・メモリ） |
-| `/home/hatch/workspace/state/cc-muse/machine-id-history.tsv` | 時刻、machine-id、boot_id、ライセンス判定（有効・無効・未確認）、復旧の有無。追記のみ |
+| `/home/hatch/workspace/state/cc-muse/environment-status.tsv` | 最新の確認結果（時刻、boot_id、machine-id（生値）、各項目の結果、ライセンス判定、Unity 起動の時間・メモリ）。権限は 0600 |
+| `/home/hatch/workspace/state/cc-muse/machine-id-history.tsv` | 時刻、machine-id（生値）、boot_id、ライセンス判定（有効・無効・未確認）、復旧の有無。追記のみ。権限は 0600 |
 | `/home/hatch/workspace/state/cc-muse/license-restore/current.state` | 復旧セッション: セッション ID、`phase`（7.1）、boot_id、隔離ディレクトリ、監視プロセスの識別情報、login の試行回数・発行時刻・期限、開始前から存在したプロセスの記録、直近の終了コード |
 | `<隔離>/supervisor/self` | 監視プロセス自身の識別情報、セッション ID、boot_id（監視プロセスが書く） |
 | `<隔離>/supervisor/tracked` | 監視プロセスが起動時から追跡したプロセスの識別情報（8.3・8.4） |
