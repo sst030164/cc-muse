@@ -1131,7 +1131,10 @@ CAP_SYS_PTRACE の追加・ptrace_scope の変更・Unity CLI の保護機能の
 - ロックは各呼び出しの間だけ保持する。セッション監視プロセスはロックのファイル記述子を引き継がない（`run_pipeline.sh` と同じく閉じてから起動する）
 - 分割モードでは呼び出しの間にロックが解放されるため、復旧セッションが進行中（`current.state` の `phase` が `prepared`〜`activated`、または `cleanup_pending`）であること自体を排他の印とし、
   別の `prepare` は拒否する（終了コード 80）。同じセッションの次のフェーズだけを受け付ける
-- 逆方向（復旧中・復旧セッションの進行中にパイプラインを実行しない）は、`run_pipeline.sh` への小さな追加変更として別 PR で行う（12 章）
+- 逆方向（復旧中・復旧セッションの進行中にパイプラインを実行しない）は、`run_pipeline.sh` への小さな追加変更として別 PR で行う（12 章）。
+  実装（STEP 10-2）: `run_pipeline.sh` は事前確認で、復旧のロック（fd 8）→ パイプラインのロック（fd 9）の順に、復旧スクリプトと同じファイル・同じ順序で
+  非ブロッキングに取得し、実行の終了まで両方を保持する。両方を取得した後に `current.state` を読み取りだけで確認し、同じ boot_id で途中の状態なら開始しない（12.1）。
+  このため、パイプラインの実行中に `restore_environment.sh`・`restore_unity_license.sh` を起動すると、復旧のロックの取得で停止する（70・80。メッセージに `run_pipeline.sh` を含む）
 
 ### 10.3 中断時の後片付け
 
@@ -1277,10 +1280,86 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 | プロセスの扱い | 監視プロセスが起動時から継続して追跡したものだけを、識別情報を再確認して SIGTERM | 自身が起動したプロセスグループのみ停止。ブローカー・Licensing Client は許可 |
 
 - `run_pipeline.sh` は本設計では変更しない。実装段階で次の小さな変更を別 PR として提案する
-  - 復旧のロックと復旧セッションの進行中の状態（10.2）を確認し、該当すれば事前確認で停止する
+  - 復旧のロックと復旧セッションの進行中の状態（10.2）を確認し、該当すれば事前確認で停止する（**STEP 10-2 で実装。12.1**）
   - プロセス判定関数を共通ライブラリに移す（動作は変えない）
   - `git fetch` で `GIT_SSH_COMMAND` が未設定の場合に `ssh -F /home/hatch/.ssh/config` を使う（`core.sshCommand` が除去された場合への備え。要検討）
 - 推奨運用: VM 交換後は `restore_environment.sh --check-only` → 必要なら `restore_environment.sh`（または `restore_unity_license.sh` の各フェーズ）→ `run_pipeline.sh`
+
+### 12.1 復旧とパイプラインの分離（B 方式。STEP 10-2）
+
+復旧とパイプラインの実行は別のコマンドとし、`run_pipeline.sh` には環境の確認・復旧を組み込まない（B 方式）。
+
+| 方式 | 内容 | 採否 |
+| --- | --- | --- |
+| A | `run_pipeline.sh` に環境確認・復旧を組み込む | 採用しない。ライセンス復旧はブラウザでの操作と分割実行が必要で、長いバッチの途中で人を待つことになる。fd 9 を保持したまま復旧を呼ぶとロックの取得順序（fd 8 → fd 9）が逆になる。パイプラインは環境を変更しないという原則（本章の表）に反する |
+| B | `restore_environment.sh` で確認・復旧し、完了してから `run_pipeline.sh` を実行する | 採用。検証済みの復旧処理をそのまま使い、両者の間の空白は 10.2 の逆方向の排他で防ぐ |
+
+推奨運用:
+
+1. `scripts/restore_environment.sh --check-only` で環境を確認する（VM 交換後、パイプラインが 198・60 で止まったとき）
+2. ライセンスの復旧が必要なら `scripts/restore_environment.sh --license-mode split`（Muse。各回の終了コードに従って再実行し、0 になるまで続ける）
+3. 復旧の完了（終了コード 0）後に `scripts/run_pipeline.sh` を実行する
+
+`run_pipeline.sh` の事前確認（ステップ 1）での判定:
+
+| 確認 | 条件 | 結果 |
+| --- | --- | --- |
+| 復旧のロック（fd 8） | 取得できない（復旧スクリプトが実行中） | 60。復旧の終了を待ち、`--check-only` で確認してから再実行するよう案内 |
+| パイプラインのロック（fd 9） | 取得できない（別の `run_pipeline.sh` が実行中） | 60（従来どおり。復旧の案内はしない） |
+| ロックファイル・状態ディレクトリ | シンボリックリンク、状態ディレクトリの所有者が実行ユーザーでない・0700 にできない | 60。`--check-only` を案内 |
+| `current.state` | ない | 通過 |
+| 〃 | `verified`・`aborted`、または `cleaned` で `reason` が `verify_invalid`（verify で無効と判定済み） | 通過（終了した記録。後続の起動確認で無効なら 198） |
+| 〃 | 同じ boot_id で `preparing`・`prepared`・`login_started`・`logged_in`・`activated`・`cleanup_pending`、または `cleaned`（verify が未実施・判定不能） | 60。新しいセッションを作らず、`--license-mode split` の再実行で続きから再開・完了するよう案内 |
+| 〃 | boot_id が異なる途中の状態（VM 交換・再起動前の記録） | 通過。記録としてだけ扱い、状態ファイル・プロセスには何もしない（記録の移動は次の `prepare` が行う） |
+| 〃 | 通常のファイルでない・シンボリックリンク・所有者が実行ユーザーでない・権限が 0600 でない・64 KiB 超・行やキーの形式が不正・キーの重複・`session_id`・`phase`・`boot_id` が不正、途中の状態で現在の boot_id を読めない | 60（安全側）。`--check-only` を案内。状態ファイルは削除・変更しない |
+
+- 進行中の判定は `restore_environment.sh` の `lr_in_progress`、形式の検証は `restore_unity_license.sh` の `load_state` と同じ規則とする（判定に使わない `iso_dir`・監視プロセスの識別情報などの値までは検証しない）
+- 状態ファイルは読み取りだけで、ロック・状態ファイルの書き手は従来どおり復旧スクリプトだけ（`run_pipeline.sh` が作成するのは、ない場合の状態ディレクトリ（0700）と復旧のロックファイル（0600）のみ）
+- 両方のロックはスクリプトの終了まで保持し、正常終了・失敗・中断（130/143）の終了時に解放される。Blender・Unity・ZIP の子プロセスと `git fetch`・`git pull` には fd 8・9 を引き継がない
+- 案内: 198 では `--check-only` と `--license-mode split` を、環境に関する 60（必要なコマンド・unity-run・Blender がない、実行中のプロセス、状態ファイルを検証できない）では `--check-only` を示す。Git（61）・検証用コピー（62）など、復旧スクリプトで解決しない問題には案内しない
+- プロセス判定の共通化、タイムアウト・メモリ制限の追加は STEP 10-2 では行わない（STEP 10-1 の調査結果を参照）
+- 検証: Claude Code の作業コンテナで、Unity・Blender のスタブによるテスト（`scripts/tests/test_run_pipeline_restore_lock.sh`、43 ケース）に成功。Muse 実機の検証は 12.2
+
+### 12.2 Muse 実機検証（STEP 10-2、2026-12-11）
+
+検証対象コミット `5d905f6a199921ab386e09d5b6f722adfff4375d`（PR #15）。全段階で合格した。
+
+Muse 実機で検証済み:
+
+| 段階 | 状況 | 結果 |
+| --- | --- | --- |
+| 第 2-A 段階 | VM 交換前（boot_id が異なる）の `verified` の記録があり、ライセンスが無効 | 記録を通過し、Unity の起動確認で終了コード 198。環境復旧の案内（`--check-only`・`--license-mode split`）を正常に表示。両方のロックの取得・解放に成功 |
+| 第 2-B 段階 | 同じ boot_id で復旧セッションが `prepared` | 進行中のセッションを検出し、終了コード 60。Unity・Blender・WebGL の処理を開始せずに停止。復旧セッション（状態ファイル・プロセス）への影響なし |
+| 第 2-C 段階 | Unity ライセンスを復旧（`verified`）した後 | 終了コード 0。Blender → Unity → WebGL → ZIP の生成に成功し、ZIP の整合性確認に成功。WebGL ビルド中の最小 MemAvailable は 117 MiB |
+| 第 2-D 段階 | Unity ライセンスを復旧した後、パイプラインの実行中（Unity の起動確認中）に `restore_environment.sh --check-only` を実行 | パイプラインは実行中、復旧のロックとパイプラインのロックを保持していた。復旧側は終了コード 70 で即時停止し、パイプラインへの影響なし。パイプラインは終了コード 0（395 秒） |
+
+第 2-D 段階の計測値:
+
+| 項目 | 値 |
+| --- | --- |
+| パイプライン全体 | 終了コード 0、395 秒 |
+| WebGL ビルド | 343 秒 |
+| ピークメモリ（子プロセス込み） | 1,605 MiB |
+| 最小 MemAvailable | 372 MiB |
+| 最大スワップ使用量 | 481 MiB |
+| ZIP | 4,011,909 bytes、17 ファイル、`testzip` 正常 |
+| ZIP の SHA256 | `6f553edd4986dbbebbe4342e865933ca22883eade87ffaa7919bc854b850c7dc` |
+
+- 12.1 の判定のうち、Muse で確認したのは次の 4 点。それ以外の判定（状態ファイルの破損・権限異常、他の途中の状態、`aborted` など）は作業コンテナのスタブテストでのみ確認している
+  - boot_id が異なる `verified` の通過
+  - 同じ boot_id の `prepared` での停止
+  - 復旧のロックとパイプラインのロックの保持
+  - パイプラインの実行中の `restore_environment.sh --check-only` の停止（70）
+- WebGL ビルド中の最小 MemAvailable は 117 MiB（第 2-C 段階）まで下がった
+
+未検証（Muse）:
+
+- Muse でのスタブテスト（`test_run_pipeline_restore_lock.sh` の 43 ケース。Claude Code の作業コンテナでのみ成功）
+- Muse での `shellcheck`（Muse に未導入）
+- 実際の Ctrl+C による中断
+- VM 交換によるパイプライン実行途中の中断
+- 異常系での成果物の入れ替え・復元
+- 長時間ハングした場合のタイムアウト（未実装）
 
 ## 13. 実装・運用上の補足
 

@@ -8,7 +8,7 @@
 #   --skip-fetch  git fetch による最新 main の確認を省略する（ネットワークや SSH 承認ができない場合）
 #
 # 処理順序:
-#   1. 事前確認（実行環境・必要コマンド・同時実行の有無・リポジトリの状態）
+#   1. 事前確認（実行環境・必要コマンド・同時実行の有無・環境復旧の実行中・進行中でないこと・リポジトリの状態）
 #   2. 検証用コピーの作成（固定パス。git archive HEAD:unity）と Unity 起動確認・ライセンスエラー検知
 #   3. Blender による sample_house.fbx の生成（scripts/run_blender_sample.sh）
 #   4. Unity による FBX インポート・シーン生成（SampleHouseBuilder.Run）
@@ -21,7 +21,8 @@
 #   0        成功
 #   1〜26    Unity（SampleHouseBuilder / WebGLBuilder）が返した終了コードをそのまま返す
 #   198      Unity のライセンスが無効（正規の再認証が必要）
-#   60       事前確認の失敗（コマンド・ファイルがない、他の Blender/Unity が実行中 など）
+#   60       事前確認の失敗（コマンド・ファイルがない、他の Blender/Unity が実行中、
+#            環境復旧（restore_environment.sh・restore_unity_license.sh）の実行中・復旧セッションの進行中 など）
 #   61       リポジトリの状態が不正（main でない、未コミットの変更がある、最新の main でない など）
 #   62       検証用コピーの作成に失敗（固定パス以外の指定、危険なパス、git archive の失敗を含む）
 #   63       Blender の処理が失敗
@@ -30,8 +31,34 @@
 #   66       ZIP の作成・検証に失敗
 #   2        引数が不正
 #   130/143  SIGINT / SIGTERM による中断
+#
+# 環境復旧との関係（設計書 12 章）:
+#   VM 交換後などは、先に scripts/restore_environment.sh で環境の確認と必要な復旧を行い、完了してから実行する。
+#   このスクリプトは環境の復旧を行わない。復旧の実行中（復旧のロック）や、復旧セッションの進行中
+#   （license-restore/current.state が同じ boot_id で途中の状態）は開始せず、終了コード 60 で停止する。
 
 set -Eeuo pipefail
+
+# ============================================================================
+# テスト用のルート（テストでのみ使う）
+#   CC_MUSE_PIPELINE_TEST_ROOT に、目印ファイル .cc-muse-pipeline-test-root を置いたディレクトリを指定すると、
+#   /home/hatch（検証用コピー・復旧の状態ディレクトリ）と boot_id の読み取り先をその配下に置き換え、
+#   テスト用の停止点を有効にする。実環境では指定しない。
+# ============================================================================
+TEST_ROOT=""
+if [[ -n "${CC_MUSE_PIPELINE_TEST_ROOT:-}" ]]; then
+    _tr="${CC_MUSE_PIPELINE_TEST_ROOT}"
+    if [[ "${_tr}" != /* || "${_tr}" == "/" || ! -d "${_tr}" || -L "${_tr}" \
+          || "$(realpath -e -- "${_tr}" 2>/dev/null)" != "${_tr}" \
+          || ! -f "${_tr}/.cc-muse-pipeline-test-root" ]]; then
+        printf '%s\n' "[run_pipeline] ERROR: CC_MUSE_PIPELINE_TEST_ROOT がテスト用のルートとして不正です" >&2
+        exit 60
+    fi
+    TEST_ROOT="${_tr}"
+    unset _tr
+fi
+readonly TEST_ROOT
+readonly HATCH_ROOT="${TEST_ROOT}/home/hatch"
 
 # ============================================================================
 # 設定（環境変数で上書き可能）
@@ -52,7 +79,7 @@ readonly UNITY_CLI_BROKER_ARG="--internal-auth-broker-serve"
 
 # 検証用コピーは固定パスのみとする（作り直し時に削除するため、環境変数では変更できない）。
 # TEST_PROJECT に別のパスが指定された場合は、何も削除せずに終了コード 62 で停止する。
-readonly TESTS_ROOT="/home/hatch/workspace/tests/cc-muse"
+readonly TESTS_ROOT="${HATCH_ROOT}/workspace/tests/cc-muse"
 readonly TEST_PROJECT_FIXED="${TESTS_ROOT}/unity-repo-test"
 readonly TEST_COPY_MARKER=".cc-muse-test-copy"           # パイプラインが作成した検証用コピーの目印
 readonly TEST_STAGING_PREFIX="${TESTS_ROOT}/.unity-repo-test.staging."  # git archive の展開先（一時）
@@ -63,6 +90,19 @@ BLENDER_OUTPUT_DIR="${BLENDER_OUTPUT_DIR:-/home/hatch/workspace/output/cc-muse/b
 WEBGL_OUTPUT_DIR="${WEBGL_OUTPUT_DIR:-/home/hatch/workspace/output/cc-muse/unity/sample-house-webgl}"
 ZIP_PATH="${ZIP_PATH:-/home/hatch/workspace/output/cc-muse/unity/sample-house-webgl.zip}"
 LOG_ROOT="${LOG_ROOT:-/home/hatch/workspace/logs/cc-muse}"
+readonly PIPELINE_LOCK="${LOG_ROOT}/pipeline/.run_pipeline.lock"
+
+# 環境復旧（restore_environment.sh・restore_unity_license.sh）と共有するパス（環境変数では変更できない）。
+# 復旧のロックと復旧セッションの状態ファイルは読み取りと排他にだけ使い、書き換えない（状態ファイルの書き手は
+# restore_unity_license.sh だけ）
+readonly RESTORE_STATE_DIR="${HATCH_ROOT}/workspace/state/cc-muse"
+readonly RESTORE_LOCK="${RESTORE_STATE_DIR}/.restore.lock"
+readonly LR_DIR="${RESTORE_STATE_DIR}/license-restore"
+readonly LR_STATE_FILE="${LR_DIR}/current.state"
+readonly LR_STATE_MAX_BYTES=65536
+readonly BOOT_ID_FILE="${TEST_ROOT}/proc/sys/kernel/random/boot_id"
+readonly RESTORE_CHECK_CMD="scripts/restore_environment.sh --check-only"
+readonly RESTORE_LICENSE_CMD="scripts/restore_environment.sh --license-mode split"
 
 FBX_NAME="sample_house.fbx"
 FETCH_TIMEOUT_SEC=120
@@ -136,7 +176,18 @@ err() {
 
 section() { log "========== $* =========="; }
 
-usage() { sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+# テスト用の停止点（テスト用のルートを指定した場合だけ有効）
+test_hook() {
+    [[ -n "${TEST_ROOT}" ]] || return 0
+    if [[ "${CC_MUSE_PIPELINE_TEST_PAUSE_AT:-}" == "$1" ]]; then
+        local pause_file="${TEST_ROOT}/pause.$1"
+        : >"${pause_file}"
+        while [[ -e "${pause_file}" ]]; do sleep 0.1; done
+    fi
+    return 0
+}
+
+usage() { sed -n '2,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 # ============================================================================
 # 失敗・中断時の処理
@@ -323,8 +374,9 @@ run_monitored() {
     max_swap="$(swap_used_kib)"
 
     # setsid: 独立したプロセスグループで実行し、中断時にグループごと停止できるようにする
-    # 9>&-  : パイプラインのロック用ファイル記述子を子プロセスに引き継がない
-    setsid -w "$@" >"${out_file}" 2>&1 </dev/null 9>&- &
+    # 8>&- 9>&- : 復旧・パイプラインのロック用ファイル記述子を子プロセスに引き継がない
+    #             （子が残ってもロックを保持し続けないように）
+    setsid -w "$@" >"${out_file}" 2>&1 </dev/null 8>&- 9>&- &
     CHILD_PID=$!
     # setsid によりリーダーの PID がそのままプロセスグループ ID になる。
     # 実際にそうなったことを確認できるまでは、グループ単位のシグナル送信に使わない。
@@ -433,6 +485,7 @@ check_unity_license() {
         err "Unity のライセンスが無効です（Unity の終了コード ${status}）。"
         err "Unity CLI による正規の手順で再認証してから、再度実行してください（ブラウザでのユーザー操作が必要）。"
         err "このスクリプトは再認証を行いません。machine-id の変更やライセンス認証の回避は行わないでください。"
+        guide_license_restore
         fail "${EXIT_LICENSE}" "Unity のライセンスエラーを検知しました。ログ: ${log_file}"
     fi
 }
@@ -632,9 +685,187 @@ check_running_processes() {
         for item in "${blocked[@]}"; do
             err "実行中のプロセス: ${item}"
         done
+        guide_env_check
         fail "${EXIT_PRECHECK}" "Blender・Unity Editor、または判別できない Unity・Blender 関連プロセスが実行中です。終了してから実行してください（コマンドライン引数はログに出力していません）"
     fi
     log "実行中の Blender・Unity Editor はありません"
+}
+
+# ============================================================================
+# 環境復旧との排他・案内（設計書 10.2・12 章）
+# ============================================================================
+
+# 環境の確認を案内する（環境に関する事前確認の失敗。Git・検証用コピーの問題には使わない）
+guide_env_check() {
+    err "実行環境の状態は ${RESTORE_CHECK_CMD} で確認できます（確認だけを行い、環境は変更しません）。"
+    add_note "実行環境の確認: ${RESTORE_CHECK_CMD}"
+}
+
+# ライセンスの復旧を案内する（Unity のライセンス無効 198）
+guide_license_restore() {
+    err "環境とライセンスの状態を ${RESTORE_CHECK_CMD} で確認し、ライセンスの復旧が必要な場合は"
+    err "${RESTORE_LICENSE_CMD} で正規の手順により復旧してください（復旧の完了後にこのスクリプトを再実行します）。"
+    add_note "環境の確認: ${RESTORE_CHECK_CMD}。ライセンスの復旧: ${RESTORE_LICENSE_CMD}（完了後に再実行）"
+}
+
+# 環境に関する事前確認の失敗（60）。環境の確認を案内して停止する
+fail_env() {
+    err "$*"
+    guide_env_check
+    err "失敗したステップ: ${CURRENT_STEP}（終了コード ${EXIT_PRECHECK}）"
+    err "ログ: ${RUN_LOG_DIR}"
+    exit "${EXIT_PRECHECK}"
+}
+
+# 復旧の状態ディレクトリを使えることを確認する（restore_environment.sh の ensure_private_dir と同じ条件:
+# シンボリックリンクでない・所有者が実行ユーザー・権限 0700。ない場合は 0700 で作成する）
+ensure_restore_state_dir() {
+    local dir="${RESTORE_STATE_DIR}" owner d
+    for d in "${HATCH_ROOT}" "${HATCH_ROOT}/workspace" "${HATCH_ROOT}/workspace/state"; do
+        [[ ! -L "${d}" ]] || return 1
+    done
+    mkdir -p -- "${HATCH_ROOT}/workspace/state" 2>/dev/null || return 1
+    [[ ! -L "${dir}" ]] || return 1
+    if [[ ! -d "${dir}" ]]; then
+        mkdir -p -- "${dir}" 2>/dev/null || return 1
+    fi
+    [[ -d "${dir}" && ! -L "${dir}" ]] || return 1
+    owner="$(stat -c '%u' -- "${dir}" 2>/dev/null || true)"
+    [[ "${owner}" == "$(id -u)" ]] || return 1
+    chmod 0700 -- "${dir}" 2>/dev/null || return 1
+    return 0
+}
+
+# 復旧のロック（fd 8）→ パイプラインのロック（fd 9）の順に、いずれも待たずに取得する。
+# restore_environment.sh・restore_unity_license.sh と同じ順序・同じファイル。どちらもスクリプトの終了まで保持し、
+# 終了時（正常・異常・中断）にファイル記述子とともに解放される。子プロセスには引き継がない（run_monitored を参照）
+acquire_locks() {
+    local old_umask
+    if ! ensure_restore_state_dir; then
+        fail_env "復旧の状態ディレクトリを使用できません（シンボリックリンク、所有者が実行ユーザーでない、または権限を 0700 にできない）: ${RESTORE_STATE_DIR}"
+    fi
+    [[ ! -L "${RESTORE_LOCK}" ]] || fail_env "ロックファイルがシンボリックリンクです: ${RESTORE_LOCK}"
+    old_umask="$(umask)"
+    umask 077
+    if ! exec 8>>"${RESTORE_LOCK}"; then
+        umask "${old_umask}"
+        fail_env "復旧のロックファイルを開けません: ${RESTORE_LOCK}"
+    fi
+    umask "${old_umask}"
+    if ! flock -n 8; then
+        err "環境復旧（restore_environment.sh・restore_unity_license.sh）が実行中です（${RESTORE_LOCK}）。"
+        err "復旧の実行中はパイプラインを開始しません。復旧の終了を待ち、${RESTORE_CHECK_CMD} で環境を確認してから再実行してください。"
+        add_note "環境復旧の実行中のため開始しませんでした。終了後に ${RESTORE_CHECK_CMD} で確認してから再実行"
+        fail "${EXIT_PRECHECK}" "環境復旧が実行中です（復旧のロックを取得できません）"
+    fi
+    log "復旧のロックを取得しました: ${RESTORE_LOCK}"
+    test_hook after_restore_lock
+
+    mkdir -p -- "${LOG_ROOT}/pipeline"
+    [[ ! -L "${PIPELINE_LOCK}" ]] || fail_env "ロックファイルがシンボリックリンクです: ${PIPELINE_LOCK}"
+    exec 9>>"${PIPELINE_LOCK}" || fail_env "パイプラインのロックファイルを開けません: ${PIPELINE_LOCK}"
+    flock -n 9 || fail "${EXIT_PRECHECK}" "別の run_pipeline.sh が実行中です"
+    log "パイプラインのロックを取得しました: ${PIPELINE_LOCK}"
+    test_hook after_locks
+}
+
+# 復旧セッションの状態ファイル（license-restore/current.state）を読み取りだけで検証する。
+# 形式は restore_unity_license.sh の load_state、進行中の判定は restore_environment.sh の lr_in_progress と同じ。
+# 結果: LR_CHECK=none / finished / old_boot / in_progress / invalid（LR_CHECK_ERROR に理由）
+LR_CHECK=""; LR_CHECK_ERROR=""
+LR_SESSION=""; LR_PHASE=""; LR_BOOT=""; LR_REASON=""
+read_restore_session() {
+    local f="${LR_STATE_FILE}" line key val mode owner size boot
+    local -A seen=()
+    LR_CHECK=invalid; LR_CHECK_ERROR=""
+    LR_SESSION=""; LR_PHASE=""; LR_BOOT=""; LR_REASON=""
+    if [[ -L "${LR_DIR}" ]] || { [[ -e "${LR_DIR}" ]] && [[ ! -d "${LR_DIR}" ]]; }; then
+        LR_CHECK_ERROR="状態ディレクトリがシンボリックリンクか、ディレクトリではありません: ${LR_DIR}"; return 0
+    fi
+    if [[ ! -e "${f}" && ! -L "${f}" ]]; then
+        LR_CHECK=none; return 0
+    fi
+    if [[ -L "${f}" || ! -f "${f}" ]]; then
+        LR_CHECK_ERROR="通常のファイルではありません"; return 0
+    fi
+    owner="$(stat -c '%u' -- "${f}" 2>/dev/null || true)"
+    if [[ "${owner}" != "$(id -u)" ]]; then
+        LR_CHECK_ERROR="所有者が実行ユーザーではありません"; return 0
+    fi
+    mode="$(stat -c '%a' -- "${f}" 2>/dev/null || true)"
+    if [[ ! "${mode}" =~ ^[0-7]{3,4}$ ]] || (( (8#${mode}) & 8#077 )); then
+        LR_CHECK_ERROR="権限が 0600 ではありません（${mode:-不明}）"; return 0
+    fi
+    size="$(stat -c '%s' -- "${f}" 2>/dev/null || true)"
+    if [[ ! "${size}" =~ ^[0-9]+$ ]] || (( size > LR_STATE_MAX_BYTES )); then
+        LR_CHECK_ERROR="サイズが不正です（${size:-不明} バイト）"; return 0
+    fi
+    if [[ ! -r "${f}" ]]; then
+        LR_CHECK_ERROR="読み取れません"; return 0
+    fi
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        [[ -n "${line}" ]] || continue
+        if [[ "${line}" != *$'\t'* ]]; then LR_CHECK_ERROR="形式が不正な行があります"; return 0; fi
+        key="${line%%$'\t'*}"; val="${line#*$'\t'}"
+        if [[ ! "${key}" =~ ^[a-z_]{1,40}$ ]]; then LR_CHECK_ERROR="形式が不正なキーがあります"; return 0; fi
+        if [[ -n "${seen[${key}]:-}" ]]; then LR_CHECK_ERROR="キーが重複しています: ${key}"; return 0; fi
+        seen[${key}]=1
+        case "${key}" in
+            session_id) LR_SESSION="${val}" ;;
+            phase) LR_PHASE="${val}" ;;
+            boot_id) LR_BOOT="${val}" ;;
+            reason) LR_REASON="${val}" ;;
+        esac
+    done <"${f}" || { LR_CHECK_ERROR="読み取りに失敗しました"; return 0; }
+    if [[ ! "${LR_SESSION}" =~ ^[0-9a-f]{20}$ ]]; then LR_CHECK_ERROR="session_id が不正です"; return 0; fi
+    case "${LR_PHASE}" in
+        preparing|prepared|login_started|logged_in|activated|cleaned|verified|aborted|cleanup_pending) ;;
+        *) LR_CHECK_ERROR="phase が不正です"; LR_PHASE=""; return 0 ;;
+    esac
+    if [[ ! "${LR_BOOT}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+        LR_CHECK_ERROR="boot_id が不正です"; return 0
+    fi
+    # reason は表示と verify_invalid の判定にだけ使う（書き手が制御文字を除いている。表示用に念のため除く）
+    LR_REASON="$(printf '%s' "${LR_REASON}" | tr -d '\000-\037\177' | cut -c1-120)"
+    # 終了した状態（verified・aborted、verify で無効と判定された cleaned）は boot_id によらず通過する
+    case "${LR_PHASE}" in
+        verified|aborted) LR_CHECK=finished; return 0 ;;
+        cleaned) if [[ "${LR_REASON}" == verify_invalid ]]; then LR_CHECK=finished; return 0; fi ;;
+    esac
+    # 途中の状態: 同じ boot_id なら進行中。現在の boot_id を確認できなければ判定できない（安全側で停止）
+    boot="$(cat -- "${BOOT_ID_FILE}" 2>/dev/null || true)"
+    if [[ ! "${boot}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+        LR_CHECK_ERROR="現在の boot_id を確認できません（${BOOT_ID_FILE}）"; return 0
+    fi
+    if [[ "${LR_BOOT}" != "${boot}" ]]; then
+        LR_CHECK=old_boot; return 0
+    fi
+    LR_CHECK=in_progress
+}
+
+# 復旧セッションが進行中なら開始しない（両方のロックの取得後に呼ぶ。状態ファイル・プロセスには何もしない）
+check_restore_session() {
+    read_restore_session
+    case "${LR_CHECK}" in
+        none)
+            log "ライセンスの復旧セッションの記録はありません" ;;
+        finished)
+            log "ライセンスの復旧セッション ${LR_SESSION} は終了しています（状態 ${LR_PHASE}${LR_REASON:+、${LR_REASON}}）" ;;
+        old_boot)
+            log "ライセンスの復旧セッション ${LR_SESSION}（状態 ${LR_PHASE}）は VM 交換・再起動の前のものです（boot_id 不一致）。記録としてだけ扱い、状態ファイル・プロセスには何もしません"
+            add_note "VM 交換・再起動の前の復旧セッションの記録があります（${LR_SESSION}、状態 ${LR_PHASE}）。パイプラインの実行には影響しません" ;;
+        in_progress)
+            err "ライセンスの復旧セッション ${LR_SESSION} が進行中です（状態 ${LR_PHASE}${LR_REASON:+、${LR_REASON}}）。復旧の途中ではパイプラインを開始しません。"
+            err "新しい復旧セッションを作るのではなく、既存の復旧を続きから再開して完了させてください: ${RESTORE_LICENSE_CMD}"
+            err "（再実行すると、進行中のセッションの続きから再開します。状態は ${RESTORE_CHECK_CMD} または scripts/restore_unity_license.sh status で確認できます）"
+            add_note "ライセンスの復旧セッション ${LR_SESSION}（状態 ${LR_PHASE}）が進行中のため開始しませんでした。${RESTORE_LICENSE_CMD} で再開・完了してから再実行"
+            fail "${EXIT_PRECHECK}" "ライセンスの復旧セッションが進行中です: ${LR_STATE_FILE}" ;;
+        *)
+            err "ライセンスの復旧セッションの状態ファイルを検証できません（${LR_CHECK_ERROR}）: ${LR_STATE_FILE}"
+            err "復旧の途中である可能性を否定できないため開始しません（状態ファイル・プロセスには何もしていません。自動では削除しません）。"
+            guide_env_check
+            fail "${EXIT_PRECHECK}" "復旧セッションの状態ファイルを検証できません: ${LR_STATE_FILE}" ;;
+    esac
 }
 
 # ============================================================================
@@ -649,21 +880,21 @@ step_precheck() {
         command -v "${cmd}" >/dev/null 2>&1 || missing+=("${cmd}")
     done
     if (( ${#missing[@]} > 0 )); then
-        fail "${EXIT_PRECHECK}" "必要なコマンドがありません: ${missing[*]}"
+        fail_env "必要なコマンドがありません: ${missing[*]}"
     fi
 
-    [[ -x "${UNITY_RUN}" ]] || fail "${EXIT_PRECHECK}" "unity-run が見つからないか実行できません: ${UNITY_RUN}"
-    [[ -x "${BLENDER_BIN}" ]] || fail "${EXIT_PRECHECK}" "Blender が見つからないか実行できません: ${BLENDER_BIN}"
+    [[ -x "${UNITY_RUN}" ]] || fail_env "unity-run が見つからないか実行できません: ${UNITY_RUN}"
+    [[ -x "${BLENDER_BIN}" ]] || fail_env "Blender が見つからないか実行できません: ${BLENDER_BIN}"
     [[ -d "${REPO_DIR}/.git" ]] || fail "${EXIT_PRECHECK}" "リポジトリが見つかりません: ${REPO_DIR}"
     [[ -f "${REPO_DIR}/scripts/run_blender_sample.sh" ]] || fail "${EXIT_PRECHECK}" "scripts/run_blender_sample.sh が見つかりません"
     log "unity-run    : ${UNITY_RUN}"
     log "Blender      : ${BLENDER_BIN} -> $(readlink -f "${BLENDER_BIN}")"
     log "リポジトリ   : ${REPO_DIR}"
 
-    # パイプラインの多重起動を防ぐ（ロックはスクリプト終了時に自動で解放される）
-    mkdir -p "${LOG_ROOT}/pipeline"
-    exec 9>"${LOG_ROOT}/pipeline/.run_pipeline.lock"
-    flock -n 9 || fail "${EXIT_PRECHECK}" "別の run_pipeline.sh が実行中です"
+    # 環境復旧の実行中・パイプラインの多重起動を防ぐ（復旧のロック → パイプラインのロック。
+    # ロックはスクリプト終了時に自動で解放される）。両方を取得した後で、復旧セッションの進行中を確認する
+    acquire_locks
+    check_restore_session
 
     # Blender・Unity が他で実行中なら開始しない（並列実行を避ける）。Unity CLI の認証ブローカーだけは許可する
     init_process_rules
@@ -700,13 +931,13 @@ check_repository() {
 
     if (( DO_PULL == 1 )); then
         log "git pull --ff-only ${GIT_REMOTE} ${GIT_BRANCH} を実行します"
-        timeout "${FETCH_TIMEOUT_SEC}" git -C "${REPO_DIR}" pull --ff-only "${GIT_REMOTE}" "${GIT_BRANCH}" \
+        timeout "${FETCH_TIMEOUT_SEC}" git -C "${REPO_DIR}" pull --ff-only "${GIT_REMOTE}" "${GIT_BRANCH}" 8>&- 9>&- \
             || fail "${EXIT_GIT}" "git pull に失敗しました"
     fi
 
     if (( DO_FETCH == 1 )); then
         log "最新の ${GIT_REMOTE}/${GIT_BRANCH} を確認します（git fetch、最大 ${FETCH_TIMEOUT_SEC} 秒）"
-        timeout "${FETCH_TIMEOUT_SEC}" git -C "${REPO_DIR}" fetch --quiet "${GIT_REMOTE}" "${GIT_BRANCH}" \
+        timeout "${FETCH_TIMEOUT_SEC}" git -C "${REPO_DIR}" fetch --quiet "${GIT_REMOTE}" "${GIT_BRANCH}" 8>&- 9>&- \
             || fail "${EXIT_GIT}" "git fetch に失敗しました（SSH の承認が必要な場合があります。確認を省略する場合は --skip-fetch）"
         local head remote
         head="$(git -C "${REPO_DIR}" rev-parse HEAD)"
@@ -738,7 +969,7 @@ check_test_project_path() {
 
     # 親ディレクトリ（TESTS_ROOT）を実体パスで確認する（途中にシンボリックリンクがあれば一致しない）
     local dir
-    for dir in /home/hatch /home/hatch/workspace /home/hatch/workspace/tests "${TESTS_ROOT}"; do
+    for dir in "${HATCH_ROOT}" "${HATCH_ROOT}/workspace" "${HATCH_ROOT}/workspace/tests" "${TESTS_ROOT}"; do
         if [[ -L "${dir}" ]]; then
             fail "${EXIT_COPY}" "検証用コピーのパスにシンボリックリンクが含まれます: ${dir}"
         fi

@@ -602,12 +602,13 @@ Unity 設定ファイルの Git 管理:
 
 Muse 上で、Blender による FBX 生成から Unity の WebGL ビルド、ZIP 化までを 1 コマンドで逐次実行する。各ステップの終了コード・処理時間・メモリ使用量を記録し、失敗時はどのステップで止まったかとログの場所を示して停止する。
 
-> **検証状況:** 2026-12-09 に Muse で正常系の一気通貫実行に成功した（「Muse での検証結果（STEP 7-5）」を参照）。その後に修正した事前確認のプロセス判定（Unity CLI 認証ブローカー・Unity Licensing Client の許可、インストール先による判定）は、Claude Code 上のスタブでのみ確認しており、Muse での再実行は未検証。異常系（中断・失敗時の後処理など）も Muse では未検証。
+> **検証状況:** 2026-12-09 に Muse で正常系の一気通貫実行に成功した（「Muse での検証結果（STEP 7-5）」を参照）。2026-12-11 に、環境復旧との排他（STEP 10-2、コミット `5d905f6`）を含む版で、正常系の一気通貫実行（終了コード 0、2 回）、ライセンス無効時の 198 と案内、復旧セッションの進行中の 60、実行中の復旧スクリプトの停止（70）を Muse で確認した（「環境復旧との関係」の「Muse での検証結果（STEP 10-2）」を参照）。事前確認のプロセス判定のうち、Unity CLI 認証ブローカー・Unity Licensing Client が実行中の状態での許可は、Muse での記録がない。実際の Ctrl+C による中断、VM 交換による実行途中の中断、異常系での成果物の入れ替え・復元は Muse では未検証。
 
 ### 前提条件
 
 - Muse 上で実行する（Blender `/home/hatch/bin/blender`、Unity は必ず `/home/hatch/bin/unity-run` 経由）
 - Unity のライセンスが有効であること（無効な場合は後述の手順で再認証してから実行する）
+- 環境復旧（`restore_environment.sh`・`restore_unity_license.sh`）が実行中でなく、ライセンスの復旧セッションが途中でないこと（「環境復旧との関係」を参照）
 - リポジトリ `/home/hatch/workspace/repositories/cc-muse/` が `main` ブランチで、作業ツリーがクリーンであり、`origin/main` と一致していること（既定では自動で `git pull` しない）
 - 他の Blender・Unity Editor・run_pipeline.sh が実行中でないこと（Unity CLI の認証ブローカーと Unity Licensing Client は実行中でもよい。「実行中のプロセスの確認」を参照）
 - 検証用コピーのパス `/home/hatch/workspace/tests/cc-muse/unity-repo-test` が、存在しないか、空のディレクトリか、本リポジトリの Unity プロジェクトの検証用コピーであること（「検証用コピーの扱い」を参照）
@@ -630,13 +631,69 @@ scripts/run_pipeline.sh
 
 パスは環境変数（`REPO_DIR` `BLENDER_BIN` `UNITY_RUN` `BLENDER_OUTPUT_DIR` `WEBGL_OUTPUT_DIR` `ZIP_PATH` `LOG_ROOT`）で上書きできる。検証用コピーのパスは `/home/hatch/workspace/tests/cc-muse/unity-repo-test` 固定で変更できない。環境変数 `TEST_PROJECT` に別のパスを指定した場合は、何も削除せずに終了コード 62 で停止する。
 
+### 環境復旧との関係（STEP 10-2）
+
+環境の確認・復旧とパイプラインの実行は別のコマンドとする（B 方式。パイプラインは環境を変更しない）。推奨運用:
+
+1. `scripts/restore_environment.sh --check-only` で環境を確認し、必要なら `scripts/restore_environment.sh --license-mode split` で復旧する（下記「環境確認・ライセンス判定」）
+2. 復旧の完了（終了コード 0）後に `scripts/run_pipeline.sh` を実行する
+
+**復旧の途中はパイプラインを実行できない。** 事前確認で、復旧スクリプトと同じロックを同じ順序（復旧のロック → パイプラインのロック）で取得し、
+パイプラインの終了まで保持する。両方を取得した後に、復旧セッションの状態ファイル（`/home/hatch/workspace/state/cc-muse/license-restore/current.state`）を読み取りだけで確認する。
+
+| 状況 | 結果 |
+| --- | --- |
+| `restore_environment.sh`・`restore_unity_license.sh` が実行中 | 60。終了を待ち、`--check-only` で確認してから再実行する |
+| 分割実行（`split`）の途中（同じ boot_id で `prepared`・`login_started`・`logged_in`・`activated`・`cleanup_pending` など、または verify が未完了・判定不能の `cleaned`） | 60。新しい復旧を始めるのではなく、`scripts/restore_environment.sh --license-mode split` を再実行して**既存の復旧を続きから再開・完了**させてから、パイプラインを実行する |
+| 復旧が完了・中止済み（`verified`・`aborted`）、記録なし、VM 交換前（boot_id が異なる）の記録 | 実行する（以前の記録・プロセスには何もしない） |
+| 状態ファイルを検証できない（形式・権限・所有者の不正など） | 60（安全側。状態ファイルは削除しない）。`--check-only` で確認する |
+| `run_pipeline.sh` の実行中に復旧スクリプトを起動した | 復旧スクリプトが停止する（70・80） |
+
+判定の詳細は設計書 [12.1](docs/environment-recovery-design.md) を参照。
+
+#### Muse での検証結果（STEP 10-2、2026-12-11）
+
+検証対象コミット `5d905f6a199921ab386e09d5b6f722adfff4375d`（PR #15）を Muse の実機で検証し、全段階で合格した。
+
+**Muse 実機で検証済み:**
+
+| 段階 | 状況 | 結果 |
+| --- | --- | --- |
+| 第 2-A 段階 | VM 交換前（boot_id が異なる）の `verified` の記録があり、ライセンスが無効 | 記録を通過し、Unity の起動確認で終了コード 198。環境復旧の案内（`--check-only`・`--license-mode split`）を正常に表示。両方のロックの取得・解放に成功 |
+| 第 2-B 段階 | 同じ boot_id で復旧セッションが `prepared` | 進行中のセッションを検出し、終了コード 60。Unity・Blender・WebGL の処理を開始せずに停止。復旧セッション（状態ファイル・プロセス）への影響なし |
+| 第 2-C 段階 | Unity ライセンスを復旧（`verified`）した後 | 終了コード 0。Blender → Unity → WebGL → ZIP の生成に成功し、ZIP の整合性確認に成功。WebGL ビルド中の最小 MemAvailable は 117 MiB |
+| 第 2-D 段階 | Unity ライセンスを復旧した後、パイプラインの実行中（Unity の起動確認中）に `restore_environment.sh --check-only` を実行 | パイプラインは実行中、復旧のロックとパイプラインのロックを保持していた。復旧側は終了コード 70 で即時停止し、パイプラインへの影響なし。パイプラインは終了コード 0（395 秒） |
+
+第 2-D 段階（パイプラインの正常系）の計測値:
+
+| 項目 | 値 |
+| --- | --- |
+| パイプライン全体 | 終了コード 0、395 秒 |
+| WebGL ビルド | 343 秒 |
+| ピークメモリ（子プロセス込み） | 1,605 MiB |
+| 最小 MemAvailable | 372 MiB |
+| 最大スワップ使用量 | 481 MiB |
+| ZIP | 4,011,909 bytes、17 ファイル、`testzip` 正常 |
+| ZIP の SHA256 | `6f553edd4986dbbebbe4342e865933ca22883eade87ffaa7919bc854b850c7dc` |
+
+WebGL ビルド中の最小 MemAvailable は、第 2-C 段階で 117 MiB、第 2-D 段階で 372 MiB だった（STEP 7-5 では 198 MiB）。ビルド中は他の処理を実行しないこと。
+
+**未検証（Muse）:**
+
+- Muse でのスタブテスト（`test_run_pipeline_restore_lock.sh` の 43 ケース。Claude Code の作業コンテナでのみ成功）
+- Muse での `shellcheck`（Muse に未導入）
+- 実際の Ctrl+C による中断
+- VM 交換によるパイプライン実行途中の中断
+- 異常系での成果物の入れ替え・復元
+- 長時間ハングした場合のタイムアウト（未実装）
+
 ### 処理順序
 
 Blender と Unity は必ず逐次実行し、並列実行しない。いずれかのステップが失敗した時点で停止し、後続のステップは実行しない。
 
 | # | ステップ | 内容 |
 | --- | --- | --- |
-| 1 | 事前確認 | 必要コマンド・Blender・unity-run の存在、多重起動（ロック）、実行中の Blender・Unity Editor の有無（Unity CLI 認証ブローカー・Unity Licensing Client は許可）、メモリ・スワップ、リポジトリの状態（main・クリーン・`origin/main` と一致）、検証用コピーのパスと既存の検証用コピーを確認し、コミット SHA を記録（削除は行わない） |
+| 1 | 事前確認 | 必要コマンド・Blender・unity-run の存在、多重起動・環境復旧の実行中（ロック）、復旧セッションの進行中、実行中の Blender・Unity Editor の有無（Unity CLI 認証ブローカー・Unity Licensing Client は許可）、メモリ・スワップ、リポジトリの状態（main・クリーン・`origin/main` と一致）、検証用コピーのパスと既存の検証用コピーを確認し、コミット SHA を記録（削除は行わない） |
 | 2 | 検証用コピーの作成 | `git archive <SHA>:unity` を一時ディレクトリに取り出してから、固定パスの既存コピーを削除して置き換える（「検証用コピーの扱い」を参照） |
 | 2b | Unity 起動確認・ライセンスエラー検知 | 検証用コピーで Unity を起動・終了し、終了コード `198` またはログのライセンスエラーを検知したら停止する（「Unity 起動確認・ライセンスエラー検知」を参照） |
 | 3 | Blender | `scripts/run_blender_sample.sh` で `sample_house.fbx` を生成し、終了コード、FBX の存在・サイズ（0 バイトでないこと）・今回更新されたことを確認 |
@@ -794,7 +851,7 @@ Blender、Unity、ZIP 作成（python3）は、それぞれ `setsid` で独立�
 | 0 | 成功 |
 | 1〜26 | Unity（`SampleHouseBuilder` / `WebGLBuilder`）の終了コード |
 | 2 | 引数が不正 |
-| 60 | 事前確認の失敗（コマンド・ファイルがない、別のパイプライン・Blender・Unity Editor とその関連プロセス・判別できないプロセスが実行中） |
+| 60 | 事前確認の失敗（コマンド・ファイルがない、別のパイプライン・Blender・Unity Editor とその関連プロセス・判別できないプロセスが実行中、環境復旧の実行中・復旧セッションの進行中、復旧の状態ファイル・ロックファイルを検証できない） |
 | 61 | リポジトリの状態が不正（main でない、未コミットの変更がある、`origin/main` と一致しない、fetch/pull の失敗） |
 | 62 | 検証用コピーの作成に失敗（固定パス以外の指定、シンボリックリンクなどの危険なパス、検証用コピーと確認できない既存ディレクトリ、`git archive` の失敗を含む） |
 | 63 | Blender の処理が失敗 |
@@ -809,9 +866,22 @@ Blender、Unity、ZIP 作成（python3）は、それぞれ `setsid` で独立�
 Unity の終了コードが `198` の場合、またはログにライセンス無効を示すメッセージがある場合は、ライセンス無効として終了コード `198` で停止する。
 
 - VM 交換などで machine-id が変わると、ライセンスが無効になる
-- Unity CLI による正規の手順で再認証してから（ブラウザでのユーザー操作が必要）、パイプラインを再実行する
+- Unity CLI による正規の手順で再認証してから（ブラウザでのユーザー操作が必要）、パイプラインを再実行する。
+  停止時に、`scripts/restore_environment.sh --check-only`（確認）と `scripts/restore_environment.sh --license-mode split`（復旧）を案内する
 - このスクリプトは再認証を行わず、自動で再試行もしない。machine-id の変更やライセンス認証の回避は行わない
 - 再認証の後に Unity CLI の認証ブローカー（`unity --internal-auth-broker-serve`）が残っていても、パイプラインは実行できる（「実行中のプロセスの確認」を参照）
+
+### テスト（開発環境）
+
+```bash
+bash scripts/tests/test_run_pipeline_restore_lock.sh   # 環境復旧との排他・案内（Claude Code の作業コンテナ専用）
+```
+
+Unity（`unity-run`）と Blender をスタブに置き換え、テスト用の一時ディレクトリに偽の `/home/hatch` と boot_id を作って `run_pipeline.sh` を実際に実行する。
+ロックの取得順序と保持、競合（復旧のロック・パイプラインのロック・同時起動・実行中の `restore_environment.sh`）、子プロセスへの fd 8・9 の非継承、
+SIGTERM での解放、復旧セッションの各状態・boot_id の不一致・状態ファイルの破損や権限の異常、198 と環境に関する 60 の案内、Git の不一致（案内なし）、通常の一気通貫実行（回帰）を確認する。
+スクリプトは、目印ファイルを置いたテスト用のルートを環境変数 `CC_MUSE_PIPELINE_TEST_ROOT` で指定した場合だけ、`/home/hatch`（検証用コピー・復旧の状態ディレクトリ）と
+boot_id の読み取り先を置き換える（実環境では指定しない。`/home/hatch/tools` がある環境ではテストの実行を拒否する）。
 
 ### Muse での検証結果（STEP 7-5）
 
@@ -858,9 +928,10 @@ WebGL ビルドでは MemAvailable が 198 MiB まで下がり、スワップも
 
 未検証の事項:
 
-- プロセス判定を修正した版のスクリプトによる Muse での再実行（認証ブローカー・Licensing Client が実行中の状態、パイプラインを一般ユーザーで実行した場合の判定を含む）
+- プロセス判定を修正した版のスクリプトによる Muse での再実行（認証ブローカー・Licensing Client が実行中の状態、パイプラインを一般ユーザーで実行した場合の判定を含む）。
+  STEP 10-2 の検証（2026-12-11）で、修正版を含むスクリプトによる正常系の実行には成功した。認証ブローカー・Licensing Client が実行中の状態での判定と、一般ユーザーでの実行は未検証のまま
 - 異常系の Muse での実行（未コミットの変更がある状態、WebGL ビルド中・ZIP 作成中の Ctrl+C、Blender・Unity の失敗、ライセンス無効など）
-- 既存の検証用コピー・成果物がある状態での 2 回目の実行
+- 既存の検証用コピー・成果物がある状態での 2 回目の実行（STEP 10-2 の検証では第 2-C 段階・第 2-D 段階で続けて終了コード 0 となったが、成果物の入れ替えそのものを確認した記録はない）
 - 今回生成した WebGL 成果物（ZIP）の Windows PC での表示確認
 
 ## 環境確認・ライセンス判定（scripts/restore_environment.sh）
