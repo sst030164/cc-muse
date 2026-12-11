@@ -613,6 +613,8 @@ run_monitored() {
         (( rc == 0 )) && break
         if (( rc == 1 )); then pgid=""; break; fi   # 既に終了している（または識別情報を読めない）
         pgid="pending"
+        # テスト用（pgid_unconfirmed）: グループを確定できない状態を待たずに確定させ、リーダーの直接停止の経路へ確実に進める
+        if test_fault pgid_unconfirmed; then break; fi
         sleep 0.1
         tries=$((tries + 1))
     done

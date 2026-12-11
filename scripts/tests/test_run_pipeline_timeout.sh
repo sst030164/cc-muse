@@ -225,7 +225,11 @@ wait_bg() {
 
 out_has() { grep -qF -- "$1" <<<"${OUT}" && ok "出力: $1" || ng "出力に「$1」がありません"; }
 out_lacks() { ! grep -qF -- "$1" <<<"${OUT}" && ok "出力に「$1」なし" || ng "出力に「$1」があります"; }
-rc_is() { [[ "${RC}" == "$1" ]] && ok "終了コード $1" || ng "終了コード ${RC}（期待 $1）"; }
+rc_is() {
+    if [[ "${RC}" == "$1" ]]; then ok "終了コード $1"; return 0; fi
+    ng "終了コード ${RC}（期待 $1）"
+    grep -E 'ERROR' <<<"${OUT}" | head -n 4 | sed 's/^/      /'   # 想定外の終了の原因を表示する
+}
 mode_is() { local m; m="$(stat -c %a -- "$1" 2>/dev/null)"; [[ "${m}" == "$2" ]] && ok "権限 $2: ${1##*/}" || ng "権限 ${m:-なし}（期待 $2）: $1"; }
 
 # 履歴の行（ヘッダーを除く）で、列の値を取り出す
@@ -316,6 +320,9 @@ timeout_case() {
     run_pipeline
     EXTRA_ENV=()
     expect_timeout "${step}" 2 "SIGTERM で停止した（SIGKILL は送っていない）"
+    # 経路の確認: プロセスグループの停止で終了し、リーダーの直接停止は行っていない。SIGKILL を送らない
+    out_has "のプロセスを停止します"
+    out_lacks "直接停止します"
     out_lacks "SIGKILL を送ります"
     pid_gone "${R}/pid-${what}" "停止した処理"
     artifacts_unchanged
@@ -471,8 +478,15 @@ if selected leader_direct_term_no_kill; then
     run_pipeline
     EXTRA_ENV=()
     expect_timeout "2b. Unity 起動確認・ライセンスエラー検知" 2 "SIGTERM で停止した（SIGKILL は送っていない）"
+    # 経路の確認: グループの確定をしていない（グループ停止を行わず）、リーダーを直接停止した
+    out_has "子プロセス（PID"
+    out_has "のプロセスグループを確認できません"
+    out_lacks "のプロセスを停止します"
     out_has "リーダー（PID"
+    out_has "が残っているため、直接停止します"
+    # SIGTERM で終了したリーダーに SIGKILL を送らない
     out_lacks "SIGKILL を送ります"
+    out_lacks "SIGTERM で終了しないため SIGKILL を送ります"
     pid_gone "${R}/pid-startup_check" "リーダー"
     case_end
 fi
