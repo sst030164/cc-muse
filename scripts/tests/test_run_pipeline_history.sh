@@ -561,12 +561,24 @@ fi
 # ログの親ディレクトリが使えない（その他に権限・シンボリックリンク）→ 60。親の権限は変更しない
 if selected log_parent_unsafe; then
     case_begin log_parent_unsafe
-    mkdir -p "${LOGP}"; chmod 0777 "${LOGP}"
+    # 既存の親ディレクトリに other の権限がある（例: 755）→ 変更せず警告して続ける。実行ごとのディレクトリは 0700
+    mkdir -p "${LOGP}"; chmod 0755 "${LOGP}"
+    run_pipeline
+    rc_is 0
+    out_has "ログの親ディレクトリにその他（other）の権限があります"
+    mode_is "${LOGP}" 755
+    d="$(ls -1 "${LOGP}" | grep -E '^[0-9]{8}_' | tail -n 1)"
+    mode_is "${LOGP}/${d}" 700
+    # 所有者が実行ユーザーでない → 60（変更しない）
+    rm -rf "${LOGP}"; mkdir -p "${LOGP}"; chmod 0700 "${LOGP}"; chown 65534 "${LOGP}"
+    : >"${R}/hist-before"; [[ -e "${HIST}" ]] && cp -p "${HIST}" "${R}/hist-before"
     run_pipeline
     rc_is 60
-    out_has "ログの親ディレクトリの所有者・権限が想定外のため使用しません"
-    mode_is "${LOGP}" 777
-    [[ ! -e "${HIST}" ]] && ok "履歴を作成していない" || ng "履歴が作成された"
+    out_has "ログの親ディレクトリの所有者が実行ユーザーでないため使用しません"
+    [[ "$(stat -c %u "${LOGP}")" == 65534 ]] && ok "所有者を変更していない" || ng "所有者が変更された"
+    cmp -s "${R}/hist-before" "${HIST}" 2>/dev/null || [[ ! -s "${R}/hist-before" && ! -e "${HIST}" ]] \
+        && ok "履歴に記録していない" || ng "履歴に記録された"
+    chown 0 "${LOGP}"
     rm -rf "${LOGP}"; mkdir -p "${R}/elsewhere"; ln -s "${R}/elsewhere" "${LOGP}"
     run_pipeline
     rc_is 60

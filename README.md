@@ -827,7 +827,7 @@ mv /home/hatch/workspace/state/cc-muse/pipeline-current.state /home/hatch/worksp
 **ログの権限**: 新しく作るログディレクトリ（実行ごと）は 0700、`pipeline.log`・`summary.txt`・各 `*.stdout.log` は 0600。
 Unity の `-logFile`・Blender のログは 0700 のディレクトリの中に置くことで保護する。親ディレクトリ（`logs/cc-muse/pipeline`）は、
 新規作成する場合だけ 0700 にする。既存の親ディレクトリ（Muse では 2770）と既存のログは変更しない。親ディレクトリが
-シンボリックリンク、所有者が実行ユーザーでない、その他（other）に権限がある場合は 60 で停止する。
+シンボリックリンク、所有者が実行ユーザーでない場合は 60 で停止する。既存の親ディレクトリにその他（other）の権限がある場合（例: 755）は、変更せず警告して続ける。
 
 ### 実行中のプロセスの確認
 

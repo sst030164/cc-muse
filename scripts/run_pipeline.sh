@@ -892,6 +892,7 @@ readonly HISTORY_HEADER=$'#version\tevent\trun_id\trecorded_at\tboot_id\tgit_sha
 readonly RUN_STATE_VERSION=1
 readonly RUN_STATE_MAX_BYTES=65536
 
+PARENT_LOG_WARNING=""      # 既存のログの親ディレクトリに other の権限がある場合の警告
 RUN_STARTED=0             # start を記録し、実行中の状態ファイルを作成した
 RUN_STATE_FINISHED=0      # end を記録した（または記録を試みた）
 INTERRUPT_SIGNAL=""       # SIGINT / SIGTERM
@@ -1194,9 +1195,14 @@ setup_run_log_dir() {
     fi
     owner="$(stat -c '%u' -- "${parent}" 2>/dev/null || true)"
     mode="$(stat -c '%a' -- "${parent}" 2>/dev/null || true)"
-    if [[ "${owner}" != "$(id -u)" ]] || [[ ! "${mode}" =~ ^[0-7]{3,4}$ ]] || (( (8#${mode}) & 8#007 )); then
-        printf '%s\n' "[run_pipeline] ERROR: ログの親ディレクトリの所有者・権限が想定外のため使用しません（所有者 UID ${owner:-?}、権限 ${mode:-?}。所有者が実行ユーザーで、その他（other）に権限がないこと）: ${parent}" >&2
+    if [[ "${owner}" != "$(id -u)" ]] || [[ ! "${mode}" =~ ^[0-7]{3,4}$ ]]; then
+        printf '%s\n' "[run_pipeline] ERROR: ログの親ディレクトリの所有者が実行ユーザーでないため使用しません（所有者 UID ${owner:-?}、権限 ${mode:-?}）: ${parent}" >&2
         exit "${EXIT_PRECHECK}"
+    fi
+    # 既存の親ディレクトリの権限は変更しない（互換性）。other に権限がある場合も、実行ごとのディレクトリ（0700）で保護する
+    PARENT_LOG_WARNING=""
+    if (( (8#${mode}) & 8#007 )); then
+        PARENT_LOG_WARNING="ログの親ディレクトリにその他（other）の権限があります（権限 ${mode}。変更はしません。実行ごとのログディレクトリは 0700 で保護します）: ${parent}"
     fi
     if ! mkdir -m 0700 -- "${RUN_LOG_DIR}" 2>/dev/null || [[ -L "${RUN_LOG_DIR}" ]]; then
         printf '%s\n' "[run_pipeline] ERROR: ログディレクトリを作成できません: ${RUN_LOG_DIR}" >&2
@@ -1693,6 +1699,7 @@ main() {
 
     setup_run_log_dir
     log "パイプラインを開始します（実行 ID ${RUN_ID}、ログ ${RUN_LOG_DIR}）"
+    [[ -z "${PARENT_LOG_WARNING}" ]] || warn "${PARENT_LOG_WARNING}"
 
     step_precheck
     step_copy
