@@ -113,6 +113,20 @@ MEM_WARN_MIB=600          # 実行前の MemAvailable がこれを下回ると�
 MONITOR_INTERVAL_SEC=1
 KILL_GRACE_SEC=15         # 中断時、SIGTERM から SIGKILL までの猶予
 
+# 処理ごとのタイムアウト（秒。STEP 10-3b）。環境変数で上書きできる（正の整数のみ。不正な値は 60）
+#   変数名                               既定値  対象
+#   CC_MUSE_TIMEOUT_UNITY_STARTUP_SEC     900    2b. Unity 起動確認・ライセンスエラー検知
+#   CC_MUSE_TIMEOUT_BLENDER_SEC           600    3. Blender（FBX 生成）
+#   CC_MUSE_TIMEOUT_UNITY_SCENE_SEC       900    4. Unity（シーン生成）
+#   CC_MUSE_TIMEOUT_WEBGL_SEC            3600    5. Unity（WebGL ビルド）
+#   CC_MUSE_TIMEOUT_ZIP_SEC               300    7. ZIP 作成
+TIMEOUT_UNITY_STARTUP_SEC=900
+TIMEOUT_BLENDER_SEC=600
+TIMEOUT_UNITY_SCENE_SEC=900
+TIMEOUT_WEBGL_SEC=3600
+TIMEOUT_ZIP_SEC=300
+readonly TIMEOUT_MAX_SEC=604800   # 受け付ける上限（7 日）。桁あふれ・誤入力の防止
+
 # ============================================================================
 # 終了コード
 # ============================================================================
@@ -125,6 +139,7 @@ EXIT_BLENDER=63
 EXIT_FBX=64
 EXIT_WEBGL_VERIFY=65
 EXIT_ZIP=66
+EXIT_TIMEOUT=67           # 処理が上限時間を超えたため停止した（STEP 10-3b）
 
 # ============================================================================
 # 状態
@@ -223,15 +238,20 @@ group_members() {
 
 # プロセスグループを停止する。リーダーが先に終了していても、同じグループに残ったプロセスを停止する。
 # SIGTERM を送り、KILL_GRACE_SEC 秒以内に終了しなければ SIGKILL を送る。
+#   停止の結果は STOP_RESULT に入れる（none / term / kill / remaining: <PID コマンド ...> / unsafe）
+STOP_RESULT=""
 stop_group() {
     local pgid="$1" members waited=0
+    STOP_RESULT="none"
     [[ -n "${pgid}" ]] || return 0
     if ! is_safe_pgid "${pgid}"; then
         warn "プロセスグループ ID ${pgid} はパイプライン自身または不正な値のため、シグナルを送りません"
+        STOP_RESULT="unsafe"
         return 0
     fi
     members="$(group_members "${pgid}")"
     [[ -n "${members}" ]] || return 0
+    STOP_RESULT="term"
 
     warn "プロセスグループ ${pgid} のプロセスを停止します: $(echo "${members}" | tr '\n' ' ')"
     kill -TERM -- "-${pgid}" 2>/dev/null || true
@@ -242,6 +262,7 @@ stop_group() {
     members="$(group_members "${pgid}")"
     if [[ -n "${members}" ]]; then
         warn "SIGTERM から ${KILL_GRACE_SEC} 秒以内に停止しなかったため SIGKILL を送ります: $(echo "${members}" | tr '\n' ' ')"
+        STOP_RESULT="kill"
         kill -KILL -- "-${pgid}" 2>/dev/null || true
         waited=0
         while [[ -n "$(group_members "${pgid}")" ]] && (( waited < 5 )); do
@@ -252,6 +273,7 @@ stop_group() {
     members="$(group_members "${pgid}")"
     if [[ -n "${members}" ]]; then
         err "プロセスグループ ${pgid} のプロセスが残っています: $(echo "${members}" | tr '\n' ' ')"
+        STOP_RESULT="remaining: $(echo "${members}" | tr '\n' ' ')"
     fi
 }
 
@@ -265,6 +287,7 @@ stop_child() {
         kill -TERM "${pid}" 2>/dev/null || true
         sleep 1
         kill -KILL "${pid}" 2>/dev/null || true
+        STOP_RESULT="${STOP_RESULT}（プロセスグループを確認できなかったリーダー PID ${pid} を直接停止）"
     fi
     if [[ -n "${pid}" ]]; then wait "${pid}" 2>/dev/null || true; fi
     CHILD_PID=""
@@ -369,10 +392,20 @@ show_memory() {
 
 # コマンドを独立したプロセスグループで実行し、終了まで子孫プロセス込みのメモリを監視する。
 # 結果は LAST_* に格納する。コマンドの終了コードはそのまま LAST_STATUS に入れる（このスクリプトは止めない）。
+#   [--timeout <秒>]: 上限時間。経過時間がこれに達してもコマンドが終了していなければ、
+#                     自分が起動したプロセスグループを stop_child（stop_group）で停止し、LAST_TIMED_OUT=1 にする
+#                     （LAST_STATUS は EXIT_TIMEOUT。コマンドの終了コード・ログの内容より優先する）
 #   $1: 標準出力・標準エラーの保存先
 #   $2...: コマンド
+LAST_TIMED_OUT=0
+LAST_TIMEOUT_SEC=0
+LAST_TIMEOUT_ELAPSED=0
+LAST_STOP_RESULT=""
 run_monitored() {
+    local limit=0
+    if [[ "${1:-}" == --timeout ]]; then limit="$2"; shift 2; fi
     local out_file="$1"; shift
+    LAST_TIMED_OUT=0; LAST_TIMEOUT_SEC="${limit}"; LAST_TIMEOUT_ELAPSED=0; LAST_STOP_RESULT=""
     # 標準出力のログはログディレクトリ（0700）の中に 0600 で作る（既存のファイルの権限は変えない）
     ( umask 077; : >>"${out_file}" ) 2>/dev/null || true
     local start peak=0 min_avail max_swap rss avail swap
@@ -413,23 +446,84 @@ run_monitored() {
         (( ${rss:-0} > peak )) && peak="${rss}"
         (( ${avail:-0} > 0 && ${avail:-0} < min_avail )) && min_avail="${avail}"
         (( ${swap:-0} > max_swap )) && max_swap="${swap}"
+        # タイムアウトの判定（経過時間が上限に達しても終了していない）
+        if (( limit > 0 )) && (( $(date +%s) - start >= limit )); then
+            LAST_TIMED_OUT=1
+            LAST_TIMEOUT_ELAPSED=$(( $(date +%s) - start ))
+            err "タイムアウト: ${CURRENT_STEP} が上限 ${limit} 秒を超えました（経過 ${LAST_TIMEOUT_ELAPSED} 秒）。起動したプロセスグループを停止します"
+            break
+        fi
         sleep "${MONITOR_INTERVAL_SEC}"
     done
 
-    LAST_STATUS=0
-    wait "${CHILD_PID}" || LAST_STATUS=$?
-    CHILD_PID=""
-    # リーダーの終了後も同じグループにプロセスが残っていれば停止する（次のステップと並行させない）
-    if [[ -n "${CHILD_PGID}" && -n "$(group_members "${CHILD_PGID}")" ]]; then
-        warn "コマンドの終了後もプロセスが残っています。停止してから次へ進みます"
-        stop_group "${CHILD_PGID}"
+    if (( LAST_TIMED_OUT == 1 )); then
+        # 自分が起動したプロセスグループだけを停止する（SIGTERM、KILL_GRACE_SEC 秒後も残れば SIGKILL）
+        STOP_RESULT=""
+        stop_child
+        LAST_STOP_RESULT="${STOP_RESULT:-none}"
+        LAST_STATUS="${EXIT_TIMEOUT}"
+    else
+        LAST_STATUS=0
+        wait "${CHILD_PID}" || LAST_STATUS=$?
+        CHILD_PID=""
+        # リーダーの終了後も同じグループにプロセスが残っていれば停止する（次のステップと並行させない）
+        if [[ -n "${CHILD_PGID}" && -n "$(group_members "${CHILD_PGID}")" ]]; then
+            warn "コマンドの終了後もプロセスが残っています。停止してから次へ進みます"
+            stop_group "${CHILD_PGID}"
+        fi
+        CHILD_PGID=""
     fi
-    CHILD_PGID=""
     LAST_DURATION=$(( $(date +%s) - start ))
     LAST_PEAK_KIB="${peak}"
     LAST_MIN_AVAIL_KIB="${min_avail}"
     LAST_MAX_SWAP_KIB="${max_swap}"
     log "終了コード ${LAST_STATUS}、処理時間 ${LAST_DURATION} 秒、ピークメモリ（子プロセス込み、${MONITOR_INTERVAL_SEC} 秒間隔のサンプリング）$(fmt_mib "${peak}")、最小 MemAvailable $(fmt_mib "${min_avail}")、最大スワップ使用量 $(fmt_mib "${max_swap}")"
+}
+
+# 停止の結果（STOP_RESULT）を表示用の文に変換する
+describe_stop_result() {
+    local base="${1%%（*}" extra
+    extra="${1#"${base}"}"
+    case "${base}" in
+        none|"") echo "停止の対象なし（停止の時点で終了していた）${extra}" ;;
+        term) echo "SIGTERM で停止した${extra}" ;;
+        kill) echo "SIGTERM から ${KILL_GRACE_SEC} 秒以内に停止しなかったため SIGKILL で停止した${extra}" ;;
+        unsafe) echo "停止対象のプロセスグループを確認できないため、グループにはシグナルを送らなかった${extra}" ;;
+        *) echo "停止できなかったプロセスがある（$1）" ;;
+    esac
+}
+
+# 直前の run_monitored がタイムアウトした場合、ログ・サマリーに記録して EXIT_TIMEOUT で終了する。
+# Unity の終了コード・ログのライセンスエラーの判定より前に呼ぶ（タイムアウトを優先する）
+check_timeout() {
+    (( LAST_TIMED_OUT == 1 )) || return 0
+    local stop
+    stop="$(describe_stop_result "${LAST_STOP_RESULT}")"
+    add_row "${CURRENT_STEP}" "タイムアウト" "${EXIT_TIMEOUT}"
+    add_note "タイムアウト: ${CURRENT_STEP}（上限 ${LAST_TIMEOUT_SEC} 秒、経過 ${LAST_TIMEOUT_ELAPSED} 秒）。停止処理: ${stop}。終了コード ${EXIT_TIMEOUT}"
+    if [[ "${LAST_STOP_RESULT}" == remaining:* || "${LAST_STOP_RESULT}" == unsafe ]]; then
+        add_note "停止できなかったプロセスがあります。ps で確認してください: ${LAST_STOP_RESULT}"
+    fi
+    err "停止処理: ${stop}"
+    fail "${EXIT_TIMEOUT}" "${CURRENT_STEP} がタイムアウトしました（上限 ${LAST_TIMEOUT_SEC} 秒、経過 ${LAST_TIMEOUT_ELAPSED} 秒）。上限は環境変数で変更できます（README「タイムアウト」を参照）"
+}
+
+# 処理ごとのタイムアウトを環境変数から読み込む（正の整数のみ。不正な値は 60）
+load_timeouts() {
+    local spec var target val
+    for spec in CC_MUSE_TIMEOUT_UNITY_STARTUP_SEC:TIMEOUT_UNITY_STARTUP_SEC CC_MUSE_TIMEOUT_BLENDER_SEC:TIMEOUT_BLENDER_SEC \
+                CC_MUSE_TIMEOUT_UNITY_SCENE_SEC:TIMEOUT_UNITY_SCENE_SEC CC_MUSE_TIMEOUT_WEBGL_SEC:TIMEOUT_WEBGL_SEC \
+                CC_MUSE_TIMEOUT_ZIP_SEC:TIMEOUT_ZIP_SEC; do
+        var="${spec%%:*}"; target="${spec#*:}"
+        [[ -n "${!var+x}" ]] || continue
+        val="${!var}"
+        if [[ ! "${val}" =~ ^[1-9][0-9]{0,8}$ ]] || (( val > TIMEOUT_MAX_SEC )); then
+            add_row "${CURRENT_STEP}" "失敗" "${EXIT_PRECHECK}" no-metrics
+            fail "${EXIT_PRECHECK}" "環境変数 ${var} の値が不正です（1〜${TIMEOUT_MAX_SEC} の整数で指定してください）"
+        fi
+        printf -v "${target}" '%s' "${val}"
+    done
+    log "タイムアウト（秒）: Unity 起動確認 ${TIMEOUT_UNITY_STARTUP_SEC}、Blender ${TIMEOUT_BLENDER_SEC}、Unity シーン生成 ${TIMEOUT_UNITY_SCENE_SEC}、WebGL ビルド ${TIMEOUT_WEBGL_SEC}、ZIP 作成 ${TIMEOUT_ZIP_SEC}"
 }
 
 # ============================================================================
@@ -503,8 +597,15 @@ run_unity() {
     local name="$1"; shift
     local log_file="${RUN_LOG_DIR}/unity_${name}.log"
     local out_file="${RUN_LOG_DIR}/unity_${name}.stdout.log"
-    log "Unity を実行します: ${name}（ログ: ${log_file}）"
-    run_monitored "${out_file}" "${UNITY_RUN}" \
+    local limit
+    case "${name}" in
+        startup_check) limit="${TIMEOUT_UNITY_STARTUP_SEC}" ;;
+        scene) limit="${TIMEOUT_UNITY_SCENE_SEC}" ;;
+        webgl) limit="${TIMEOUT_WEBGL_SEC}" ;;
+        *) limit="${TIMEOUT_WEBGL_SEC}" ;;
+    esac
+    log "Unity を実行します: ${name}（ログ: ${log_file}、タイムアウト ${limit} 秒）"
+    run_monitored --timeout "${limit}" "${out_file}" "${UNITY_RUN}" \
         -batchmode -nographics -quit \
         -projectPath "${TEST_PROJECT}" \
         -logFile "${log_file}" \
@@ -512,6 +613,7 @@ run_unity() {
     if [[ "${name}" == webgl ]]; then
         WEBGL_PEAK_KIB="${LAST_PEAK_KIB}"; WEBGL_MIN_AVAIL_KIB="${LAST_MIN_AVAIL_KIB}"; WEBGL_MAX_SWAP_KIB="${LAST_MAX_SWAP_KIB}"
     fi
+    check_timeout   # タイムアウトはライセンスエラーの検知より優先する
     check_unity_license "${LAST_STATUS}" "${log_file}"
 }
 
@@ -1308,6 +1410,7 @@ step_precheck() {
     if (( ${#missing[@]} > 0 )); then
         fail_env "必要なコマンドがありません: ${missing[*]}"
     fi
+    load_timeouts
 
     [[ -x "${UNITY_RUN}" ]] || fail_env "unity-run が見つからないか実行できません: ${UNITY_RUN}"
     [[ -x "${BLENDER_BIN}" ]] || fail_env "Blender が見つからないか実行できません: ${BLENDER_BIN}"
@@ -1526,12 +1629,13 @@ step_blender() {
 
     local fbx="${BLENDER_OUTPUT_DIR}/${FBX_NAME}" start
     start="$(date +%s)"
-    log "scripts/run_blender_sample.sh を実行します（出力先: ${BLENDER_OUTPUT_DIR}）"
-    run_monitored "${RUN_LOG_DIR}/blender.stdout.log" \
+    log "scripts/run_blender_sample.sh を実行します（出力先: ${BLENDER_OUTPUT_DIR}、タイムアウト ${TIMEOUT_BLENDER_SEC} 秒）"
+    run_monitored --timeout "${TIMEOUT_BLENDER_SEC}" "${RUN_LOG_DIR}/blender.stdout.log" \
         "${REPO_DIR}/scripts/run_blender_sample.sh" \
         --output-dir "${BLENDER_OUTPUT_DIR}" \
         --log-dir "${RUN_LOG_DIR}/blender" \
         --blender "${BLENDER_BIN}"
+    check_timeout
 
     if (( LAST_STATUS != 0 )); then
         tail -n 20 "${RUN_LOG_DIR}/blender.stdout.log" | sed 's/^/    /' | tee -a "${PIPELINE_LOG}" || true
@@ -1714,8 +1818,10 @@ step_zip() {
     # シンボリックリンク、ライセンス・認証情報・ログに該当するファイルは含めない。
     # 中断時に停止できるよう、Blender・Unity と同じく独立したプロセスグループで実行する。
     ZIP_TMP="${zip_tmp}"
-    run_monitored "${RUN_LOG_DIR}/zip.stdout.log" python3 -I -c "${ZIP_PY}" "${WEBGL_OUTPUT_DIR}" "${zip_tmp}"
+    log "ZIP を作成します（タイムアウト ${TIMEOUT_ZIP_SEC} 秒）"
+    run_monitored --timeout "${TIMEOUT_ZIP_SEC}" "${RUN_LOG_DIR}/zip.stdout.log" python3 -I -c "${ZIP_PY}" "${WEBGL_OUTPUT_DIR}" "${zip_tmp}"
     sed 's/^/    /' "${RUN_LOG_DIR}/zip.stdout.log" | tee -a "${PIPELINE_LOG}" || true
+    check_timeout   # 一時 ZIP は終了時の後片付け（cleanup_temporaries）で削除する。既存の ZIP は変更しない
     if (( LAST_STATUS != 0 )); then
         rm -f -- "${zip_tmp}"; ZIP_TMP=""
         add_row "${CURRENT_STEP}" "失敗" "${EXIT_ZIP}"

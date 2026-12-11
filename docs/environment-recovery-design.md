@@ -1398,6 +1398,22 @@ STEP 10-3 の詳細設計の最初の PR。タイムアウト・メモリ制御�
 - **Muse 実機で未検証**: VM 交換後の未完了の実行の検知、同じ boot での異常終了の検知、実際の SIGINT・SIGTERM 時の履歴の記録、
   不正な履歴・状態ファイルの拒否、run_id の重複の拒否（いずれもスタブでのみ確認）
 
+### 12.4 処理ごとのタイムアウト（STEP 10-3b）
+
+STEP 10-3 の詳細設計の 2 番目の PR。詳細は README「タイムアウト（STEP 10-3b）」。
+
+- 上限（秒、環境変数で上書き）: Unity 起動確認 900（`CC_MUSE_TIMEOUT_UNITY_STARTUP_SEC`）、Blender 600（`CC_MUSE_TIMEOUT_BLENDER_SEC`）、
+  Unity シーン生成 900（`CC_MUSE_TIMEOUT_UNITY_SCENE_SEC`）、WebGL ビルド 3600（`CC_MUSE_TIMEOUT_WEBGL_SEC`）、ZIP 作成 300（`CC_MUSE_TIMEOUT_ZIP_SEC`）。
+  Muse の実測（WebGL ビルド 267〜343 秒、Unity 起動 27〜31 秒、Blender 4〜5 秒）に対して十分な余裕を持たせた値
+- 値は 1〜604800 の整数のみ。不正な値は事前確認（ロックの取得前）で 60
+- 判定は `run_monitored` の既存の監視ループ（1 秒間隔）に追加した。経過時間が上限に達しても終了していなければタイムアウトとし、
+  終了コード・ライセンスエラーの検知より優先して 67（`EXIT_TIMEOUT`）で終了する
+- 停止は既存の `stop_child`・`stop_group`（自分が起動したプロセスグループだけ、SIGTERM → 15 秒後に SIGKILL）。`stop_group` には停止の結果を
+  `STOP_RESULT` に残す処理だけを追加し、停止の方式・安全性の確認（`is_safe_pgid`）は変更していない
+- 履歴: 通常の終了として `end`（failure・67・ステップ）を記録し、状態ファイルを削除する（12.3 の形式・検証規則は変更なし）。
+  SIGINT・SIGTERM（interrupted）や、VM 交換・SIGKILL による突然の終了（次回の実行が interrupted を記録）とは区別できる
+- 検証: 開発コンテナのスタブによるテスト（`scripts/tests/test_run_pipeline_timeout.sh`）のみ。**Muse 実機では未検証**
+
 ## 13. 実装・運用上の補足
 
 ### 13.1 ファイル構成案

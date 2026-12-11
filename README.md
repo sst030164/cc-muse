@@ -685,7 +685,7 @@ WebGL ビルド中の最小 MemAvailable は、第 2-C 段階で 117 MiB、第 2
 - 実際の Ctrl+C による中断
 - VM 交換によるパイプライン実行途中の中断
 - 異常系での成果物の入れ替え・復元
-- 長時間ハングした場合のタイムアウト（未実装）
+- 長時間ハングした場合のタイムアウト（STEP 10-3b で実装。スタブでのみ確認しており、実際のハングでの停止は Muse で未検証）
 
 ### 処理順序
 
@@ -742,6 +742,36 @@ ZIP の内容:
 - シンボリックリンク、ライセンスファイル（`*.ulf` `*.alf`）、認証情報（`.env*` `*.pem` `*.key` `id_rsa*` `id_ed25519*` `credentials*` `secrets*`）、ログ（`*.log`）は含めない
 - 一時ファイルに作成して整合性（CRC）と `index.html` の存在を確認してから置き換えるため、失敗時に既存の ZIP は壊れない
 - ZIP を Muse の外へ公開する処理や外部トンネルの作成は行わない。ZIP は手動でユーザーの PC に転送し、ローカル HTTP サーバーで確認する
+
+### タイムアウト（STEP 10-3b）
+
+Blender・Unity・ZIP 作成の処理ごとに上限時間を設け、ハングしても無期限に待ち続けないようにする。上限を超えた場合だけ終了コード **67** で停止する。
+正常時の処理内容・終了コードは変わらない。
+
+| 処理（ステップ） | 環境変数 | 既定値（秒） |
+| --- | --- | --- |
+| 2b. Unity 起動確認・ライセンスエラー検知 | `CC_MUSE_TIMEOUT_UNITY_STARTUP_SEC` | 900 |
+| 3. Blender（FBX 生成） | `CC_MUSE_TIMEOUT_BLENDER_SEC` | 600 |
+| 4. Unity（シーン生成） | `CC_MUSE_TIMEOUT_UNITY_SCENE_SEC` | 900 |
+| 5. Unity（WebGL ビルド） | `CC_MUSE_TIMEOUT_WEBGL_SEC` | 3600 |
+| 7. ZIP 作成 | `CC_MUSE_TIMEOUT_ZIP_SEC` | 300 |
+
+- 値は 1〜604800（7 日）の整数（先頭の 0、符号、小数、空白、空文字は不可）。不正な値は事前確認で **60** で停止する（ロックの取得・履歴の記録の前。Unity・Blender は起動しない）。使用する値は事前確認でログに表示する。
+- 例: `CC_MUSE_TIMEOUT_WEBGL_SEC=5400 bash scripts/run_pipeline.sh`
+- 判定: `run_monitored` の監視ループ（1 秒間隔）で、処理の開始からの経過時間が上限に達してもコマンドが終了していなければタイムアウトとする（検知は最大で約 1 秒遅れる）。
+  上限より前に終了した場合は通常どおり。タイムアウトは、コマンドの終了コード・Unity のライセンスエラーの検知（198）より優先する。
+- 停止: 既存の `stop_child`・`stop_group` で、パイプラインが起動したプロセスグループだけを停止する（SIGTERM を送り、15 秒後も残れば SIGKILL）。
+  グループ外のプロセス（別のセッションに移ったものを含む）は対象にしない。停止の方式・安全性の確認は変更していない。
+- 記録: ログと `summary.txt` に、タイムアウトしたステップ（結果「タイムアウト」・終了コード 67）、上限秒数、実際の経過時間、停止処理の結果
+  （「SIGTERM で停止した」「…SIGKILL で停止した」「停止できなかったプロセスがある（PID コマンド）」など）を記録する。停止できなかったプロセスがあれば、`ps` での確認を案内する。
+- 実行履歴（`pipeline-history.tsv`）には通常の終了として `end`（`result=failure`、`exit_code=67`、`step` にタイムアウトしたステップ、`detail` は `-`）を記録し、
+  `pipeline-current.state` を削除する。SIGINT・SIGTERM による中断（130・143、`result=interrupted`）や、VM 交換・SIGKILL による突然の終了（`end` がなく、次回の実行が `interrupted` を記録）とは区別できる。
+- 成果物: タイムアウトしても既存の成果物の配置・置き換えの方式は変わらない。ZIP 作成のタイムアウトでは作成途中の一時 ZIP を削除し、既存の ZIP は変更しない。
+  WebGL ビルドのタイムアウトでは、既存の成果物は `WebGLBuilder` の方式（一時ディレクトリにビルドし、成功時のみ入れ替える）で保護される。
+- メモリ不足による自動停止は行わない（メモリは従来どおり計測・警告のみ）。
+
+**検証状況**: 開発コンテナのスタブによるテスト（`scripts/tests/test_run_pipeline_timeout.sh`）でのみ確認しており、**Muse 実機では未検証**。
+実際の Unity・Blender のハング時の停止（Unity が SIGTERM で終了するまでの時間、SIGKILL が必要になるか、子プロセスの残留）、既定値の妥当性は Muse で確認していない。
 
 ### 実行履歴と中断の検知（STEP 10-3a）
 
@@ -1010,6 +1040,7 @@ Blender、Unity、ZIP 作成（python3）は、それぞれ `setsid` で独立�
 | 64 | FBX の検証に失敗（存在しない、0 バイト、今回更新されていない） |
 | 65 | WebGL 成果物の検証に失敗 |
 | 66 | ZIP の作成・検証に失敗 |
+| 67 | 処理がタイムアウトした（Unity 起動確認・Blender・Unity シーン生成・WebGL ビルド・ZIP 作成。「タイムアウト（STEP 10-3b）」を参照） |
 | 130 / 143 | SIGINT / SIGTERM による中断 |
 | 198 | Unity のライセンスが無効 |
 
@@ -1028,6 +1059,7 @@ Unity の終了コードが `198` の場合、またはログにライセンス�
 ```bash
 bash scripts/tests/test_run_pipeline_restore_lock.sh   # 環境復旧との排他・案内（Claude Code の作業コンテナ専用）
 bash scripts/tests/test_run_pipeline_history.sh        # 実行履歴・中断の検知・ログの権限（同上）
+bash scripts/tests/test_run_pipeline_timeout.sh        # 処理ごとのタイムアウト（同上。SIGKILL まで進むケースで約 20 秒かかる）
 ```
 
 `test_run_pipeline_history.sh` は、start・end（正常・失敗・198）、SIGINT・SIGTERM（テストが起動したパイプラインにだけ送る）、前回の boot_id の不一致、
