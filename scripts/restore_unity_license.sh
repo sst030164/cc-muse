@@ -856,6 +856,31 @@ sup_args() {
         --sup-pid "${S_SUP_PID:-0}" --sup-start "${S_SUP_START:-0}" --sup-exe "${S_SUP_EXE:-/}"
 }
 
+# inspect の procinfo 行（pid starttime owner= ident= exe= pidfd= stop= terminable=）を表示用の文に変える
+procinfo_text() {
+    local pf owner="?" ident="?" exe="?" pidfd="?" stop="?" term="?" rest
+    IFS=$'\t' read -r -a pf <<<"$1"
+    for rest in "${pf[@]:2}"; do
+        case "${rest}" in
+            owner=*) owner="${rest#owner=}" ;;
+            ident=*) ident="${rest#ident=}" ;;
+            exe=*) exe="${rest#exe=}" ;;
+            pidfd=*) pidfd="${rest#pidfd=}" ;;
+            stop=*) stop="${rest#stop=}" ;;
+            terminable=*) term="${rest#terminable=}" ;;
+        esac
+    done
+    case "${exe}" in ok) exe="読み取り可" ;; unreadable) exe="読み取り不能" ;; esac
+    case "${pidfd}" in held) pidfd="保持" ;; released) pidfd="解放済み" ;; none) pidfd="なし" ;; esac
+    case "${stop}" in
+        supervisor_and_tracked) stop="監視プロセス・追跡記録" ;;
+        supervisor_only) stop="監視プロセスのみ" ;;
+        none) stop="しない" ;;
+        legacy) stop="旧形式の記録（追跡記録による停止: ${term}）" ;;
+    esac
+    printf '所有=%s 同一性=%s exe=%s pidfd=%s 停止=%s' "${owner}" "${ident}" "${exe}" "${pidfd}" "${stop}"
+}
+
 inspect_session() {
     local -a args
     mapfile -t args < <(sup_args)
@@ -1007,12 +1032,17 @@ cleanup_session() {
         rc=0; helper_capture stop-tracked --iso "${S_ISO}" "${args[@]}" "${expect[@]+"${expect[@]}"}" --check-only || rc=$?
         cons="$(helper_value consistency || true)"
         result="$(helper_value result || true)"
+        local nd_pids=()
         while IFS= read -r line; do
             if [[ "${line}" == proc$'\t'* && "${line}" != *$'\t'exited ]]; then
                 line="${line#proc$'\t'}"
                 CLEANUP_NOTES+=("終了を確認できないプロセス: ${line//$'\t'/ }")
+                [[ "${line}" == *$'\t'exe_unreadable_no_signal ]] && nd_pids+=("${line%%$'\t'*}")
             fi
         done <<<"${HELPER_OUT}"
+        if (( ${#nd_pids[@]} > 0 )); then
+            CLEANUP_NOTES+=("exe を読めないプロセス（PID ${nd_pids[*]}）は、監視プロセスが記録時から保持していた pidfd でだけ停止できます。監視プロセスが消失したため、自動ではシグナルを送りません。不要であることを確認したうえで kill -TERM <PID> で終了させ、cleanup を再実行してください")
+        fi
         local tracked_v
         tracked_v="$(helper_value tracked || true)"
         case "${tracked_v}" in
@@ -2285,6 +2315,8 @@ cmd_status() {
                 line="${line#proc$'\t'}"
                 say "  PID ${line%%$'\t'*} ${line#*$'\t'}" | tr '\t' ' '
                 [[ "${line}" == *$'\t'running || "${line}" == *$'\t'unidentified ]] && need="yes"
+            elif [[ "${line}" == procinfo$'\t'* ]]; then
+                say "    $(procinfo_text "${line#procinfo$'\t'}")"
             fi
         done <<<"${HELPER_OUT}"
         say "隔離内ソケットの使用: $(helper_value socket_holders || echo '?')（bind されたまま: $(helper_value iso_sockets || echo '?')）"

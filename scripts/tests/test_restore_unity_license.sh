@@ -105,7 +105,14 @@ S="$R/stub"
 # 待機に sleep を使わない（待機のたびに子プロセスを作ると、監視プロセスの追跡記録が増え続けるため）
 exec {SNZ}<> <(:)
 snooze() { read -r -t "$1" -u "${SNZ}" _ || true; }
-spawn_broker() { ( setsid "$0" --internal-auth-broker-serve </dev/null >/dev/null 2>&1 & ); }
+spawn_broker() {
+    # broker-nondumpable があれば、dumpable でない（PR_SET_DUMPABLE=0）ブローカーを起動する（nd_broker.py）
+    if [[ -e "$S/broker-nondumpable" ]]; then
+        ( setsid python3 -I "$(dirname "$0")/nd_broker.py" --internal-auth-broker-serve "$S" </dev/null >/dev/null 2>&1 & )
+    else
+        ( setsid "$0" --internal-auth-broker-serve </dev/null >/dev/null 2>&1 & )
+    fi
+}
 if [[ "${1:-}" == --internal-auth-broker-serve ]]; then
     echo "$$" >>"$S/broker-pids"
     broker_term() {
@@ -165,6 +172,7 @@ auth-login)
     exit 0 ;;
 license-activate)
     case "$mode" in
+        ok-broker) spawn_broker; snooze 0.5 ;;   # 有効化の途中で認証ブローカーを起動する（Muse の実測と同じ）
         fail) echo "Error: Maximum number of activations reached for this license"; exit 1 ;;
         hang) echo "Activating license"; forever ;;
     esac
@@ -199,6 +207,45 @@ case "$mode" in
 esac
 STUB
     chmod +x "${R}/home/hatch/bin/unity-cli" "${R}/home/hatch/bin/unity-run"
+    # dumpable でない認証ブローカーのスタブ（Muse の実測: exe・cwd・root・environ が EACCES、stat・status・comm・
+    # cmdline は読める）。python3 -I nd_broker.py --internal-auth-broker-serve STUBDIR
+    #   既定: PR_SET_DUMPABLE=0 にしてから fork し、子（生まれた時点から dumpable でない。fork は dumpable を引き継ぐ）が
+    #         ブローカーとして動く。親は直ちに終了する（二重 fork。子は監視プロセスが subreaper として引き取る）
+    #   STUBDIR/broker-nd-late があれば fork せず、1 秒後に PR_SET_DUMPABLE=0 にする（記録の後に読めなくなる）
+    #   STUBDIR/broker-ignore-term があれば SIGTERM を無視する。broker-respawn-once があれば終了の直前に代わりを起動する
+    cat >"${R}/home/hatch/bin/nd_broker.py" <<'STUB'
+import ctypes, os, signal, subprocess, sys, time
+flag, S = sys.argv[1], sys.argv[2]
+late = os.path.exists(os.path.join(S, "broker-nd-late"))
+libc = ctypes.CDLL(None, use_errno=True)
+def nondumpable():
+    if libc.prctl(4, 0, 0, 0, 0) != 0:          # PR_SET_DUMPABLE
+        sys.exit(70)
+def note(name, text):
+    with open(os.path.join(S, name), "a") as fp:
+        fp.write(text + "\n")
+if not late:
+    nondumpable()
+    if os.fork() != 0:
+        os._exit(0)
+me = os.getpid()
+note("broker-pids", str(me)); note("nd-broker-pids", str(me))
+def on_term(_s, _f):
+    note("cli-term", "broker-term %d" % me)
+    if os.path.exists(os.path.join(S, "broker-respawn-once")):
+        os.unlink(os.path.join(S, "broker-respawn-once"))
+        subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), flag, S], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        note("cli-term", "broker-respawn %d" % me)
+    os._exit(0)
+signal.signal(signal.SIGTERM, signal.SIG_IGN if os.path.exists(os.path.join(S, "broker-ignore-term")) else on_term)
+if late:
+    time.sleep(1.0)
+    nondumpable()
+    note("nd-late-done", str(me))
+while True:
+    time.sleep(0.2)
+STUB
 }
 
 STATE_FILE_REL="home/hatch/workspace/state/cc-muse/license-restore/current.state"
@@ -276,6 +323,16 @@ tracked_pid() {
         $1 ~ /^proc\.[0-9]+\.role$/ && $2 == role { split($1, a, "."); want = a[2] }
         { v[$1] = $2 }
         END { if (want != "") print v["proc." want ".pid"] }' "${iso}/supervisor/tracked" 2>/dev/null
+}
+
+# 追跡記録に ROLE の記録として PID があるか（同じ役割の記録が複数ある場合も見る。ブローカーのスタブの
+# プロセス置換 <(:) のように、引数を引き継いだ短命な子も broker として記録され得るため）
+tracked_has() {
+    local iso; iso="$(state_val iso_dir)"
+    awk -F'\t' -v role="$1" -v pid="$2" '
+        { v[$1] = $2 }
+        END { for (k in v) if (k ~ /^proc\.[0-9]+\.role$/ && v[k] == role) { split(k, a, "."); if (v["proc." a[2] ".pid"] == pid) found = 1 }
+              exit !found }' "${iso}/supervisor/tracked" 2>/dev/null
 }
 
 # 生存している dbus-daemon・gnome-keyring-daemon（このケースのもの）
@@ -1805,7 +1862,7 @@ t_cleanup_during_cli() {
     wait_file "${R}/stub/broker-pids" 50 || ng "broker not started"
     local br; br="$(head -n 1 "${R}/stub/broker-pids")"
     sleep 0.6
-    [[ "$(tracked_pid broker)" == "${br}" ]] && ok "broker (double fork + setsid) tracked as broker" || ng "broker not tracked ($(tracked_pid broker) vs ${br})"
+    tracked_has broker "${br}" && ok "broker (double fork + setsid) tracked as broker" || ng "broker not tracked ($(tracked_pid broker) vs ${br})"
     [[ "$(awk '{print $6}' "/proc/${br}/stat")" == "${br}" ]] && ok "broker has its own session (setsid)" || ng "broker sid"
     [[ "$(awk '{print $4}' "/proc/${br}/stat")" == "${sup}" ]] && ok "broker re-parented to supervisor" || ng "broker parent"
     run login-wait; expect_rc 0; expect_phase logged_in
@@ -2239,7 +2296,7 @@ t_stop_order_cli_broker() {
     local cli br sup; cli="$(cli_pid_of auth-login)"; br="$(head -n 1 "${R}/stub/broker-pids")"; sup="$(state_val supervisor_pid)"
     sleep 0.6
     [[ "$(awk '{print $6}' "/proc/${br}/stat")" == "${br}" ]] && ok "broker has its own session (setsid)" || ng "broker sid"
-    [[ "$(tracked_pid broker)" == "${br}" ]] && ok "broker tracked" || ng "broker not tracked"
+    tracked_has broker "${br}" && ok "broker tracked" || ng "broker not tracked"
     run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
     expect_dead "${cli}" cli; expect_dead "${br}" broker
     awk '/stop: start/{ on = 1 } on && /SIGTERM -> /{ for (i = 1; i <= NF; i++) if ($i ~ /^role=/) print $i }' "$(sup_log_file)" | tr '\n' ' ' >"${CASE_DIR}/stop-order"
@@ -2340,6 +2397,525 @@ PYEOF
     end_case
 }
 
+# ============================================================================
+# Muse の実測への対応: exe を読めない（dumpable でない）子孫の所有関係・pidfd による追跡と停止
+#   実際の EACCES: 監視プロセス・CLI を CAP_SYS_PTRACE なし（setpriv。run_np）で動かし、子孫が PR_SET_DUMPABLE=0 にする。
+#   模擬（テスト用の指定・関数の差し替え）は、ケースのコメントにそう記す。
+# ============================================================================
+nd_np() { "${NOPTRACE[@]}" "$@"; }
+nd_pids() { cat "${R}/stub/nd-broker-pids" 2>/dev/null; }
+# 追跡記録の分類（inspect の procinfo 行に相当する値）を pid について返す
+tracked_class() {
+    awk -F'\t' -v pid="$1" '
+        { v[$1] = $2 }
+        $1 ~ /^proc\.[0-9]+\.pid$/ && $2 == pid { split($1, a, "."); want = a[2] }
+        END { if (want != "") printf "role=%s owner=%s ident=%s exe=%s pidfd=%s stop=%s terminable=%s state=%s", v["proc." want ".role"],
+              v["proc." want ".owner"], v["proc." want ".ident"], v["proc." want ".exe_state"], v["proc." want ".pidfd"],
+              v["proc." want ".stop"], v["proc." want ".terminable"], v["proc." want ".state"] }' "$(iso_now)/supervisor/tracked" 2>/dev/null
+}
+expect_real_eacces() {
+    local r; r="$(nd_np python3 -I -c 'import os, sys
+try:
+    os.readlink("/proc/%s/exe" % sys.argv[1]); print("readable")
+except OSError as e:
+    print(e.errno)' "$1")"
+    [[ "${r}" == 13 ]] && ok "exe of pid $1 is EACCES without CAP_SYS_PTRACE (real)" || ng "exe of pid $1: ${r}"
+}
+
+# Supervisor の単体の確認（CAP_SYS_PTRACE なしで実行。子は実際に PR_SET_DUMPABLE=0）
+t_nondumpable_unit() {
+    begin nondumpable_unit || return 0
+    mkdir -p "${CASE_DIR}/w"
+    nd_np python3 -I - "${LIB}" "${CASE_DIR}/w" >"${CASE_DIR}/unit.out" 2>&1 <<'PYEOF'
+import importlib.util, os, sys, time, subprocess, errno, signal
+spec = importlib.util.spec_from_file_location("ls", sys.argv[1]); L = importlib.util.module_from_spec(spec); spec.loader.exec_module(L)
+work = sys.argv[2]
+class A: pass
+a = A(); a.iso = "/nonexistent"; a.session_id = "0" * 20; a.boot_id_file = "/proc/sys/kernel/random/boot_id"
+a.tools_dir = "/usr/bin"; a.term_wait = 2.0; a.max_lifetime = 60.0; a.log_dir = ""
+s = L.Supervisor(a); s.boot_id = L.read_boot_id(a.boot_id_file); s.my_start = L.read_stat(os.getpid())["starttime"]
+logs = []; s.log = logs.append
+print("subreaper", L.set_subreaper()[0])
+# 子のプログラム: 名前を付け、PR_SET_DUMPABLE=0 にしてから動く（実際の EACCES を作る。CAP_SYS_PTRACE なしで実行する）
+ND = r'''
+import ctypes, os, signal, sys, time
+name, mode, pidfile = sys.argv[1], sys.argv[2], sys.argv[3]
+libc = ctypes.CDLL(None)
+libc.prctl(15, name.encode(), 0, 0, 0)
+libc.prctl(4, 0, 0, 0, 0)
+if mode == "ignore":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if mode in ("dfork", "chain"):
+    if os.fork() != 0:
+        if mode == "dfork":
+            os._exit(0)
+        while True:
+            time.sleep(0.2)
+    if mode == "dfork":
+        os.setsid()
+with open(pidfile + ".t", "w") as fp:
+    fp.write(str(os.getpid()))
+os.rename(pidfile + ".t", pidfile)
+while True:
+    time.sleep(0.2)
+'''
+n = [0]
+def spawn(name, mode="plain"):
+    n[0] += 1
+    pf = os.path.join(work, "pid.%d" % n[0])
+    p = subprocess.Popen([sys.executable, "-I", "-c", ND, name, mode, pf])
+    for _ in range(100):
+        if os.path.exists(pf):
+            break
+        time.sleep(0.05)
+    return p, int(open(pf).read())
+def ent(pid):
+    k = s.cur.get(pid)
+    return (k, s.tracked[k]) if k is not None else (None, None)
+def cls(e):
+    c = L.entry_class(e)
+    return "owner=%s ident=%s exe=%s pidfd=%s stop=%s" % (c["owner"], c["ident"], c["exe_state"], c["pidfd"], c["stop"])
+def alive(pid):
+    try:
+        st = L.read_stat(pid)
+    except L.Unreadable:
+        return True
+    return st is not None and st["state"] not in ("Z", "X")
+def errno_of(path):
+    try:
+        os.readlink(path) if path.endswith(("exe", "cwd", "root")) else open(path, "rb").read(1)
+        return "readable"
+    except OSError as e:
+        return errno.errorcode.get(e.errno, str(e.errno))
+
+# (1) 直接の子（PR_SET_DUMPABLE=0）: 実際の EACCES、pidfd の取得、SIGTERM による停止と終了の確認
+p, pid = spawn("ccm-nd-child")
+print("real", "exe=%s cwd=%s root=%s stat=%s status=%s cmdline=%s" % tuple(
+    errno_of("/proc/%d/%s" % (pid, x)) for x in ("exe", "cwd", "root", "stat", "status", "cmdline")))
+s.spawned.add(pid)
+print("rec1", s.record_pid(pid, spawned=True))
+k, e = ent(pid)
+print("cls1", cls(e), "role=%s" % e["role"])
+pairs = dict(L.tracked_pairs(s.session_id, s.boot_id, {"pid": os.getpid(), "starttime": s.my_start}, [e]))
+print("pairs1 terminable=%s stop=%s" % (pairs["proc.1.terminable"], pairs["proc.1.stop"]))
+print("readonly1", L.proc_state_readonly(dict(e, exe_state="unreadable"), s.boot_id))
+print("term1", s.term_one(k))
+s.wait_exit([k])
+print("exit1", e["state"], os.waitstatus_to_exitcode(e.get("exit_status", 0)) if "exit_status" in e else "?", alive(pid))
+print("log1", any("SIGTERM -> pid=%d" % pid in x and "exe unreadable" in x for x in logs))
+
+# (2) 二重 fork + setsid（親は終了）: subreaper として引き取った子（adopted）
+p, gpid = spawn("ccm-nd-dfork", "dfork")
+p.wait()
+for _ in range(50):
+    if L.read_stat(gpid)["ppid"] == os.getpid():
+        break
+    time.sleep(0.05)
+st = L.read_stat(gpid)
+print("dfork ppid_is_me=%s own_session=%s" % (st["ppid"] == os.getpid(), st["sid"] == gpid))
+s.record_pid(gpid)
+k, e = ent(gpid)
+print("cls2", cls(e))
+print("term2", s.term_one(k)); s.wait_exit([k]); print("exit2", e["state"], alive(gpid))
+
+# (3) 親が生存している孫（子孫の走査で見つかるもの）: descendant
+p, cpid = spawn("ccm-nd-chain", "chain")
+s.scan()
+k, e = ent(cpid)
+print("cls3", cls(e) if e else "not recorded")
+kp, ep = ent(p.pid)
+print("cls3p", cls(ep) if ep else "not recorded")
+print("term3", s.term_one(k)); s.wait_exit([k]); print("exit3", e["state"], alive(cpid))
+print("term3p", s.term_one(kp)); s.wait_exit([kp]); print("exit3p", ep["state"])
+
+# (4) 監視プロセスの開始前から存在する（starttime が前）: 追跡不能。シグナルを送らない
+p, qpid = spawn("ccm-nd-pre")
+saved = s.my_start
+s.my_start = L.read_stat(qpid)["starttime"] + 1
+s.record_pid(qpid)
+s.my_start = saved
+k, e = ent(qpid)
+print("cls4", cls(e), "role=%s note=%s" % (e["role"], e["note"]))
+print("term4", s.term_one(k), alive(qpid))
+p.kill(); p.wait()
+
+# (5) 所有関係を確認できない（親をたどっても監視プロセスに到達しない）
+x = subprocess.Popen(["sleep", "30"]); time.sleep(0.05)
+p, tpid = spawn("ccm-nd-other")
+saved_me, saved_start = s.me, s.my_start
+s.me, s.my_start = x.pid, L.read_stat(x.pid)["starttime"]
+s.record_pid(tpid)
+s.me, s.my_start = saved_me, saved_start
+k, e = ent(tpid)
+print("cls5", cls(e), "role=%s note=%s" % (e["role"], e["note"]))
+print("term5", s.term_one(k), alive(tpid))
+p.kill(); p.wait(); x.kill(); x.wait()
+
+# (6) pidfd の取得の前後で PID が再利用された（starttime が変わった）: 記録しない（そのプロセスは終了している）
+p, rpid = spawn("ccm-nd-reuse")
+orig_identity = L.identity
+calls = {"n": 0}
+def reused(pid_, boot):
+    r = orig_identity(pid_, boot)
+    calls["n"] += 1
+    if r is not None and pid_ == rpid and calls["n"] >= 2:
+        r = dict(r, starttime=r["starttime"] + 1)
+    return r
+L.identity = reused
+print("rec6", s.record_pid(rpid), ent(rpid)[1] is None)
+L.identity = orig_identity
+# (6b) pidfd の取得後に親が変わった（監視プロセスにつながらない親）: 追跡不能
+calls["n"] = 0
+def reparented(pid_, boot):
+    r = orig_identity(pid_, boot)
+    calls["n"] += 1
+    if r is not None and pid_ == rpid and calls["n"] >= 2:
+        r = dict(r, ppid=1)
+    return r
+L.identity = reparented
+s.record_pid(rpid)
+L.identity = orig_identity
+k, e = ent(rpid)
+print("cls6b", cls(e), "note=%s" % e["note"])
+print("term6b", s.term_one(k), alive(rpid))
+p.kill(); p.wait()
+# (6c) 祖先の starttime が子より新しい（祖先の PID が再利用された）: 追跡不能
+p, cpid = spawn("ccm-nd-chain2", "chain")
+orig_stat = L.read_stat
+def newer_parent(pid_):
+    r = orig_stat(pid_)
+    if r is not None and pid_ == p.pid:
+        r = dict(r, starttime=r["starttime"] + 100000)
+    return r
+L.read_stat = newer_parent
+s.record_pid(cpid)
+L.read_stat = orig_stat
+k, e = ent(cpid)
+print("cls6c", cls(e), "note=%s" % e["note"])
+print("term6c", s.term_one(k), alive(cpid))
+p.kill(); p.wait()
+os.kill(cpid, signal.SIGKILL)
+
+# (7) pidfd を取得できない（テスト用の指定。pidfd_open の失敗を模擬）
+p, fpid = spawn("ccm-nd-pf")
+L.Opts.pidfd_fail_comms = {"ccm-nd-pf"}
+s.record_pid(fpid)
+L.Opts.pidfd_fail_comms = set()
+k, e = ent(fpid)
+print("cls7", cls(e), "note=%s" % e["note"])
+print("term7", s.term_one(k), alive(fpid))
+p.kill(); p.wait()
+p, fpid = spawn("ccm-nd-pf2")
+L.Opts.pidfd_open_error = True
+s.record_pid(fpid)
+L.Opts.pidfd_open_error = False
+k, e = ent(fpid)
+print("cls7b", cls(e), "note=%s" % e["note"])
+p.kill(); p.wait()
+
+# (8) exe 以外の必須項目（stat・status）を読めない（テスト用の指定で模擬）
+p, upid = spawn("ccm-nd-unread")
+L.Opts.unreadable_pids = {upid}
+s.record_pid(upid)
+L.Opts.unreadable_pids = set()
+k, e = ent(upid)
+print("cls8", cls(e), "note=%s" % e["note"])
+print("term8", s.term_one(k), alive(upid))
+p.kill(); p.wait()
+
+# (9) uid・euid が監視プロセスと異なる（模擬）: exe を読めないものは追跡不能
+p, wpid = spawn("ccm-nd-uid")
+orig_getuid = L.os.getuid
+L.os.getuid = lambda: 4242
+s.record_pid(wpid)
+L.os.getuid = orig_getuid
+k, e = ent(wpid)
+print("cls9", cls(e), "note=%s" % e["note"])
+p.kill(); p.wait()
+
+# (10) 停止の直前の再確認: 所有関係・同一性を確認できなければ送らない。確認できれば同じ pidfd で送る
+p, vpid = spawn("ccm-nd-verify")
+s.record_pid(vpid)
+k, e = ent(vpid)
+fd0 = e["pidfd"]
+orig_owner = L.owner_of
+L.owner_of = lambda *a_, **k_: (None, "test: not a descendant")
+print("term10a", s.term_one(k), e.get("result"), alive(vpid))
+L.owner_of = orig_owner
+e["starttime"] += 1
+print("term10b", s.term_one(k), e.get("result"), alive(vpid))
+e["starttime"] -= 1
+print("term10c", s.term_one(k), e["pidfd"] == fd0)
+s.wait_exit([k]); print("exit10", e["state"], alive(vpid))
+
+# (11) SIGTERM に応答しない: 送るのは SIGTERM だけ。終了しなければ running のまま（SIGKILL は送らない）
+p, ipid = spawn("ccm-nd-ignore", "ignore")
+s.record_pid(ipid)
+k, e = ent(ipid)
+print("term11", s.term_one(k)); s.wait_exit([k]); print("exit11", e["state"], alive(ipid))
+p.kill(); p.wait()
+
+# (12) 記録後に exe を読めなくなる（refresh_exec）: exe_state unreadable、停止の許可は supervisor_only
+LATE = r'''
+import ctypes, os, sys, time
+pf = sys.argv[1]
+with open(pf + ".t", "w") as fp: fp.write(str(os.getpid()))
+os.rename(pf + ".t", pf)
+while not os.path.exists(pf + ".go"): time.sleep(0.05)
+ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
+open(pf + ".done", "w").close()
+while True: time.sleep(0.2)
+'''
+pf = os.path.join(work, "late")
+p = subprocess.Popen([sys.executable, "-I", "-c", LATE, pf])
+while not os.path.exists(pf): time.sleep(0.05)
+lpid = int(open(pf).read())
+s.record_pid(lpid)
+k, e = ent(lpid)
+print("cls12a", cls(e))
+open(pf + ".go", "w").close()
+while not os.path.exists(pf + ".done"): time.sleep(0.05)
+print("refresh12", s.refresh_exec())
+print("cls12b", cls(e), "exe_kept=%s" % bool(e.get("exe")))
+print("term12", s.term_one(k)); s.wait_exit([k]); print("exit12", e["state"])
+
+# (13) 追跡記録の互換性: 新形式・旧形式（分類のキーがない）・分類の一部欠落・不正な値・矛盾する terminable
+d = os.path.join(work, "trk"); os.mkdir(d, 0o700)
+path = os.path.join(d, "tracked")
+ents = [s.tracked[kk] for kk in s.order]
+base = L.tracked_pairs(s.session_id, s.boot_id, {"pid": os.getpid(), "starttime": s.my_start}, ents)
+def load(pairs):
+    L.write_kv(path, pairs)
+    try:
+        return L.load_tracked(path, s.session_id, s.boot_id)[1]
+    except L.InvalidFile as ex:
+        return "invalid: %s" % ex
+out = load(base)
+print("load_new", len(out), sorted(set(x["stop"] for x in out)), all(not x["terminable"] for x in out if x["exe_state"] == "unreadable"))
+legacy = [(kk, v) for kk, v in base if not any(kk.endswith("." + c) for c in L.CLASS_KEYS)]
+out = load(legacy)
+print("load_legacy", len(out), sorted(set(x["owner"] for x in out)), [x["terminable"] for x in out] == [dict(base)["proc.%d.terminable" % (i + 1)] == "yes" for i in range(len(out))])
+partial = [(kk, v) for kk, v in base if kk != "proc.1.stop"]
+print("load_partial", load(partial))
+bad = [(kk, ("bogus" if kk == "proc.1.owner" else v)) for kk, v in base]
+print("load_badvalue", load(bad))
+forced = [(kk, ("yes" if kk == "proc.1.terminable" else v)) for kk, v in base]
+out = load(forced)
+print("load_forced", dict(base)["proc.1.stop"], out[0]["terminable"])
+print("sigkill_in_log", any("SIGKILL" in x and "not sent" not in x for x in logs))
+PYEOF
+    local u="${CASE_DIR}/unit.out"
+    chk() { grep -qE -- "$1" "${u}" && ok "$2" || { ng "$2 (expected: $1)"; sed 's/^/      | /' "${u}" | tail -60; }; }
+    chk '^real exe=EACCES cwd=EACCES root=EACCES stat=readable status=readable cmdline=readable$' "real EACCES on exe/cwd/root; stat/status/cmdline readable"
+    chk '^cls1 owner=child ident=ok exe=unreadable pidfd=held stop=supervisor_only role=other$' "direct child: owner=child, pidfd held, supervisor-only stop"
+    chk '^pairs1 terminable=no stop=supervisor_only$' "exe-unreadable record is not terminable by stop-tracked"
+    chk '^readonly1 running$' "read-only state by pid/starttime/uid/boot_id"
+    chk '^term1 signalled$' "SIGTERM via the held pidfd"
+    chk '^exit1 exited -15 False$' "exit confirmed (terminated by SIGTERM)"
+    chk '^log1 True$' "log distinguishes exe-unreadable stop"
+    chk '^dfork ppid_is_me=True own_session=True$' "double fork + setsid: adopted by the subreaper"
+    chk '^cls2 owner=adopted ident=ok exe=unreadable pidfd=held stop=supervisor_only$' "adopted orphan tracked"
+    chk '^exit2 exited False$' "adopted orphan stopped"
+    chk '^cls3 owner=descendant ' "grandchild with a live parent: owner=descendant"
+    chk '^exit3 exited False$' "grandchild stopped"
+    chk '^cls4 owner=unconfirmed .*stop=none role=untrackable note=starts before supervisor$' "pre-existing (older) process: untrackable"
+    chk '^term4 unidentified True$' "pre-existing process not signalled"
+    chk '^cls5 owner=unconfirmed .*stop=none role=untrackable note=ownership not confirmed' "ownership unconfirmable: untrackable"
+    chk '^term5 unidentified True$' "unowned process not signalled"
+    chk '^rec6 False True$' "pid reused between reads (simulated): not recorded as the old process"
+    chk '^cls6b .*stop=none note=ownership not confirmed \(parent chain does not reach supervisor\)$' "parent changed after pidfd (simulated): untrackable"
+    chk '^term6b unidentified True$' "reparented process not signalled"
+    chk '^cls6c .*stop=none note=ownership not confirmed \(ancestor newer than child \(pid reuse\)\)$' "ancestor pid reuse (simulated): untrackable"
+    chk '^cls7 .*pidfd=none stop=none note=pidfd not obtained' "pidfd failure (simulated): untrackable"
+    chk '^term7 unidentified True$' "no pidfd: not signalled"
+    chk '^cls7b .*stop=none note=pidfd not obtained \(pidfd_open: EPERM\)$' "pidfd_open error (simulated): untrackable"
+    chk '^cls8 owner=unconfirmed ident=unreadable .*note=identity unreadable' "stat/status unreadable (simulated): untrackable"
+    chk '^cls9 .*stop=none note=exe unreadable and uid/euid differ from supervisor$' "uid differs (simulated): untrackable"
+    chk '^term10a unidentified .*ownership not confirmed.* True$' "ownership re-check fails at stop: not signalled"
+    chk '^term10b unidentified unidentified \(reused\) True$' "identity re-check fails at stop: not signalled"
+    chk '^term10c signalled True$' "re-check ok: SIGTERM via the same pidfd"
+    chk '^exit10 exited False$' "stopped after re-check"
+    chk '^exit11 running True$' "SIGTERM ignored: left running (no SIGKILL)"
+    chk '^cls12a owner=adopted ident=ok exe=ok pidfd=held stop=supervisor_and_tracked$' "readable at first"
+    chk '^cls12b owner=adopted ident=ok exe=unreadable pidfd=held stop=supervisor_only exe_kept=True$' "became unreadable after recording: supervisor-only"
+    chk '^exit12 exited$' "stopped after becoming unreadable"
+    chk '^load_new [0-9]+ .* True$' "new tracked format loads; exe-unreadable entries not terminable"
+    chk "^load_legacy [0-9]+ \['legacy'\] True$" "legacy tracked (no classification keys) loads unchanged"
+    chk '^load_partial invalid: entry 1 classification incomplete$' "partial classification rejected"
+    chk '^load_badvalue invalid: entry 1 owner$' "invalid classification value rejected"
+    chk '^load_forced supervisor_only False$' "terminable=yes with stop=supervisor_only is not honoured"
+    chk '^sigkill_in_log False$' "no SIGKILL"
+    end_case
+}
+
+# Muse と同じ流れ: activate の途中で dumpable でないブローカーが起動 → cleanup で監視プロセスが停止して 0
+t_nondumpable_activate() {
+    begin nondumpable_activate || return 0
+    fast_env
+    run_np prepare; expect_rc 0
+    touch "${R}/stub/approve" "${R}/stub/broker-nondumpable"
+    run_np login --user-ready; expect_rc 0
+    echo ok-broker >"${R}/stub/mode.license-activate"
+    run_np activate; expect_rc 0; expect_phase activated
+    wait_file "${R}/stub/nd-broker-pids" 50 || ng "nd broker not started"
+    local br; br="$(nd_pids | head -n 1)"
+    sleep 0.6
+    expect_alive "${br}" "broker left running after activate"
+    expect_real_eacces "${br}"
+    local c; c="$(tracked_class "${br}")"
+    [[ "${c}" == "role=broker owner=adopted ident=ok exe=unreadable pidfd=held stop=supervisor_only terminable=no state=running" ]] \
+        && ok "broker tracked: ${c}" || ng "broker class: ${c:-<not tracked>}"
+    grep -q "tracked pid=${br} role=broker exe=unreadable owner=adopted .*stop=supervisor_only (exe unreadable; ownership, identity and pidfd verified)" "$(sup_log_file)" \
+        && ok "log: exe unreadable but ownership+pidfd verified" || ng "log line missing"
+    grep -q "UNTRACKABLE descendant pid=${br} " "$(sup_log_file)" && ng "broker logged as untrackable" || ok "broker not logged as untrackable"
+    run_np status; expect_rc 0
+    expect_out "PID ${br} broker running"
+    expect_out "所有=adopted 同一性=ok exe=読み取り不能 pidfd=保持 停止=監視プロセスのみ"
+    run_np cleanup; expect_rc 0; expect_phase cleaned; expect_no_iso; expect_no_daemons
+    expect_dead "${br}" "non-dumpable broker stopped"
+    grep -q "broker-term ${br}" "${R}/stub/cli-term" && ok "broker received SIGTERM (handler ran)" || ng "broker-term missing"
+    grep -q "SIGTERM -> pid=${br} role=broker (exe unreadable; identity and ownership re-verified; held pidfd)" "$(sup_log_file)" \
+        && ok "stopped via the held pidfd after re-verification" || ng "SIGTERM log"
+    grep -q 'SIGKILL\b.*sent\|kill -9' "$(sup_log_file)" && ng "SIGKILL in log" || ok "no SIGKILL"
+    end_case
+
+    # 記録の後に dumpable でなくなるブローカー（login 中）: 停止の順序 CLI → ブローカー を保って 0
+    begin nondumpable_late_login || return 0
+    fast_env
+    run_np prepare; expect_rc 0
+    touch "${R}/stub/broker-nondumpable" "${R}/stub/broker-nd-late"
+    echo hang-broker >"${R}/stub/mode.auth-login"
+    run_np login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/nd-late-done" 50 || ng "broker did not become non-dumpable"
+    br="$(nd_pids | head -n 1)"
+    sleep 0.6
+    expect_real_eacces "${br}"
+    c="$(tracked_class "${br}")"
+    [[ "${c}" == "role=broker "*"exe=unreadable pidfd=held stop=supervisor_only terminable=no state=running" ]] \
+        && ok "broker tracked: ${c}" || ng "broker class: ${c:-<not tracked>}"
+    grep -q "tracked pid=${br} exe became unreadable" "$(sup_log_file)" && ok "log: became unreadable after recording" || ng "log missing"
+    run_np cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    expect_dead "${br}" "broker stopped"
+    awk '/stop: start/{ on = 1 } on && /SIGTERM -> /{ for (i = 1; i <= NF; i++) if ($i ~ /^role=/) print $i }' "$(sup_log_file)" | tr '\n' ' ' >"${CASE_DIR}/stop-order"
+    grep -qE '^role=unity-cli role=broker .*role=dbus-daemon $' "${CASE_DIR}/stop-order" \
+        && ok "stop order: unity-cli, broker, ..., dbus ($(cat "${CASE_DIR}/stop-order"))" || ng "stop order $(cat "${CASE_DIR}/stop-order")"
+    end_case
+
+    # SIGTERM を無視する dumpable でないブローカー: SIGTERM だけを送り、残れば 88（cleanup_pending）。終了すれば再実行で 0
+    begin nondumpable_ignore_term || return 0
+    fast_env
+    run_np prepare; expect_rc 0
+    touch "${R}/stub/broker-nondumpable" "${R}/stub/broker-ignore-term"
+    echo hang-broker >"${R}/stub/mode.auth-login"
+    run_np login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/nd-broker-pids" 50 || ng "nd broker not started"
+    br="$(nd_pids | head -n 1)"
+    sleep 0.6
+    run_np cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso
+    expect_alive "${br}" "TERM-ignoring broker not killed (no SIGKILL)"
+    grep -q "SIGTERM -> pid=${br} role=broker (exe unreadable" "$(sup_log_file)" && ok "SIGTERM sent once via pidfd" || ng "no SIGTERM log"
+    grep -q "pid=${br} (broker) did not exit within .*SIGKILL is not sent" "$(sup_log_file)" && ok "reported as not exited" || ng "not_exited log"
+    run_np cleanup; expect_rc 88; expect_phase cleanup_pending; expect_alive "${br}" "still not killed on re-run"
+    kill -KILL "${br}"; expect_dead "${br}" "killed by the test harness"
+    run_np cleanup; expect_rc 0; expect_phase aborted; expect_no_iso
+    end_case
+
+    # ブローカーの再生成（CLI の終了処理・ブローカー自身）: すべて dumpable でなくても走査し直して停止する
+    begin nondumpable_respawn || return 0
+    fast_env
+    run_np prepare; expect_rc 0
+    touch "${R}/stub/broker-nondumpable" "${R}/stub/cli-spawn-broker-on-term" "${R}/stub/broker-respawn-once"
+    echo hang-broker >"${R}/stub/mode.auth-login"
+    run_np login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/nd-broker-pids" 50 || ng "nd broker not started"
+    sleep 0.6
+    run_np cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    local n b; n="$(nd_pids | wc -l)"
+    (( n >= 3 )) && ok "non-dumpable brokers incl. respawns (${n})" || ng "brokers ${n}"
+    while read -r b; do expect_dead "${b}" "broker ${b}"; done < <(nd_pids)
+    local nb; nb="$(grep -c 'SIGTERM -> .*role=broker (exe unreadable' "$(sup_log_file)")"
+    (( nb >= 3 )) && ok "all non-dumpable brokers stopped by the supervisor (${nb})" || ng "broker SIGTERMs ${nb}"
+    end_case
+
+    # 監視プロセスの消失後: exe を読めないブローカーへ自動ではシグナルを送らない（88）。終了すれば 0
+    begin nondumpable_supervisor_lost || return 0
+    fast_env
+    run_np prepare; expect_rc 0
+    touch "${R}/stub/broker-nondumpable"
+    echo hang-broker >"${R}/stub/mode.auth-login"
+    run_np login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/nd-broker-pids" 50 || ng "nd broker not started"
+    br="$(nd_pids | head -n 1)"
+    local cli sup; cli="$(cli_pid_of auth-login)"; sup="$(state_val supervisor_pid)"
+    sleep 0.6
+    kill -KILL "${sup}"; sleep 0.5
+    run_np cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso
+    expect_out '追跡記録に基づいて'
+    expect_out "終了を確認できないプロセス: ${br} broker exe_unreadable_no_signal"
+    expect_out "exe を読めないプロセス"
+    expect_alive "${br}" "exe-unreadable broker not signalled after supervisor loss"
+    expect_dead "${cli}" "CLI (exe readable) stopped from the tracked record"
+    grep -q "broker-term ${br}" "${R}/stub/cli-term" && ng "broker signalled" || ok "broker received no signal"
+    run_np status; expect_rc 0; expect_out "停止=監視プロセスのみ"; expect_out '後片付けの要否 : yes'
+    kill -TERM "${br}"; expect_dead "${br}" "exited (terminated by the test harness)"
+    run_np cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    end_case
+
+    # 同じ名前・引数の追跡外のプロセス（開始前から存在する／開始後に別系統で起動）には送らない
+    begin nondumpable_untracked_same_cmdline || return 0
+    fast_env
+    mkdir -p "${R}/stub/decoy"
+    nd_np python3 -I "${R}/home/hatch/bin/nd_broker.py" --internal-auth-broker-serve "${R}/stub/decoy" </dev/null >/dev/null 2>&1 &
+    wait_file "${R}/stub/decoy/nd-broker-pids" 50 || ng "decoy not started"
+    local pre; pre="$(head -n 1 "${R}/stub/decoy/nd-broker-pids")"; CASE_PIDS+=("${pre}")
+    run_np prepare; expect_rc 0
+    touch "${R}/stub/approve" "${R}/stub/broker-nondumpable"
+    run_np login --user-ready; expect_rc 0
+    echo ok-broker >"${R}/stub/mode.license-activate"
+    run_np activate; expect_rc 0
+    br="$(nd_pids | head -n 1)"
+    # 開始後に、監視プロセスの子孫ではない系統で同じ名前・引数のプロセスを起動する
+    nd_np python3 -I "${R}/home/hatch/bin/nd_broker.py" --internal-auth-broker-serve "${R}/stub/decoy" </dev/null >/dev/null 2>&1 &
+    for (( i = 0; i < 50; i++ )); do [[ "$(wc -l <"${R}/stub/decoy/nd-broker-pids")" -ge 2 ]] && break; sleep 0.1; done
+    local post; post="$(sed -n 2p "${R}/stub/decoy/nd-broker-pids")"; CASE_PIDS+=("${post}")
+    [[ "$(cat "/proc/${post}/comm")" == "$(cat "/proc/${br}/comm")" ]] && ok "same comm ($(cat "/proc/${br}/comm"))" || ng "comm differs"
+    [[ -z "$(tracked_class "${pre}")" && -z "$(tracked_class "${post}")" ]] && ok "same-cmdline processes not tracked" || ng "decoy tracked"
+    run_np cleanup
+    expect_dead "${br}" "tracked broker stopped"
+    expect_alive "${pre}" "pre-existing same-cmdline process not signalled"
+    expect_alive "${post}" "untracked same-cmdline process not signalled"
+    [[ ! -e "${R}/stub/decoy/cli-term" ]] && ok "no SIGTERM to untracked processes" || ng "decoy signalled: $(cat "${R}/stub/decoy/cli-term")"
+    # 開始後に出現した読み取れない追跡外のプロセスは、隔離ディレクトリを参照しないことを確認できないため 88（従来どおり）
+    expect_rc 88; expect_out "確認できないプロセスがあります: PID ${post}"
+    kill -TERM "${post}"; expect_dead "${post}" "decoy exited"
+    run_np cleanup; expect_rc 0; expect_no_iso
+    expect_alive "${pre}" "pre-existing process still not signalled"
+    end_case
+
+    # 追跡記録の件数の上限: dumpable でないブローカーの記録も件数に数え、上限に達しても記録を続け、cleanup で停止できる
+    begin nondumpable_tracked_limit || return 0
+    fast_env
+    # 準備直後の件数を一度測り、上限をその件数 + 1（Unity CLI の記録で上限に達する）にして準備し直す
+    run_np prepare; expect_rc 0
+    local n0; n0="$(tracked_count)"
+    run_np cleanup; expect_rc 0
+    EXTRA_ENV+=(CC_MUSE_RESTORE_TEST_SUP_FLAGS="tracked-limit=$((n0 + 1))")
+    run_np prepare; expect_rc 0
+    [[ "$(tracked_count)" == "${n0}" ]] && ok "baseline count ${n0}" || ng "count after prepare $(tracked_count) != ${n0}"
+    touch "${R}/stub/broker-nondumpable"
+    echo hang-broker >"${R}/stub/mode.auth-login"
+    run_np login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/nd-broker-pids" 50 || ng "nd broker not started"
+    br="$(nd_pids | head -n 1)"
+    sleep 0.8
+    (( $(tracked_count) > n0 + 1 )) && ok "records continue past the job limit ($(tracked_count) > $((n0 + 1)))" || ng "count $(tracked_count)"
+    [[ "$(tracked_class "${br}")" == *"stop=supervisor_only"* ]] && ok "broker tracked at the limit" || ng "broker class $(tracked_class "${br}")"
+    [[ "$(self_val tracked_limit)" == job_limit_reached:* ]] && ok "limit recorded ($(self_val tracked_limit))" || ng "tracked_limit=$(self_val tracked_limit)"
+    run_np cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    expect_dead "${br}" "broker stopped at the limit"
+    end_case
+}
+
 t_help_and_args
 t_static
 t_prepare_normal
@@ -2409,6 +2985,8 @@ t_login_interrupt_cli_alive
 t_stop_order_cli_broker
 t_stop_broker_respawn
 t_stop_cli_ignores_term
+t_nondumpable_unit
+t_nondumpable_activate
 
 echo
 echo "passed: ${PASSED}, failed: ${FAILED}"

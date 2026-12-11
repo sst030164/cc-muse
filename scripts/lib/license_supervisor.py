@@ -20,6 +20,9 @@ M0 検証プログラム（scripts/tests/m0_isolation_check.py）とは独立し
   - シグナルは pidfd_send_signal でだけ送る（pidfd を使えない場合は送らない。os.kill 等へのフォールバックなし）
   - 送るシグナルは SIGTERM（と、監視プロセスへの依頼の通知の SIGUSR1）だけ。SIGKILL は送らない
   - 送信の直前に、pidfd を取得した後で starttime・uid・exe・boot_id を再確認する
+  - exe を読めない（dumpable でない）子孫は、所有関係（自身の子孫であること）・同一性・pidfd を確認できた場合だけ、
+    監視プロセスが記録時から保持している pidfd で停止する（設計書 8.9）。監視プロセスの消失後は停止しない。
+    名前・引数・SID・PGID の一致だけでは停止しない
   - 開始前から存在したプロセス、他のセッションのプロセスにはシグナルを送らない
   - キーリングのパスワードは os.urandom から生成してメモリ上にだけ置き、gnome-keyring-daemon の標準入力で渡す。
     引数・環境変数・ログ・状態ファイルに書かない
@@ -345,31 +348,89 @@ def read_uid(pid):
     raise Unreadable("status: no Uid")
 
 
-def read_exe(pid):
-    """実行ファイルの実体パス。取得できなければ None（識別情報が揃わない）。"""
+def read_exe_state(pid):
+    """実行ファイルの実体パスと取得状態 (exe, state)。
+
+    state: ok / unreadable（EACCES・EPERM。dumpable でないプロセスを CAP_SYS_PTRACE なしで読んだ場合など）/
+           gone（存在しない・ゾンビ）/ invalid（形式が想定外）/ error（その他の失敗・テスト用の読み取り不能）。
+    exe を読めないことは、プロセスの同一性（PID・starttime・uid・boot_id）や所有関係を否定しない。
+    ただし exe による識別ができないため、監視プロセスの消失後に追跡記録だけで停止する根拠にはしない（8.9）。"""
     if pid in Opts.unreadable_pids:
-        return None
+        return None, "error"
     try:
         exe = os.readlink("/proc/%d/exe" % pid)
-    except OSError:
-        return None
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EPERM):
+            return None, "unreadable"
+        if e.errno in (errno.ENOENT, errno.ESRCH):
+            return None, "gone"
+        return None, "error"
     if not exe.startswith("/") or "\t" in exe or "\n" in exe:
-        return None
-    return exe
+        return None, "invalid"
+    return exe, "ok"
+
+
+def read_exe(pid):
+    """実行ファイルの実体パス。取得できなければ None（識別情報が揃わない）。"""
+    return read_exe_state(pid)[0]
 
 
 def identity(pid, boot_id):
-    """識別情報。存在しない（またはゾンビ）なら None、読めなければ Unreadable を送出する。"""
+    """識別情報。存在しない（またはゾンビ）なら None、読めなければ Unreadable を送出する。
+
+    中核の項目（PID・starttime・uid・boot_id・ppid・sid・pgid）は exe と独立に取得する。exe は exe_state とともに返し、
+    exe を読めないことでは Unreadable を送出しない（判断は呼び出し側が exe_state で行う）。"""
     st = read_stat(pid)
     if st is None:
         return None
     uids = read_uid(pid)
     if uids is None:
         return None
+    exe, exe_state = read_exe_state(pid)
     return {"pid": pid, "starttime": st["starttime"], "boot_id": boot_id,
-            "uid": uids[0], "euid": uids[1], "exe": read_exe(pid),
+            "uid": uids[0], "euid": uids[1], "exe": exe, "exe_state": exe_state,
             "ppid": st["ppid"], "sid": st["sid"], "pgid": st["pgid"],
             "comm": st["comm"], "state": st["state"]}
+
+
+OWNER_CHAIN_MAX = 64
+
+
+def owner_of(pid, st, sup_pid, sup_start, spawned=()):
+    """所有関係の確認（読み取りのみ）。(owner, reason)。owner: child / adopted / descendant / None（確認できない）。
+
+    st は対象の /proc/PID/stat（pidfd の取得後に読んだもの）。次をすべて満たす場合だけ所有を認める:
+      - 対象の starttime が監視プロセスの starttime 以上（監視プロセスの開始後に作成された）
+      - 親（ppid）が監視プロセス自身: child（監視プロセスが起動した直接の子。spawned に PID がある）または
+        adopted（subreaper として引き取った子。subreaper へ付け替えられるのは自身の子孫だけ）
+      - それ以外: 親をたどって監視プロセスに到達する。途中の各祖先は、starttime が監視プロセス以上、かつ
+        その子（一つ前にたどったプロセス）の starttime 以下（子より後に作られたプロセスが親であることはない。
+        PID の再利用で別のプロセスに置き換わった祖先をここで除外する）。たどる深さは OWNER_CHAIN_MAX まで
+    祖先の読み取りは一度ずつで原子的ではないため、呼び出し側は、この確認の後に対象の pidfd が終了していないこと
+    （= 読んだ stat が pidfd のプロセスのものであること）を確認する。"""
+    child_start = st["starttime"]
+    if child_start < sup_start:
+        return None, "starts before supervisor"
+    if st["ppid"] == sup_pid:
+        return ("child" if pid in spawned else "adopted"), "ok"
+    cur_pid, cur_start = st["ppid"], child_start
+    for _ in range(OWNER_CHAIN_MAX):
+        if cur_pid <= 1:
+            return None, "parent chain does not reach supervisor"
+        try:
+            a = read_stat(cur_pid)
+        except Unreadable:
+            return None, "ancestor stat unreadable"
+        if a is None or a["state"] in ("Z", "X"):
+            return None, "ancestor gone"
+        if a["starttime"] > cur_start:
+            return None, "ancestor newer than child (pid reuse)"
+        if a["starttime"] < sup_start:
+            return None, "ancestor starts before supervisor"
+        if a["ppid"] == sup_pid:
+            return "descendant", "ok"
+        cur_pid, cur_start = a["ppid"], a["starttime"]
+    return None, "parent chain too deep"
 
 
 def all_pids():
@@ -742,8 +803,8 @@ def close_fd(fd):
             pass
 
 
-def verify_against(rec, now, current_boot_id):
-    """記録と現在の識別情報を比べる。一致すれば None、そうでなければ理由。"""
+def verify_core(rec, now, current_boot_id):
+    """exe 以外の同一性（PID の存在・starttime・boot_id・uid）を比べる。一致すれば None、そうでなければ理由。"""
     if now is None:
         return "gone"
     if now["starttime"] != rec["starttime"]:
@@ -752,6 +813,14 @@ def verify_against(rec, now, current_boot_id):
         return "boot_id mismatch"
     if now["uid"] != rec["uid"]:
         return "uid mismatch"
+    return None
+
+
+def verify_against(rec, now, current_boot_id):
+    """記録と現在の識別情報を比べる（exe を含む）。一致すれば None、そうでなければ理由。"""
+    why = verify_core(rec, now, current_boot_id)
+    if why is not None:
+        return why
     if not rec.get("exe") or now["exe"] is None:
         return "exe unavailable"
     if now["exe"] != rec["exe"]:
@@ -760,45 +829,105 @@ def verify_against(rec, now, current_boot_id):
 
 
 def open_verified(rec, boot_id_file):
-    """pidfd を取得し、取得後に識別情報を再確認する（8.5 の 2〜3）。
+    """pidfd を取得し、取得後に識別情報（exe を含む）を再確認する（8.5 の 2〜3）。
 
     戻り値 (fd, status, reason)。status: ok / gone / unidentified / error。
       gone: 存在しない・ゾンビ・starttime が異なる（記録したプロセスは終了している）
       unidentified: 識別情報が読めない・uid や exe が一致しない（シグナルを送らない）
-      error: pidfd を使えない（シグナルを送らない）"""
+      error: pidfd を使えない（シグナルを送らない）
+    exe を読めないプロセスは unidentified になる（監視プロセスの消失後の stop-tracked はこれだけを使う）。"""
+    fd, status, reason, _now = open_checked(rec, boot_id_file, exe_unreadable=False)
+    return fd, status, reason
+
+
+def open_checked(rec, boot_id_file, exe_unreadable=False):
+    """pidfd を取得し、取得後に識別情報を再確認する。(fd, status, reason, now)。
+
+    exe_unreadable=False: exe を含めて記録と一致することを確認する（open_verified）。
+    exe_unreadable=True: 記録時に exe を読めなかった（EACCES・EPERM）プロセス用。PID・starttime・uid・boot_id が
+      記録と一致し、かつ取得後も exe が同じ理由で読めないことを確認する（読めるようになっていれば、exec の途中
+      として "exe state changed" を返し、呼び出し側が読み直す）。所有関係の確認は呼び出し側（監視プロセス）が行う。"""
     pid = rec["pid"]
     try:
         fd = pidfd_open(pid)
     except ProcessLookupError:
-        return None, "gone", "no such process"
+        return None, "gone", "no such process", None
     except OSError as e:
         if e.errno == errno.ESRCH:
-            return None, "gone", "no such process"
+            return None, "gone", "no such process", None
         if e.errno == errno.EPERM:
-            return None, "unidentified", "pidfd_open: EPERM"
-        return None, "error", "pidfd_open: %s" % errname(e)
+            return None, "unidentified", "pidfd_open: EPERM", None
+        return None, "error", "pidfd_open: %s" % errname(e), None
     try:
         cur_boot = read_boot_id(boot_id_file)
         now = identity(pid, cur_boot)
     except (Unreadable, OSError, ValueError) as e:
         close_fd(fd)
-        return None, "unidentified", "identity unreadable (%s)" % (e if isinstance(e, Unreadable) else errname(e))
+        return None, "unidentified", "identity unreadable (%s)" % (e if isinstance(e, Unreadable) else errname(e)), None
     if now is not None and now["state"] in ("Z", "X"):
         close_fd(fd)
-        return None, "gone", "zombie"
-    why = verify_against(rec, now, cur_boot)
+        return None, "gone", "zombie", None
+    if exe_unreadable:
+        why = verify_core(rec, now, cur_boot)
+        if why is None and now["exe_state"] != "unreadable":
+            why = "exe state changed" if now["exe_state"] == "ok" else "exe %s" % now["exe_state"]
+    else:
+        why = verify_against(rec, now, cur_boot)
     if why in ("gone", "reused"):
         close_fd(fd)
-        return None, "gone", why
+        return None, "gone", why, None
     if why is not None:
         close_fd(fd)
-        return None, "unidentified", why
-    return fd, "ok", "ok"
+        return None, "unidentified", why, None
+    return fd, "ok", "ok", now
 
 
 # ---------------------------------------------------------------------------
 # 追跡記録（supervisor/tracked）
 # ---------------------------------------------------------------------------
+
+# 追跡記録の分類（8.9）。それぞれ独立に記録する
+OWNER_VALUES = ("child", "adopted", "descendant", "unconfirmed")
+IDENT_VALUES = ("ok", "partial", "unreadable")
+EXE_STATE_VALUES = ("ok", "unreadable", "gone", "invalid", "error", "unknown")
+PIDFD_VALUES = ("held", "released", "none")
+STOP_VALUES = ("supervisor_and_tracked", "supervisor_only", "none")
+CLASS_KEYS = ("owner", "ident", "exe_state", "pidfd", "stop")
+OWNED = ("child", "adopted", "descendant")
+
+
+def entry_class(e):
+    """記録の分類（所有・同一性・exe・pidfd・停止の許可）を返す（監視プロセスのメモリ上の記録から求める）。
+
+    停止の許可:
+      supervisor_and_tracked  監視プロセスが停止できる。監視プロセスの消失後も、追跡記録の exe・starttime・uid・
+                              boot_id の再確認で stop-tracked が停止できる（terminable=yes）
+      supervisor_only         exe を読めない。監視プロセスだけが、記録時から保持している pidfd で、停止の直前に
+                              同一性と所有関係を再確認して停止できる。監視プロセスの消失後は停止しない
+      none                    停止しない（所有・同一性・pidfd のいずれかを確認できない）"""
+    identified = e.get("identified", True)
+    owner = e.get("owner") or "unconfirmed"
+    if identified:
+        ident = "ok"
+    elif e.get("starttime", -1) >= 0 and e.get("uid", -1) >= 0:
+        ident = "partial"
+    else:
+        ident = "unreadable"
+    exe_state = e.get("exe_state") or ("ok" if e.get("exe") else "unknown")
+    if e.get("pidfd") is not None:
+        pidfd = "held"
+    elif e.get("pidfd_obtained"):
+        pidfd = "released"
+    else:
+        pidfd = "none"
+    stop = "none"
+    if identified and owner in OWNED and e.get("pidfd_obtained"):
+        if exe_state == "ok" and e.get("exe"):
+            stop = "supervisor_and_tracked"
+        elif exe_state == "unreadable":
+            stop = "supervisor_only"
+    return {"owner": owner, "ident": ident, "exe_state": exe_state, "pidfd": pidfd, "stop": stop}
+
 
 def tracked_pairs(session_id, boot_id, sup, entries):
     pairs = [("session_id", session_id), ("boot_id", boot_id),
@@ -806,11 +935,15 @@ def tracked_pairs(session_id, boot_id, sup, entries):
              ("updated_at", iso_time()), ("count", len(entries))]
     for i, e in enumerate(entries, 1):
         p = "proc.%d." % i
+        c = entry_class(e)
         pairs += [(p + "pid", e["pid"]), (p + "role", e["role"]), (p + "starttime", e["starttime"]),
                   (p + "boot_id", e["boot_id"]), (p + "uid", e["uid"]), (p + "exe", e.get("exe") or ""),
                   (p + "ppid", e["ppid"]), (p + "sid", e["sid"]), (p + "pgid", e["pgid"]),
                   (p + "identified", "yes" if e.get("identified", True) else "no"),
-                  (p + "terminable", "yes" if (e.get("exe") and e.get("identified", True)) else "no"),
+                  # 監視プロセスの消失後に stop-tracked が停止してよいか。exe を読めないプロセスは常に no
+                  (p + "terminable", "yes" if c["stop"] == "supervisor_and_tracked" else "no"),
+                  (p + "owner", c["owner"]), (p + "ident", c["ident"]), (p + "exe_state", c["exe_state"]),
+                  (p + "pidfd", c["pidfd"]), (p + "stop", c["stop"]),
                   (p + "note", e.get("note", "")),
                   (p + "recorded_at", e["recorded_at"]), (p + "state", e["state"]),
                   (p + "result", e.get("result", ""))]
@@ -859,6 +992,22 @@ def load_tracked(path, session_id, boot_id):
             raise InvalidFile("entry %d state" % i)
         if not e["identified"]:
             e["terminable"] = False
+        # 分類（owner・ident・exe_state・pidfd・stop）。旧形式の記録（分類のキーがない）は legacy として読み、
+        # 停止の判断は従来どおり terminable だけで行う（記録にない許可を後から与えない）
+        present = [k for k in CLASS_KEYS if (p + k) in d]
+        if present and len(present) != len(CLASS_KEYS):
+            raise InvalidFile("entry %d classification incomplete" % i)
+        if present:
+            for k, allowed in (("owner", OWNER_VALUES), ("ident", IDENT_VALUES), ("exe_state", EXE_STATE_VALUES),
+                               ("pidfd", PIDFD_VALUES), ("stop", STOP_VALUES)):
+                if d[p + k] not in allowed:
+                    raise InvalidFile("entry %d %s" % (i, k))
+                e[k] = d[p + k]
+            if e["stop"] != "supervisor_and_tracked" or e["exe_state"] != "ok" or e["owner"] not in OWNED:
+                e["terminable"] = False
+        else:
+            for k in CLASS_KEYS:
+                e[k] = "legacy"
         out.append(e)
     return d, out
 
@@ -1206,6 +1355,7 @@ class Supervisor:
         self.tracked = {}          # 記録番号 -> entry（ident と pidfd、state）。PID が再利用されても別の記録にする
         self.order = []            # 記録番号（記録順）
         self.cur = {}              # pid -> その PID の最新の記録番号
+        self.spawned = set()       # 監視プロセスが起動した直接の子（Unity CLI）の PID（回収するまで）
         self.next_key = 1
         self.unity_cli = getattr(a, "unity_cli", "") or ""
         self.job = None            # 実行中・直近の Unity CLI ジョブ（CliJob）
@@ -1315,6 +1465,7 @@ class Supervisor:
                 break
             if pid == 0:
                 break
+            self.spawned.discard(pid)
             k = self.cur.get(pid)
             e = self.tracked.get(k) if k is not None else None
             if e is not None and e["state"] == "running":
@@ -1404,8 +1555,21 @@ class Supervisor:
             changed = self.record_pid(pid) or changed
         return changed
 
-    def record_pid(self, pid):
-        """子孫 1 つを記録する。記録した場合 True。"""
+    def record_pid(self, pid, spawned=False):
+        """子孫 1 つを記録する。記録した場合 True。
+
+        記録の手順（8.9）:
+          1. 識別情報（PID・starttime・uid・boot_id・ppid・sid・pgid）を読む。exe は独立に読み、状態を exe_state とする
+          2. 監視プロセスの開始前に作られたもの・exe の状態が ok/unreadable 以外のものは、追跡不能として記録する
+             （シグナルを送らない）。exe を読めない（EACCES・EPERM）ものは、さらに uid・euid が監視プロセスと同じ
+             ことを必須とする
+          3. pidfd を取得し、取得後に識別情報を読み直して 1 と一致することを確認する（exe を読めたものは exe も一致）
+          4. 取得後に読んだ親子関係で所有関係を確認する（owner_of: 直接の子・subreaper として引き取った子・
+             監視プロセスまで親をたどれる子孫）
+          5. 最後に pidfd が終了していないことを確認する（3〜4 で読んだ /proc が pidfd のプロセスのものであること）
+          3〜5 のいずれかを確認できなければ、PID・starttime の変化がない範囲で短い間隔で数回やり直し、それでも
+          確認できなければ追跡不能として記録する。exe を読めないことは、停止の許可を緩める理由にしない:
+          exe を読めないプロセスの停止は、監視プロセスが記録時から保持している pidfd でだけ行う（supervisor_only）。"""
         comm = read_comm(pid)
         ident, why = None, None
         try:
@@ -1418,67 +1582,116 @@ class Supervisor:
             return False  # 既に存在しない
         if ident is not None and ident["state"] in ("Z", "X"):
             return False  # 終了済み（回収は reap）
-        fd = None
+        fd, owner = None, None
         if ident is not None and why is None:
             if ident["starttime"] < self.my_start:
                 why = "starts before supervisor"
-            elif not ident["exe"]:
-                why = "exe unreadable"
+            elif ident["exe_state"] not in ("ok", "unreadable"):
+                why = "exe %s" % ident["exe_state"]
+            elif ident["exe_state"] == "unreadable" and (ident["uid"], ident["euid"]) != (os.getuid(), os.geteuid()):
+                why = "exe unreadable and uid/euid differ from supervisor"
             else:
-                if comm is not None and comm in Opts.pidfd_fail_comms:
-                    fd, status, reason = None, "error", "test: pidfd_open error"
-                else:
-                    fd, status, reason = open_verified(ident, self.boot_id_file)
-                    # 識別情報の読み取りと pidfd の取得の間に exec した（実行ファイルが変わった）場合は、同じプロセス
-                    # （PID・starttime が同じ）の識別情報を読み直して取り直す。読み直しても一致しなければ追跡不能とする
-                    for _retry in range(5):
-                        if fd is not None or reason != "exe mismatch":
-                            break
-                        time.sleep(0.02)
-                        try:
-                            again = identity(pid, self.boot_id)
-                        except Unreadable:
-                            break
-                        if again is None or again["starttime"] != ident["starttime"] or not again["exe"]:
-                            break
-                        ident = again
-                        fd, status, reason = open_verified(ident, self.boot_id_file)
+                fd, status, why2, ident, owner = self.open_owned(pid, comm, ident, spawned)
                 if status == "gone":
                     return False
                 if fd is None:
-                    why = "pidfd not obtained (%s)" % reason
+                    why = why2
         if why is not None:
             entry = self.partial_identity(pid, ident)
             if entry is None:
                 return False
             entry.update({"role": "untrackable", "identified": False, "note": why, "state": "running",
-                          "recorded_at": iso_time(), "pidfd": None})
+                          "recorded_at": iso_time(), "pidfd": None, "owner": "unconfirmed"})
             self.add_entry(entry)
-            self.log("UNTRACKABLE descendant pid=%d starttime=%s comm=%s: %s (recorded; no signal will be sent)" % (
-                pid, entry["starttime"], clean_value(comm or "?"), why))
+            self.log("UNTRACKABLE descendant pid=%d starttime=%s comm=%s exe=%s: %s (recorded; no signal will be sent)" % (
+                pid, entry["starttime"], clean_value(comm or "?"), entry.get("exe_state", "unknown"), why))
             return True
         ident.update({"role": self.role_for(ident["exe"], pid), "identified": True, "note": "", "state": "running",
-                      "recorded_at": iso_time(), "pidfd": fd})
+                      "recorded_at": iso_time(), "pidfd": fd, "pidfd_obtained": True, "owner": owner})
+        if ident["exe_state"] == "unreadable":
+            ident["note"] = "exe unreadable; ownership, identity and pidfd verified (stop by supervisor only)"
         self.add_entry(ident)
-        self.log("tracked pid=%d role=%s exe=%s ppid=%d sid=%d pgid=%d starttime=%d pidfd=yes" % (
-            pid, ident["role"], ident["exe"], ident["ppid"], ident["sid"], ident["pgid"], ident["starttime"]))
+        if ident["exe_state"] == "unreadable":
+            self.log("tracked pid=%d role=%s exe=unreadable owner=%s ppid=%d sid=%d pgid=%d starttime=%d uid=%d pidfd=held "
+                     "stop=supervisor_only (exe unreadable; ownership, identity and pidfd verified)" % (
+                         pid, ident["role"], owner, ident["ppid"], ident["sid"], ident["pgid"], ident["starttime"],
+                         ident["uid"]))
+        else:
+            self.log("tracked pid=%d role=%s exe=%s owner=%s ppid=%d sid=%d pgid=%d starttime=%d pidfd=held" % (
+                pid, ident["role"], ident["exe"], owner, ident["ppid"], ident["sid"], ident["pgid"], ident["starttime"]))
         return True
+
+    def open_owned(self, pid, comm, ident, spawned):
+        """pidfd を取得し、同一性と所有関係を確認する。(fd, status, why, ident, owner)。
+
+        status: ok / gone / failed。失敗した場合 fd は None で、why に理由を返す。"""
+        why = "pidfd not obtained"
+        for _attempt in range(6):
+            if comm is not None and comm in Opts.pidfd_fail_comms:
+                return None, "failed", "pidfd not obtained (test: pidfd_open error)", ident, None
+            unreadable = ident["exe_state"] == "unreadable"
+            fd, status, reason, now = open_checked(ident, self.boot_id_file, exe_unreadable=unreadable)
+            if status == "gone":
+                return None, "gone", reason, ident, None
+            retry = False
+            if fd is None:
+                why = "pidfd not obtained (%s)" % reason
+                # 識別情報の読み取りと pidfd の取得の間に exec した（実行ファイル・読み取り可否が変わった）
+                retry = reason in ("exe mismatch", "exe state changed", "exe unavailable")
+            else:
+                if (now["uid"], now["euid"]) != (ident["uid"], ident["euid"]):
+                    owner, oreason = None, "uid/euid changed"
+                else:
+                    owner, oreason = owner_of(pid, now, self.me, self.my_start, self.spawned if spawned else ())
+                alive = not pidfd_exited(fd, 0)
+                if owner is not None and alive:
+                    if unreadable or now["exe"] == ident["exe"]:
+                        return fd, "ok", "ok", ident, owner
+                    oreason = "exe changed"
+                close_fd(fd)
+                if not alive:
+                    return None, "gone", "exited during verification", ident, None
+                why = "ownership not confirmed (%s)" % oreason
+                # 親の終了・付け替えの途中（祖先の読み取りの間に変化した）などはやり直す
+                retry = oreason in ("ancestor gone", "ancestor newer than child (pid reuse)", "exe changed")
+            if not retry:
+                break
+            time.sleep(0.02)
+            try:
+                again = identity(pid, self.boot_id)
+            except Unreadable:
+                break
+            if again is None or again["state"] in ("Z", "X"):
+                return None, "gone", "exited", ident, None
+            if again["starttime"] != ident["starttime"] or again["exe_state"] not in ("ok", "unreadable"):
+                break
+            if again["exe_state"] == "unreadable" and (again["uid"], again["euid"]) != (os.getuid(), os.geteuid()):
+                break
+            ident = again
+        return None, "failed", why, ident, None
 
     def refresh_exec(self):
         """記録後に exec したプロセス（ラッパーから実体への exec など）の実行ファイル・役割を更新する。
 
-        保持している pidfd が終了を示さず、starttime が記録と一致する場合だけ更新する（同じプロセスであることが確定している）。"""
+        保持している pidfd が終了を示さず、starttime が記録と一致する場合だけ更新する（同じプロセスであることが確定している）。
+        記録後に exe を読めなくなった（dumpable でなくなった）場合は exe_state を unreadable にする（停止の許可は
+        supervisor_only になり、監視プロセスの消失後の stop-tracked では停止しない）。最後に読めた exe は記録に残す。"""
         changed = False
         for k in self.order:
             e = self.tracked[k]
             fd = e.get("pidfd")
             if e["state"] != "running" or fd is None or not e.get("identified", True):
                 continue
-            try:
-                exe = read_exe(e["pid"])
-            except Unreadable:
+            exe, xs = read_exe_state(e["pid"])
+            if xs not in ("ok", "unreadable"):
                 continue
-            if not exe or exe == e.get("exe"):
+            if xs == "ok" and exe == e.get("exe") and e.get("exe_state", "ok") == "ok":
+                continue
+            if xs == "unreadable" and e.get("exe_state") == "unreadable":
+                if e["role"] == "other" and read_cmdline_has(e["pid"], BROKER_FLAG):
+                    e["role"] = "broker"
+                    self.log("tracked pid=%d (exe unreadable) role=broker" % e["pid"])
+                    changed = True
                 continue
             try:
                 st = read_stat(e["pid"])
@@ -1487,7 +1700,19 @@ class Supervisor:
             if st is None or st["starttime"] != e["starttime"] or pidfd_exited(fd, 0):
                 continue
             old_role = e["role"]
+            if xs == "unreadable":
+                e["exe_state"] = "unreadable"
+                e["note"] = "exe became unreadable after recording; pidfd held (stop by supervisor only)"
+                if old_role == "other" and read_cmdline_has(e["pid"], BROKER_FLAG):
+                    e["role"] = "broker"
+                self.log("tracked pid=%d exe became unreadable (last known exe=%s) role=%s pidfd=held stop=supervisor_only" % (
+                    e["pid"], e.get("exe") or "-", e["role"]))
+                changed = True
+                continue
             e["exe"] = exe
+            e["exe_state"] = "ok"
+            if e.get("note", "").startswith("exe "):
+                e["note"] = ""
             if old_role == "other" and read_cmdline_has(e["pid"], BROKER_FLAG):
                 e["role"] = "broker"
             self.log("tracked pid=%d exec: exe=%s role=%s" % (e["pid"], exe, e["role"]))
@@ -1515,7 +1740,7 @@ class Supervisor:
         except Unreadable:
             pass
         return {"pid": pid, "starttime": st["starttime"] if st else -1, "boot_id": self.boot_id,
-                "uid": uid, "euid": uid, "exe": None,
+                "uid": uid, "euid": uid, "exe": None, "exe_state": "unknown",
                 "ppid": st["ppid"] if st else -1, "sid": st["sid"] if st else -1, "pgid": st["pgid"] if st else -1,
                 "comm": st["comm"] if st else "", "state": st["state"] if st else "?"}
 
@@ -1839,11 +2064,19 @@ class Supervisor:
         return complete
 
     def term_one(self, key):
-        """識別情報を再確認してから、保持している pidfd で SIGTERM を送る。"""
+        """識別情報を再確認してから、保持している pidfd で SIGTERM を送る。
+
+        exe を読めたプロセス: 記録時から保持している pidfd で、starttime・uid・boot_id・exe が記録と一致することを
+          確認する（従来どおり）。
+        exe を読めないプロセス（記録時、または記録後に読めなくなった）: 停止の許可が supervisor_only の記録だけを
+          対象とし、記録時から保持している同じ pidfd で、starttime・uid・boot_id が記録と一致し、所有関係（自身の子孫）
+          を改めて確認できた場合だけ送る。確認の後に pidfd が終了していないことを確かめ、読んだ /proc が pidfd の
+          プロセスのものであることを保証する。名前・引数・SID・PGID の一致だけでは送らない。"""
         e = self.tracked[key]
         pid = e["pid"]
         fd = e.get("pidfd")
-        if fd is None or not e.get("exe"):
+        cls = entry_class(e)
+        if fd is None or cls["stop"] == "none":
             e["result"] = "unidentified"
             return "unidentified"
         if pidfd_exited(fd, 0):
@@ -1861,7 +2094,31 @@ class Supervisor:
             self.reap()
             e["result"] = "exited"
             return "gone"
-        why = verify_against(e, now, cur_boot)
+        why = verify_core(e, now, cur_boot)
+        exe_unreadable = False
+        if why is None:
+            if now["exe_state"] == "ok" and e.get("exe") and cls["exe_state"] == "ok":
+                if now["exe"] != e["exe"]:
+                    why = "exe mismatch"
+            elif now["exe_state"] == "unreadable" and (now["uid"], now["euid"]) == (os.getuid(), os.geteuid()):
+                # 記録時、または記録後に exe を読めなくなった。所有関係を改めて確認する
+                exe_unreadable = True
+                owner, oreason = owner_of(pid, now, self.me, self.my_start, self.spawned)
+                if owner is None:
+                    why = "ownership not confirmed (%s)" % oreason
+                elif cls["exe_state"] != "unreadable":
+                    e["exe_state"] = "unreadable"
+            elif now["exe_state"] == "ok" and cls["exe_state"] == "unreadable":
+                # exe を読めなかった記録のプロセスが exec した（同じ pidfd・starttime）。所有関係を改めて確認する
+                owner, oreason = owner_of(pid, now, self.me, self.my_start, self.spawned)
+                if owner is None:
+                    why = "ownership not confirmed (%s)" % oreason
+            else:
+                why = "exe unavailable (%s)" % now["exe_state"]
+        if why is None and pidfd_exited(fd, 0):
+            self.reap()
+            e["result"] = "exited"
+            return "gone"
         if why is not None:
             # 保持している pidfd は記録したプロセスを指す。識別情報が一致しない場合は送らない
             if pidfd_exited(fd, 0):
@@ -1879,7 +2136,11 @@ class Supervisor:
         except OSError as ex:
             e["result"] = "signal failed (%s)" % errname(ex)
             return "unidentified"
-        self.log("SIGTERM -> pid=%d role=%s" % (pid, e["role"]))
+        if exe_unreadable:
+            self.log("SIGTERM -> pid=%d role=%s (exe unreadable; identity and ownership re-verified; held pidfd)" % (
+                pid, e["role"]))
+        else:
+            self.log("SIGTERM -> pid=%d role=%s" % (pid, e["role"]))
         return "signalled"
 
     def wait_exit(self, keys):
@@ -1967,7 +2228,8 @@ class Supervisor:
         job.proc = proc
         job.pid = proc.pid
         # Popen は exec の成功を確認してから戻る。未回収の直接の子のため、PID の再利用はない
-        recorded = self.record_pid(proc.pid)
+        self.spawned.add(proc.pid)
+        recorded = self.record_pid(proc.pid, spawned=True)
         self.context = None
         k = self.cur.get(proc.pid)
         if recorded and k is not None:
@@ -2713,7 +2975,14 @@ def proc_state_readonly(e, boot_id):
         return "unidentified"
     if now is None or now["state"] in ("Z", "X"):
         return "exited"
-    why = verify_against(e, now, boot_id)
+    if e.get("exe_state") == "unreadable":
+        # exe を読めない記録（新形式の記録だけ）: PID・starttime・uid・boot_id で同じプロセスかを判断する。
+        # 状態の報告にだけ使い、停止の許可は与えない（terminable=no）。exe を読めて記録と異なれば unidentified
+        why = verify_core(e, now, boot_id)
+        if why is None and now["exe_state"] == "ok" and e.get("exe") and now["exe"] != e["exe"]:
+            why = "exe mismatch"
+    else:
+        why = verify_against(e, now, boot_id)
     if why in ("gone", "reused"):
         return "exited"
     return "running" if why is None else "unidentified"
@@ -2775,6 +3044,10 @@ def cmd_inspect(a):
             out.append(("tracked", "ok"))
             for e in entries:
                 out.append(("proc", "%d\t%s\t%s" % (e["pid"], e["role"], proc_state_readonly(e, boot_id))))
+                # 分類は別の行で出す（proc 行の形式は変えない）
+                out.append(("procinfo", "%d\t%d\towner=%s\tident=%s\texe=%s\tpidfd=%s\tstop=%s\tterminable=%s" % (
+                    e["pid"], e["starttime"], e["owner"], e["ident"], e["exe_state"], e["pidfd"], e["stop"],
+                    "yes" if e["terminable"] else "no")))
         except FileNotFoundError:
             out.append(("tracked", "absent"))
         except (OSError, InvalidFile) as e:
@@ -2971,6 +3244,11 @@ def cmd_stop_tracked(a):
                 continue
             if st == "untrackable":
                 results[i] = "untrackable_running"   # シグナルは送らない
+                continue
+            if st == "running" and e["stop"] == "supervisor_only":
+                # exe を読めないプロセスは、監視プロセスが保持していた pidfd でだけ停止できる。監視プロセスの消失後は
+                # 停止しない（exe による識別ができず、所有関係を記録時と同じ強さで確認できないため）
+                results[i] = "exe_unreadable_no_signal"
                 continue
             if st == "unidentified" or not e["terminable"]:
                 results[i] = "unidentified"

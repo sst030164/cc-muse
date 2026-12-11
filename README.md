@@ -1050,7 +1050,7 @@ scripts/restore_unity_license.sh run
 | --- | --- |
 | `prepare` | 前提確認（root、ロック `/home/hatch/workspace/state/cc-muse/.restore.lock`、`run_pipeline.sh` のロック、Blender・Unity Editor の実行中の確認）→ 既存の復旧セッションの確認 → 開始前の記録（既存のキーリングディレクトリの一覧・既存セッションバスの `org.freedesktop.secrets` の所有者・関連プロセス）→ パッケージ確認（`gnome-keyring`・`libsecret-1-0`・`libsecret-tools`。不足時のみ apt）→ 隔離ディレクトリ `/tmp/cc-muse-license.XXXXXXXX`（0700）の作成 → セッション監視プロセスの起動 → 監視プロセスによる専用 D-Bus・一時キーリングの起動 → 隔離の検証（I1〜I9。I9 は追跡不能な子孫が残っていないこと）→ 状態 `prepared` |
 | `status` | 復旧セッションの有無、セッション ID、状態、監視プロセスの生存と識別情報の一致、heartbeat、D-Bus・キーリングなど追跡プロセスの状態、隔離ディレクトリの状態、後片付けの要否を表示する。**読み取りのみ**（ロック・ログ・状態ファイルを作成・変更しない）。秘密情報は表示しない |
-| `cleanup` | 監視プロセスに停止を依頼し（識別情報を再確認して pidfd で SIGUSR1。応答がなければ SIGTERM）、監視プロセスが起動時から追跡したプロセスだけを SIGTERM で停止させる（順序: 実行中の Unity CLI → 認証ブローカー → その他の追跡プロセス → キーリング → D-Bus。SIGKILL は送らない）。監視プロセスが消失している場合は、追跡記録に基づき識別情報を再確認してスクリプト側で SIGTERM を送る。終了と回収を確認できたら隔離ディレクトリだけを削除する。追跡外の認証ブローカーは報告だけ行う。既存のライセンスファイルは削除せず、ログアウト・返却もしない。`activated` からは `cleaned`、それより前からは `aborted`、未完了は `cleanup_pending`（88）。再実行しても安全 |
+| `cleanup` | 監視プロセスに停止を依頼し（識別情報を再確認して pidfd で SIGUSR1。応答がなければ SIGTERM）、監視プロセスが起動時から追跡したプロセスだけを SIGTERM で停止させる（順序: 実行中の Unity CLI → 認証ブローカー → その他の追跡プロセス → キーリング → D-Bus。SIGKILL は送らない）。監視プロセスが消失している場合は、追跡記録に基づき識別情報を再確認してスクリプト側で SIGTERM を送る（exe を読めないプロセスには送らない。下記「exe を読めない子孫の追跡と停止」）。終了と回収を確認できたら隔離ディレクトリだけを削除する。追跡外の認証ブローカーは報告だけ行う。既存のライセンスファイルは削除せず、ログアウト・返却もしない。`activated` からは `cleaned`、それより前からは `aborted`、未完了は `cleanup_pending`（88）。再実行しても安全 |
 | `login --user-ready [--detach]` | 状態 `prepared`、試行回数 3 回未満、監視プロセスの生存・識別情報・heartbeat、隔離の再確認（I1〜I3・I5〜I7）を確認し、監視プロセスに `unity-cli auth login` の起動を依頼する（専用の `DBUS_SESSION_BUS_ADDRESS` だけを渡す。`HOME` は変えない）。依頼の前に状態を `login_started` にし（試行の完了を確認するまで追加の login を受け付けない）、URL（最大 30 秒）を**端末にだけ**表示する（期限 = URL 発行 + 330 秒）。URL が出ない場合は CLI の停止を依頼し、終了を確認できた場合だけ `prepared`（84）、確認できなければ結果不明（89、`login_started` のまま）。`--detach` はここで 0 で終了し、なしの場合は続けて `login-wait` と同じ判定を行う。`--user-ready` がなければ 84 |
 | `login-wait` | 監視プロセスが原子的に書く結果ファイル（`supervisor/login-result`）を、セッション ID・boot_id・試行番号・依頼 ID・監視プロセスの PID と starttime・所有者・0600 を確認してから読み、成功なら `logged_in`、失敗・タイムアウト・中止は Unity CLI の終了（`cli_exited=yes`）を確認できた場合だけ `prepared`（84）、結果不明は 89（監視プロセスの消失は `cleanup_pending`）。Unity CLI に対して `wait` しない。Ctrl+C で待機だけを中止でき、CLI と監視プロセスは動き続ける。結果確定後の再実行は同じ判定を返す |
 | `activate` | 状態 `logged_in` と監視プロセス・隔離を再確認し、監視プロセスに `license activate --personal --accept-eula`（120 秒）と `license status`（60 秒）を依頼する。`Unity Personal` と `Assigned` を確認できれば `activated`。activate の失敗（有効化上限の可能性を含む）は 85、status の不一致・判定不能は 86。成否が不明な場合（タイムアウト・中断）は、次の `activate` で `license activate` を再実行せず先に `license status` を確認する。自動での再試行・返却はしない |
@@ -1084,7 +1084,7 @@ scripts/restore_unity_license.sh run
 | 85 | `license activate` の失敗・タイムアウト（有効化上限の可能性を含む。Unity ID のアカウントページで不要な有効化を解除してから再実行する可能性を案内する） |
 | 86 | `license status` が Unity Personal / Assigned でない、または判定できない |
 | 87 | コールド状態の Unity Editor 起動でライセンス無効（198） |
-| 88 | 後片付けの未完了（識別できない・SIGTERM で終了しないプロセス、終了を確認できない追跡不能なプロセス、追跡記録の欠落・破損・不一致、追跡記録と停止結果の不整合、隔離ディレクトリを参照するプロセス、参照していないことを確認できない読み取り不能なプロセス。下記「後片付けの判定」を参照）。隔離ディレクトリを残し、状態を `cleanup_pending` とする。確認後に `cleanup` を再実行する（追跡不能なプロセスは終了を確認できれば再実行で完了する。監視プロセスの起動後に追跡記録が失われた場合は、自動では完了しないため、残っているプロセスと隔離ディレクトリを手動で確認する） |
+| 88 | 後片付けの未完了（識別できない・SIGTERM で終了しないプロセス、監視プロセスの消失後に残った exe を読めないプロセス、終了を確認できない追跡不能なプロセス、追跡記録の欠落・破損・不一致、追跡記録と停止結果の不整合、隔離ディレクトリを参照するプロセス、参照していないことを確認できない読み取り不能なプロセス。下記「後片付けの判定」を参照）。隔離ディレクトリを残し、状態を `cleanup_pending` とする。確認後に `cleanup` を再実行する（追跡不能なプロセスは終了を確認できれば再実行で完了する。監視プロセスの起動後に追跡記録が失われた場合は、自動では完了しないため、残っているプロセスと隔離ディレクトリを手動で確認する） |
 | 89 | ログインの結果不明（監視プロセスの消失、依頼への応答なし、結果ファイルの欠落・破損・不一致、heartbeat の途絶、SIGTERM の後も Unity CLI が終了しない・停止を依頼した後に終了を確認できない）。監視プロセスの消失は `cleanup_pending`、それ以外は `login_started` のまま保持し、追加の `login` を 80 で拒否する（自動では再試行しない）。`login-wait` の再実行で判定し直すか、`cleanup` を実行する |
 | 90 | コールド状態の Unity Editor 起動でライセンスを判定できない（タイムアウトなど） |
 | 130 / 143 | SIGINT / SIGTERM による中断（prepare の途中なら、起動したものを停止して隔離ディレクトリを削除する。URL 表示前の login と activate は実行中の Unity CLI の停止を監視プロセスに依頼する。login-wait は待機をやめるだけ） |
@@ -1100,19 +1100,67 @@ scripts/tests/test_restore_unity_license.sh
 `/home/hatch/tools` がある環境（Muse）では実行を拒否する。
 Unity CLI（`/home/hatch/bin/unity-cli`）と `unity-run` はテスト用のルートに置くスタブで、実際の Unity アカウント・ライセンスは使わない。
 
-### Muse での実機確認（STEP 9-3b-3、未実施）
+### Muse 実機検証（PR #13、コミット `577b789`）: 認証・有効化は成功、cleanup が 88
 
-次回の VM 交換後（ライセンスが無効な状態）に、上記「ライセンスの復旧（分割モード）」の順に実行し、次を確認する（設計書 14.2 の M4・M6・M8）。
-
-| 確認項目 | 確認方法 |
+| 手順 | 結果 |
 | --- | --- |
-| URL が表示され、ブラウザでサインインできること（U5） | `login --user-ready --detach` の出力。URL はログに残らないこと（`grep -r 'https://' /home/hatch/workspace/logs/cc-muse/restore/<ログ>/` が URL を含まない） |
-| `login-wait` が `logged_in`（0）になること | 終了コードと `status` の「状態」 |
-| `activate` が `activated`（0）になること（U6） | 終了コードと、ログの `Unity CLI:` で始まる行（許可リストの定型文だけ） |
-| 認証ブローカーが追跡され、`cleanup` で停止すること（U2） | `cleanup` の前の `status` の「追跡プロセス」に `broker` があること、`cleanup` が 0 で、後の `ps -eo pid,args \| grep internal-auth-broker` に残らないこと |
-| `verify` が `verified`（0）になること | 終了コード。その後 `scripts/restore_environment.sh --check-only` が 0 |
+| prepare | 0。I1〜I9 すべて PASS |
+| login --user-ready --detach | 0 |
+| login-wait（別の実行セッション） | 0。Unity CLI の認証に成功。認証情報は専用キーリングに保存され、既存のキーリングへの影響なし |
+| activate | 0（7 秒）。`license activate` 0、`license status` 0（Unity Personal・Assigned）。ライセンスファイルが更新された。この間に認証ブローカーが起動した |
+| cleanup | **88**（17 秒）。監視プロセス・D-Bus・キーリングは停止したが、認証ブローカーだけが残り `cleanup_pending` になった。verify は未実行 |
 
-`login` の URL の検出は「`https://` で始まる語」で行っており、実際の出力形式は未確認である。URL が検出されない場合は 84（`login_no_url`）で停止する。
+認証ブローカー: PID 7756（親 7751 = `license activate` の Unity CLI）、uid 0、comm `unity`、コマンドラインに `--internal-auth-broker-serve` を含む。
+監視プロセス（PID 6434）の子孫として検出されたが、`/proc/PID/exe` の読み取りが EACCES で失敗した。このため追跡記録では `role=untrackable`・`identified=no`・`terminable=no`（note `exe unreadable`）とされ、
+pidfd の取得に進まなかった（シグナルを送らない扱い）。cleanup の後の確認では、stat・status・comm・cmdline は読めて、exe・cwd・root・environ は EACCES（errno 13）、
+`os.pidfd_open` と pidfd による生存確認は成功した。ptrace_scope=1、CAP_SYS_PTRACE なし、NoNewPrivs=1、Seccomp=2。
+
+**原因（確認できた事実と推測）**:
+- 事実: Muse で、監視プロセスの子孫（同じ uid 0）の exe・cwd・root・environ が EACCES になり、stat・status・comm・cmdline は読めた。pidfd は取得できた
+- 事実（開発環境で再現。開発環境のカーネルには Yama がない）: 読み手に CAP_SYS_PTRACE がなく、対象が `PR_SET_DUMPABLE=0`（dumpable でない）の場合、祖先（subreaper）からでも exe・cwd・root が EACCES になり、
+  stat・status・cmdline は読め、`pidfd_open` と `pidfd_send_signal`（SIGTERM）は成功する
+- Linux の実装上（ソースの読み取りによる。Muse では未確認）: `/proc` の読み取りは PTRACE_MODE_READ の確認を受け、dumpable でない対象には CAP_SYS_PTRACE が必要。Yama の ptrace_scope=1 は attach だけを制限するため、この判定には関与しない
+- 推測（未確認）: Unity CLI のブローカーが自ら dumpable でなくなる（`prctl(PR_SET_DUMPABLE, 0)` 相当。認証情報を扱うプロセスの保護として一般的）ため。
+  開発環境の再現では environ は読めたが、Muse では environ も EACCES だった点が異なる（カーネルの版・設定の違いの可能性。未確認）
+
+### exe を読めない子孫の追跡と停止（Muse の実測への対応）
+
+所有関係・同一性の確認と、実行ファイル（exe）による識別を分けた。**exe を読めないことは pidfd の取得を妨げないが、停止の条件を緩める理由にもしない。**
+
+| 分類（追跡記録の `proc.N.*`。inspect の `procinfo` 行） | 値 |
+| --- | --- |
+| 所有（`owner`） | `child`（監視プロセスが起動した Unity CLI）・`adopted`（親が監視プロセス。subreaper として引き取った子を含む）・`descendant`（親をたどって監視プロセスに到達）・`unconfirmed` |
+| 同一性（`ident`） | `ok`（PID・starttime・uid・boot_id・ppid・sid・pgid を読めて、pidfd の取得の前後で一致）・`partial`・`unreadable` |
+| exe（`exe_state`） | `ok`・`unreadable`（EACCES・EPERM）・`gone`・`invalid`・`error`・`unknown` |
+| pidfd（`pidfd`） | `held`（監視プロセスが記録時から保持）・`released`（終了・停止の後に閉じた）・`none`（取得できない） |
+| 役割（`role`） | `unity-cli`・`broker`（引数 `--internal-auth-broker-serve`。役割と停止の順序だけに使う）・`other`・`gnome-keyring-daemon`・`dbus-daemon`・`untrackable` |
+| 停止の許可（`stop`） | `supervisor_and_tracked`（exe を読める。監視プロセスの消失後も追跡記録の再確認で停止できる＝`terminable=yes`）・`supervisor_only`（exe を読めない。監視プロセスだけが保持している pidfd で停止できる。`terminable=no`）・`none`（停止しない） |
+
+**exe を読めないプロセスを監視プロセスが停止する条件**（すべて満たす場合だけ。満たさなければ従来どおり追跡不能として記録し、シグナルを送らない）:
+1. 監視プロセスの開始後に作られた（starttime が監視プロセス以上）、uid・euid が監視プロセスと同じ、exe が EACCES・EPERM で読めない（他の失敗は対象外）
+2. pidfd を取得でき、取得後に読み直した PID・starttime・uid・boot_id が取得前と一致する
+3. 取得後に読んだ親子関係で所有を確認できる（直接の子・subreaper として引き取った子・監視プロセスまで親をたどれる子孫。たどる各祖先は監視プロセスの開始後に作られ、子より前に作られていること）
+4. 2〜3 の確認の後も pidfd が終了していない（読んだ `/proc` が pidfd のプロセスのものであることの保証）
+5. 停止の直前に、記録時から保持している**同じ pidfd** で、PID・starttime・uid・boot_id と所有関係を再確認し、その pidfd で SIGTERM を送る（SIGKILL・`os.kill` は使わない）
+
+**監視プロセスが消失した後**（`stop-tracked`）は、exe を読めないプロセスへ自動ではシグナルを送らない（結果 `exe_unreadable_no_signal`、88）。旧形式の追跡記録（分類のキーがないもの）は
+従来どおり `terminable` だけで判断し、後から停止を許可しない。名前・コマンドライン・SID・PGID の一致だけで停止を許可することはない。
+
+**現在 Muse に残っているセッション（旧形式の記録）**: 修正前に作られた記録では、ブローカー（PID 7756）は `untrackable` のままで、修正後の cleanup でも自動では停止しない（遡って許可しない）。
+完了させるには、利用者が `status` でブローカーの PID・開始時刻・コマンドラインを確認し、不要であることを確かめたうえで `kill -TERM 7756` で終了させ、`cleanup` を再実行する（スクリプトは自動で行わない）。
+
+**検証（開発環境、コンテナ）**: `scripts/tests/test_restore_unity_license.sh` 108 ケース（既存 100 + 追加 8）PASS。追加ケースは監視プロセス・Unity CLI を CAP_SYS_PTRACE なし（`setpriv`）で動かし、
+スタブのブローカーが実際に `PR_SET_DUMPABLE=0` にするため、**exe の EACCES は実際のもの**である（模擬ではない）。PID の再利用・親の変化・pidfd の取得失敗・stat の読み取り不能・uid の不一致は
+関数の差し替え・テスト用の指定による**模擬**である。`test_restore_environment.sh` 880 PASS、`test_m0_isolation_check.sh` 26 PASS、`bash -n`・`shellcheck`・`py_compile` 問題なし。
+
+**Muse での再確認（未実施）**: 次回の VM 交換後に分割モードを再実行し、activate 中に起動したブローカーが `status` で `所有=adopted 同一性=ok exe=読み取り不能 pidfd=保持 停止=監視プロセスのみ` と表示され、
+`cleanup` が 0 になること（ログに `SIGTERM -> pid=... role=broker (exe unreadable; identity and ownership re-verified; held pidfd)`）、その後 `verify` が 0 になることを確認する。
+
+**残る制約**:
+- 監視プロセスが消失した後は、exe を読めないプロセスを自動では停止できない（手動での確認と `kill -TERM` が必要）
+- 所有の確認の祖先のたどりは原子的でなく、starttime の比較（クロック tick 単位）と pidfd の生存確認で競合を除いている。同じ tick 内の PID 再利用は理論上区別できない（安全側には、確認できなければ追跡不能になる）
+- exe を読めないプロセスが exec した場合、実行ファイルの変化は検出できない（同じ pidfd・starttime のプロセスとして扱う）
+- Muse で environ まで読めない理由、ブローカーが dumpable でなくなる仕組みは未確認
 
 ### Muse 実機検証（2026-12-10）と後片付けの判定
 
@@ -1244,5 +1292,5 @@ Unity ライセンス運用などは [docs/environment.md](docs/environment.md) 
 | 一括実行パイプライン | `scripts/run_pipeline.sh` を Muse で正常系の一気通貫実行に成功（2026-12-09、351 秒）。認証ブローカー判定の修正版での再実行と異常系は未検証 |
 | Unity テスト用プロジェクト（Muse） | `/home/hatch/workspace/tests/cc-muse/` で FBX 連携・WebGL ビルドを検証済み |
 | 環境確認・ライセンス判定 | `scripts/restore_environment.sh` を実装（STEP 9-3b-1）。Muse 実機で検証済み（2026-12-10、段階 A〜C。ライセンス無効時に終了コード 74 で正しく判定。有効時の判定は未検証） |
-| ライセンス復旧セッションの準備・後片付け | `scripts/restore_unity_license.sh` の `prepare`・`status`・`cleanup` を実装（STEP 9-3b-2）。Muse 実機で検証済み（2026-12-10、`121810e`。隔離・I1〜I9・別の実行セッション間の監視プロセスの継続・SIGTERM による停止・隔離ディレクトリの削除に成功）。Unity CLI による認証・ライセンスの有効化（`login`〜`run`）は未実装 |
+| ライセンス復旧セッションの準備・後片付け | `scripts/restore_unity_license.sh` の `prepare`・`status`・`cleanup` を実装（STEP 9-3b-2）。Muse 実機で検証済み（2026-12-10、`121810e`。隔離・I1〜I9・別の実行セッション間の監視プロセスの継続・SIGTERM による停止・隔離ディレクトリの削除に成功）。Unity CLI による認証・有効化（`login`・`login-wait`・`activate`）は PR #13 で Muse 実機の認証・有効化に成功。cleanup は exe を読めない認証ブローカーで 88 となり、修正済み（Muse で再確認待ち） |
 | Git LFS | 未設定 |
