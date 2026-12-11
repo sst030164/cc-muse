@@ -1318,7 +1318,48 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 - 両方のロックはスクリプトの終了まで保持し、正常終了・失敗・中断（130/143）の終了時に解放される。Blender・Unity・ZIP の子プロセスと `git fetch`・`git pull` には fd 8・9 を引き継がない
 - 案内: 198 では `--check-only` と `--license-mode split` を、環境に関する 60（必要なコマンド・unity-run・Blender がない、実行中のプロセス、状態ファイルを検証できない）では `--check-only` を示す。Git（61）・検証用コピー（62）など、復旧スクリプトで解決しない問題には案内しない
 - プロセス判定の共通化、タイムアウト・メモリ制限の追加は STEP 10-2 では行わない（STEP 10-1 の調査結果を参照）
-- 検証: Claude Code の作業コンテナで、Unity・Blender のスタブによるテスト（`scripts/tests/test_run_pipeline_restore_lock.sh`）のみ。Muse では未検証
+- 検証: Claude Code の作業コンテナで、Unity・Blender のスタブによるテスト（`scripts/tests/test_run_pipeline_restore_lock.sh`、43 ケース）に成功。Muse 実機の検証は 12.2
+
+### 12.2 Muse 実機検証（STEP 10-2、2026-12-11）
+
+検証対象コミット `5d905f6a199921ab386e09d5b6f722adfff4375d`（PR #15）。全段階で合格した。
+
+Muse 実機で検証済み:
+
+| 段階 | 状況 | 結果 |
+| --- | --- | --- |
+| 第 2-A 段階 | VM 交換前（boot_id が異なる）の `verified` の記録があり、ライセンスが無効 | 記録を通過し、Unity の起動確認で終了コード 198。環境復旧の案内（`--check-only`・`--license-mode split`）を正常に表示。両方のロックの取得・解放に成功 |
+| 第 2-B 段階 | 同じ boot_id で復旧セッションが `prepared` | 進行中のセッションを検出し、終了コード 60。Unity・Blender・WebGL の処理を開始せずに停止。復旧セッション（状態ファイル・プロセス）への影響なし |
+| 第 2-C 段階 | Unity ライセンスを復旧（`verified`）した後 | 終了コード 0。Blender → Unity → WebGL → ZIP の生成に成功し、ZIP の整合性確認に成功。WebGL ビルド中の最小 MemAvailable は 117 MiB |
+| 第 2-D 段階 | Unity ライセンスを復旧した後、パイプラインの実行中（Unity の起動確認中）に `restore_environment.sh --check-only` を実行 | パイプラインは実行中、復旧のロックとパイプラインのロックを保持していた。復旧側は終了コード 70 で即時停止し、パイプラインへの影響なし。パイプラインは終了コード 0（395 秒） |
+
+第 2-D 段階の計測値:
+
+| 項目 | 値 |
+| --- | --- |
+| パイプライン全体 | 終了コード 0、395 秒 |
+| WebGL ビルド | 343 秒 |
+| ピークメモリ（子プロセス込み） | 1,605 MiB |
+| 最小 MemAvailable | 372 MiB |
+| 最大スワップ使用量 | 481 MiB |
+| ZIP | 4,011,909 bytes、17 ファイル、`testzip` 正常 |
+| ZIP の SHA256 | `6f553edd4986dbbebbe4342e865933ca22883eade87ffaa7919bc854b850c7dc` |
+
+- 12.1 の判定のうち、Muse で確認したのは次の 4 点。それ以外の判定（状態ファイルの破損・権限異常、他の途中の状態、`aborted` など）は作業コンテナのスタブテストでのみ確認している
+  - boot_id が異なる `verified` の通過
+  - 同じ boot_id の `prepared` での停止
+  - 復旧のロックとパイプラインのロックの保持
+  - パイプラインの実行中の `restore_environment.sh --check-only` の停止（70）
+- WebGL ビルド中の最小 MemAvailable は 117 MiB（第 2-C 段階）まで下がった
+
+未検証（Muse）:
+
+- Muse でのスタブテスト（`test_run_pipeline_restore_lock.sh` の 43 ケース。Claude Code の作業コンテナでのみ成功）
+- Muse での `shellcheck`（Muse に未導入）
+- 実際の Ctrl+C による中断
+- VM 交換によるパイプライン実行途中の中断
+- 異常系での成果物の入れ替え・復元
+- 長時間ハングした場合のタイムアウト（未実装）
 
 ## 13. 実装・運用上の補足
 
