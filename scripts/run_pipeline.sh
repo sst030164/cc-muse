@@ -101,6 +101,9 @@ readonly LR_DIR="${RESTORE_STATE_DIR}/license-restore"
 readonly LR_STATE_FILE="${LR_DIR}/current.state"
 readonly LR_STATE_MAX_BYTES=65536
 readonly BOOT_ID_FILE="${TEST_ROOT}/proc/sys/kernel/random/boot_id"
+# 実行履歴と実行中の状態（STEP 10-3a。復旧の状態ディレクトリ（0700）に置く）
+readonly HISTORY_FILE="${RESTORE_STATE_DIR}/pipeline-history.tsv"
+readonly RUN_STATE_FILE="${RESTORE_STATE_DIR}/pipeline-current.state"
 readonly RESTORE_CHECK_CMD="scripts/restore_environment.sh --check-only"
 readonly RESTORE_LICENSE_CMD="scripts/restore_environment.sh --license-mode split"
 
@@ -283,6 +286,7 @@ cleanup_temporaries() {
 on_signal() {
     local signal="$1" code="$2"
     trap - INT TERM
+    INTERRUPT_SIGNAL="${signal}"
     err "${signal} を受信したため中断します（実行中のステップ: ${CURRENT_STEP}）"
     stop_child
     add_row "${CURRENT_STEP}" "中断" "${code}" no-metrics
@@ -300,6 +304,7 @@ on_exit() {
     set +e
     stop_child
     cleanup_temporaries
+    record_run_end "${status}"
     if (( FINISHED == 0 )); then
         check_webgl_leftovers
         add_note "パイプラインは完了していません（終了コード ${status}、ステップ: ${CURRENT_STEP}）"
@@ -368,6 +373,8 @@ show_memory() {
 #   $2...: コマンド
 run_monitored() {
     local out_file="$1"; shift
+    # 標準出力のログはログディレクトリ（0700）の中に 0600 で作る（既存のファイルの権限は変えない）
+    ( umask 077; : >>"${out_file}" ) 2>/dev/null || true
     local start peak=0 min_avail max_swap rss avail swap
     start="$(date +%s)"
     min_avail="$(meminfo_kib MemAvailable)"
@@ -461,7 +468,7 @@ print_summary() {
         echo
         echo "ログ           : ${RUN_LOG_DIR}"
         echo "=================================================================="
-    } | tee "${SUMMARY_FILE}" 2>/dev/null || true
+    } | { if [[ -d "${RUN_LOG_DIR}" ]]; then ( umask 077; : >>"${SUMMARY_FILE}" ) 2>/dev/null; chmod 0600 -- "${SUMMARY_FILE}" 2>/dev/null; fi; tee "${SUMMARY_FILE}" 2>/dev/null; } || true
     if [[ -f "${SUMMARY_FILE}" ]]; then cat "${SUMMARY_FILE}" >>"${PIPELINE_LOG}" 2>/dev/null || true; fi
 }
 
@@ -502,6 +509,9 @@ run_unity() {
         -projectPath "${TEST_PROJECT}" \
         -logFile "${log_file}" \
         "$@"
+    if [[ "${name}" == webgl ]]; then
+        WEBGL_PEAK_KIB="${LAST_PEAK_KIB}"; WEBGL_MIN_AVAIL_KIB="${LAST_MIN_AVAIL_KIB}"; WEBGL_MAX_SWAP_KIB="${LAST_MAX_SWAP_KIB}"
+    fi
     check_unity_license "${LAST_STATUS}" "${log_file}"
 }
 
@@ -869,6 +879,422 @@ check_restore_session() {
 }
 
 # ============================================================================
+# 実行履歴・実行中の状態・未完了の実行の検知（STEP 10-3a。設計書 12.3）
+#
+#   pipeline-history.tsv   : 実行履歴（追記のみ。start / end / interrupted）。0600
+#   pipeline-current.state : 実行中の状態（キー<TAB>値）。各ステップの開始時に原子的に置き換え、
+#                            end の記録後に削除する。VM 交換・SIGKILL では残り、次回の実行が検知する。0600
+#   いずれも状態ディレクトリ（0700）に置き、パイプラインのロックを保持している間だけ読み書きする。
+#   不正な状態ファイル・履歴は自動で削除・上書きせず、終了コード 60 で停止して手動での確認を案内する。
+# ============================================================================
+readonly HISTORY_VERSION=1
+readonly HISTORY_HEADER=$'#version\tevent\trun_id\trecorded_at\tboot_id\tgit_sha\tresult\texit_code\tstep\telapsed_sec\twebgl_peak_mib\twebgl_min_avail_mib\twebgl_max_swap_mib\tzip_sha256\tlog_dir\tdetail'
+readonly RUN_STATE_VERSION=1
+readonly RUN_STATE_MAX_BYTES=65536
+
+PARENT_LOG_WARNING=""      # 既存のログの親ディレクトリに other の権限がある場合の警告
+RUN_STARTED=0             # start を記録し、実行中の状態ファイルを作成した
+RUN_STATE_FINISHED=0      # end を記録した（または記録を試みた）
+INTERRUPT_SIGNAL=""       # SIGINT / SIGTERM
+BOOT_ID_NOW=""
+SELF_STARTTIME=""
+WEBGL_PEAK_KIB=""; WEBGL_MIN_AVAIL_KIB=""; WEBGL_MAX_SWAP_KIB=""
+ZIP_SHA256=""
+
+now_iso() { date '+%Y-%m-%dT%H:%M:%S%z'; }
+
+# 履歴・状態ファイルに書く値から、タブ・改行・制御文字を除く
+tsv_value() {
+    local v
+    v="$(printf '%s' "${1:-}" | tr '\t\r\n' '   ' | tr -d '\000-\010\013\014\016-\037\177')"
+    printf '%s' "${v:--}"
+}
+
+kib_to_mib() { if [[ "${1:-}" =~ ^[0-9]+$ ]]; then echo $(( $1 / 1024 )); else echo -; fi; }
+
+# /proc/PID/stat の starttime（22 番目の項目）。コマンド名の括弧の後から数える
+proc_starttime() {
+    local stat rest
+    stat="$(cat -- "/proc/$1/stat" 2>/dev/null)" || return 1
+    rest="${stat##*) }"
+    # rest の 1 番目が state（3 番目の項目）なので、starttime は rest の 20 番目
+    awk '{print $20}' <<<"${rest}"
+}
+
+read_boot_id_now() {
+    BOOT_ID_NOW="$(cat -- "${BOOT_ID_FILE}" 2>/dev/null || true)"
+    [[ "${BOOT_ID_NOW}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+}
+
+# 不正な履歴・状態ファイルの案内（手動での確認。自動では削除・上書きしない）
+fail_record() {
+    err "$1"
+    err "内容を確認してください。このスクリプトは履歴・状態ファイルを削除・上書きしません。"
+    err "確認の手順は README の「実行履歴と中断の検知」を参照してください（状態ファイル: ${RUN_STATE_FILE}、履歴: ${HISTORY_FILE}）。"
+    add_note "履歴・状態ファイルの確認が必要なため開始しませんでした: $1"
+    fail "${EXIT_PRECHECK}" "$1"
+}
+
+# 通常のファイル・シンボリックリンクでない・所有者が実行ユーザー・グループとその他に権限がない、を確認する
+#   $1: パス $2: 上限サイズ。問題があれば理由を表示して 1 を返す
+private_file_ok() {
+    local f="$1" max="$2" owner mode size
+    if [[ -L "${f}" || ! -f "${f}" ]]; then echo "通常のファイルではありません（シンボリックリンク・ディレクトリなど）"; return 1; fi
+    owner="$(stat -c '%u' -- "${f}" 2>/dev/null || true)"
+    if [[ "${owner}" != "$(id -u)" ]]; then echo "所有者が実行ユーザーではありません"; return 1; fi
+    mode="$(stat -c '%a' -- "${f}" 2>/dev/null || true)"
+    if [[ ! "${mode}" =~ ^[0-7]{3,4}$ ]] || (( (8#${mode}) & 8#077 )); then echo "権限が 0600 ではありません（${mode:-不明}）"; return 1; fi
+    size="$(stat -c '%s' -- "${f}" 2>/dev/null || true)"
+    if [[ ! "${size}" =~ ^[0-9]+$ ]] || { (( max > 0 )) && (( size > max )); }; then echo "サイズが不正です（${size:-不明} バイト）"; return 1; fi
+    [[ -r "${f}" ]] || { echo "読み取れません"; return 1; }
+    return 0
+}
+
+# 履歴ファイルの全体（見出し行と全レコード）を検証する（読み取りのみ）。
+#   問題があれば理由（行番号を含む）を表示して 1 を返す。ルールは README「実行履歴と中断の検知」を参照
+#   - 見出し行が HISTORY_HEADER と一致し、ファイルが改行で終わる。制御文字（タブ・改行以外）を含まない
+#   - 各レコード: 16 列、空の列がない、version=1、event・run_id・recorded_at・boot_id・git_sha・result・exit_code・
+#     elapsed_sec・メモリ・zip_sha256・detail の形式が event ごとに正しい
+#   - 同じ run_id: start・end・interrupted はそれぞれ 1 件まで。end・interrupted は start の後で、同じ boot_id。
+#     end と interrupted の両方はない。interrupted の detected_by は別の run_id
+validate_history() {
+    local f="${HISTORY_FILE}" first ctrl
+    IFS= read -r first <"${f}" 2>/dev/null || first=""
+    if [[ "${first}" != "${HISTORY_HEADER}" ]]; then
+        echo "見出し行（形式・バージョン）が想定と異なります"; return 1
+    fi
+    if [[ -n "$(tail -c 1 -- "${f}" 2>/dev/null)" ]]; then
+        echo "最後の行が改行で終わっていません（書き込みが途中で終わった可能性があります）"; return 1
+    fi
+    ctrl="$(LC_ALL=C tr -d '\t\n\040-\176\200-\377' <"${f}" 2>/dev/null | wc -c)"
+    if [[ "${ctrl}" != 0 ]]; then
+        echo "制御文字（タブ・改行以外）を含んでいます"; return 1
+    fi
+    LC_ALL=C awk -F'\t' '
+        function bad(msg) { printf "行 %d: %s\n", NR, msg; failed = 1; exit 1 }
+        function isnum(v) { return v ~ /^[0-9]+$/ }
+        function isrunid(v,  t) { t = v; gsub(/[0-9]/, "d", t); return t ~ /^dddddddd_dddddd_d+$/ }
+        function isuuid(v,  t) { t = v; gsub(/[0-9a-f]/, "x", t); return t == "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" }
+        function ishex(v, n) { return length(v) == n && v ~ /^[0-9a-f]+$/ }
+        function istime(v,  t) { t = v; gsub(/[0-9]/, "d", t); return t == "dddd-dd-ddTdd:dd:dd+dddd" || t == "dddd-dd-ddTdd:dd:dd-dddd" }
+        NR == 1 { next }
+        {
+            if (NF != 16) bad("列数が 16 ではありません（" NF " 列）")
+            for (i = 1; i <= 16; i++) if ($i == "") bad(i " 列目が空です（必須）")
+            if ($1 != "1") bad("version が 1 ではありません（" $1 "）")
+            ev = $2; id = $3
+            if (ev != "start" && ev != "end" && ev != "interrupted") bad("event が不正です（" ev "）")
+            if (!isrunid(id)) bad("run_id の形式が不正です")
+            if (!istime($4)) bad("recorded_at の形式が不正です")
+            if (!isuuid($5)) bad("boot_id の形式が不正です")
+            if ($6 != "-" && !ishex($6, 40)) bad("git_sha の形式が不正です")
+            for (i = 11; i <= 13; i++) if ($i != "-" && !isnum($i)) bad(i " 列目（メモリ）の形式が不正です")
+            if ($14 != "-" && !ishex($14, 64)) bad("zip_sha256 の形式が不正です")
+            if ($15 == "-") bad("log_dir がありません")
+            if (ev == "start") {
+                if ($7 != "-" || $8 != "-") bad("start の result・exit_code は - です")
+                if (!isnum($10)) bad("elapsed_sec の形式が不正です")
+                if ($16 != "-") bad("start の detail は - です")
+                if (id in st) bad("同じ run_id の start が重複しています（" id "）")
+                st[id] = NR; boot[id] = $5
+            } else if (ev == "end") {
+                if ($7 != "success" && $7 != "failure" && $7 != "interrupted") bad("end の result が不正です（" $7 "）")
+                if (!isnum($8) || length($8) > 3 || $8 + 0 > 255) bad("exit_code の形式が不正です（" $8 "）")
+                if ($7 == "success" && $8 + 0 != 0) bad("result success の exit_code が 0 ではありません")
+                if ($7 != "success" && $8 + 0 == 0) bad("result " $7 " の exit_code が 0 です")
+                if (!isnum($10)) bad("elapsed_sec の形式が不正です")
+                if ($7 == "interrupted" && $16 != "SIGINT" && $16 != "SIGTERM") bad("中断の end の detail がシグナル名ではありません")
+                if ($7 != "interrupted" && $16 != "-") bad("end の detail が不正です")
+                if (id in en) bad("同じ run_id の end が重複しています（" id "）")
+                if (id in it) bad("同じ run_id に interrupted と end の両方があります（" id "）")
+                if (!(id in st)) bad("start のない end があります（" id "）")
+                if (boot[id] != $5) bad("end の boot_id が start と異なります（" id "）")
+                en[id] = NR
+            } else {
+                if ($7 != "vm_swap_or_reboot" && $7 != "abnormal_exit") bad("interrupted の result が不正です（" $7 "）")
+                if ($8 != "-" || $10 != "-") bad("interrupted の exit_code・elapsed_sec は - です")
+                if ($16 !~ /^detected_by=/ || !isrunid(substr($16, 13)) || substr($16, 13) == id) bad("interrupted の detail（detected_by）が不正です")
+                if (id in it) bad("同じ run_id の interrupted が重複しています（" id "）")
+                if (id in en) bad("同じ run_id に end と interrupted の両方があります（" id "）")
+                if (!(id in st)) bad("start のない interrupted があります（" id "）")
+                if (boot[id] != $5) bad("interrupted の boot_id が start と異なります（" id "）")
+                it[id] = NR
+            }
+        }
+    ' "${f}" 2>/dev/null || {
+        local rc=$?
+        (( rc == 1 )) || echo "読み取れません"
+        return 1
+    }
+    return 0
+}
+
+# 履歴ファイルを確認する（なければ 0600 で作成し、見出し行を書く）。不正なら停止する（自動では修復・削除・上書きしない）
+ensure_history_file() {
+    local why
+    if [[ ! -e "${HISTORY_FILE}" && ! -L "${HISTORY_FILE}" ]]; then
+        if ! ( umask 077; set -o noclobber; printf '%s\n' "${HISTORY_HEADER}" >"${HISTORY_FILE}" ) 2>/dev/null; then
+            fail_record "実行履歴を作成できません: ${HISTORY_FILE}"
+        fi
+        log "実行履歴を作成しました: ${HISTORY_FILE}"
+        return 0
+    fi
+    why="$(private_file_ok "${HISTORY_FILE}" 0)" || fail_record "実行履歴を使用できません（${why}）: ${HISTORY_FILE}"
+    why="$(validate_history)" || fail_record "実行履歴の内容が不正です（${why//$'\n'/ }）: ${HISTORY_FILE}"
+}
+
+# 履歴に 1 行を追記する（失敗したら 1 を返す）。列は HISTORY_HEADER の順
+#   $1: event $2: run_id $3: boot_id $4: git_sha $5: result $6: exit_code $7: step $8: elapsed_sec
+#   $9: webgl_peak_mib $10: webgl_min_avail_mib $11: webgl_max_swap_mib $12: zip_sha256 $13: log_dir $14: detail
+append_history() {
+    local line i
+    [[ -z "${TEST_ROOT}" || "${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}" != "history_$1" ]] || return 1   # テスト用の失敗点
+    line="${HISTORY_VERSION}"$'\t'"$(tsv_value "$1")"$'\t'"$(tsv_value "$2")"$'\t'"$(now_iso)"
+    for (( i = 3; i <= 14; i++ )); do
+        line+=$'\t'"$(tsv_value "${!i:-}")"
+    done
+    # 追記の前に、置き換え・シンボリックリンク化されていないこと、内容が正しいことを再確認する
+    private_file_ok "${HISTORY_FILE}" 0 >/dev/null || return 1
+    validate_history >/dev/null || return 1
+    printf '%s\n' "${line}" >>"${HISTORY_FILE}" 2>/dev/null || return 1
+    return 0
+}
+
+# 履歴に、指定した run_id・event の行がいくつあるか（validate_history で検証した後に使う）
+history_count() {
+    awk -F'\t' -v id="$1" -v ev="$2" 'NR > 1 && $3 == id && $2 == ev { n++ } END { print n + 0 }' "${HISTORY_FILE}" 2>/dev/null || echo 0
+}
+
+# 実行中の状態ファイルを原子的に置き換える（同じディレクトリの一時ファイルに書いてから mv）。失敗したら 1
+write_run_state() {
+    local tmp
+    if [[ -L "${RUN_STATE_FILE}" ]] || { [[ -e "${RUN_STATE_FILE}" ]] && [[ ! -f "${RUN_STATE_FILE}" ]]; }; then
+        return 1
+    fi
+    tmp="$(umask 077; mktemp -p "${RESTORE_STATE_DIR}" ".pipeline-current.state.tmp.XXXXXX" 2>/dev/null)" || return 1
+    if ! {
+        printf 'format_version\t%s\n' "${RUN_STATE_VERSION}"
+        printf 'run_id\t%s\n' "${RUN_ID}"
+        printf 'boot_id\t%s\n' "${BOOT_ID_NOW}"
+        printf 'git_sha\t%s\n' "$(tsv_value "${GIT_SHA_RECORDED:-}")"
+        printf 'pid\t%s\n' "$$"
+        printf 'pid_starttime\t%s\n' "${SELF_STARTTIME}"
+        printf 'started_at\t%s\n' "${RUN_STARTED_AT}"
+        printf 'started_epoch\t%s\n' "${PIPELINE_START}"
+        printf 'step\t%s\n' "$(tsv_value "${CURRENT_STEP}")"
+        printf 'updated_at\t%s\n' "$(now_iso)"
+        printf 'log_dir\t%s\n' "$(tsv_value "${RUN_LOG_DIR}")"
+        printf 'phase\t%s\n' "${RUN_STATE_PHASE}"
+        printf 'exit_code\t%s\n' "${RUN_STATE_EXIT:--}"
+    } >"${tmp}" 2>/dev/null; then
+        rm -f -- "${tmp}"; return 1
+    fi
+    if [[ -n "${TEST_ROOT}" && "${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}" == "state_write:${CURRENT_STEP%%.*}" ]]; then
+        rm -f -- "${tmp}"; return 1   # テスト用: 置き換えの直前で失敗させる（元のファイルは変わらない）
+    fi
+    sync -- "${tmp}" 2>/dev/null || true
+    if ! mv -f -T -- "${tmp}" "${RUN_STATE_FILE}" 2>/dev/null; then
+        rm -f -- "${tmp}"; return 1
+    fi
+    return 0
+}
+
+RUN_STARTED_AT=""
+RUN_STATE_PHASE="running"
+RUN_STATE_EXIT=""
+GIT_SHA_RECORDED=""
+
+# 各ステップの開始時に、実行中の状態（現在のステップ・コミット）を更新する。失敗しても処理は続ける
+update_run_state() {
+    (( RUN_STARTED == 1 && RUN_STATE_FINISHED == 0 )) || return 0
+    [[ "${GIT_SHA}" =~ ^[0-9a-f]{40}$ ]] && GIT_SHA_RECORDED="${GIT_SHA}"
+    if ! write_run_state; then
+        warn "実行中の状態ファイルを更新できませんでした（前回の内容のまま残っています）: ${RUN_STATE_FILE}"
+    fi
+}
+
+# 前回の実行の状態ファイルを検証して読み取る（読み取りのみ）。結果は PR_*。不正なら停止する
+PR_RUN_ID=""; PR_BOOT=""; PR_SHA=""; PR_PID=""; PR_START=""; PR_STEP=""; PR_LOG=""; PR_PHASE=""; PR_EXIT=""; PR_STARTED_AT=""
+read_previous_state() {
+    local f="${RUN_STATE_FILE}" why line key val n=0
+    local -A seen=() kv=()
+    why="$(private_file_ok "${f}" "${RUN_STATE_MAX_BYTES}")" || fail_record "前回の実行の状態ファイルを使用できません（${why}）: ${f}"
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        [[ -n "${line}" ]] || continue
+        n=$((n + 1))
+        [[ "${line}" == *$'\t'* ]] || fail_record "前回の実行の状態ファイルに形式が不正な行があります: ${f}"
+        key="${line%%$'\t'*}"; val="${line#*$'\t'}"
+        [[ "${key}" =~ ^[a-z_]{1,40}$ ]] || fail_record "前回の実行の状態ファイルに形式が不正なキーがあります: ${f}"
+        [[ -z "${seen[${key}]:-}" ]] || fail_record "前回の実行の状態ファイルでキーが重複しています（${key}）: ${f}"
+        seen[${key}]=1; kv[${key}]="${val}"
+    done <"${f}"
+    [[ "${kv[format_version]:-}" == "${RUN_STATE_VERSION}" ]] || fail_record "前回の実行の状態ファイルの形式・バージョンが想定と異なります: ${f}"
+    PR_RUN_ID="${kv[run_id]:-}"; PR_BOOT="${kv[boot_id]:-}"; PR_SHA="${kv[git_sha]:-}"
+    PR_PID="${kv[pid]:-}"; PR_START="${kv[pid_starttime]:-}"; PR_STEP="${kv[step]:-}"
+    PR_LOG="${kv[log_dir]:-}"; PR_PHASE="${kv[phase]:-}"; PR_EXIT="${kv[exit_code]:-}"; PR_STARTED_AT="${kv[started_at]:-}"
+    [[ "${PR_RUN_ID}" =~ ^[0-9]{8}_[0-9]{6}_[0-9]+$ ]] || fail_record "前回の実行の状態ファイルの run_id が不正です: ${f}"
+    [[ "${PR_BOOT}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || fail_record "前回の実行の状態ファイルの boot_id が不正です: ${f}"
+    [[ "${PR_PID}" =~ ^[1-9][0-9]{0,9}$ ]] || fail_record "前回の実行の状態ファイルの pid が不正です: ${f}"
+    [[ "${PR_START}" =~ ^[0-9]{1,20}$ ]] || fail_record "前回の実行の状態ファイルの pid_starttime が不正です: ${f}"
+    [[ "${PR_SHA}" == - || "${PR_SHA}" =~ ^[0-9a-f]{40}$ ]] || fail_record "前回の実行の状態ファイルの git_sha が不正です: ${f}"
+    case "${PR_PHASE}" in
+        running|finished) ;;
+        *) fail_record "前回の実行の状態ファイルの phase が不正です: ${f}" ;;
+    esac
+    [[ "${PR_RUN_ID}" != "${RUN_ID}" ]] || fail_record "前回の実行の状態ファイルの run_id が今回と同じです: ${f}"
+}
+
+# 前回の実行が完了していない（実行中の状態ファイルが残っている）場合の確認と記録。
+# 両方のロックの取得後・今回の start の記録前に呼ぶ。状態ファイルが正常で、履歴と整合する場合だけ
+# interrupted を記録して状態ファイルを削除する。それ以外は停止する（自動では削除・上書きしない）
+check_previous_run() {
+    local starts ends interrupts cur_start reason detail
+    if [[ ! -e "${RUN_STATE_FILE}" && ! -L "${RUN_STATE_FILE}" ]]; then
+        log "前回の実行は完了しています（実行中の状態ファイルはありません）"
+        return 0
+    fi
+    warn "前回の実行の状態ファイルが残っています: ${RUN_STATE_FILE}"
+    read_previous_state
+    ensure_history_file
+    log "前回の実行: run_id ${PR_RUN_ID}、開始 ${PR_STARTED_AT}、最終ステップ ${PR_STEP}、PID ${PR_PID}、ログ ${PR_LOG}"
+    starts="$(history_count "${PR_RUN_ID}" start)"
+    ends="$(history_count "${PR_RUN_ID}" end)"
+    interrupts="$(history_count "${PR_RUN_ID}" interrupted)"
+    if (( starts != 1 )); then
+        fail_record "前回の実行（${PR_RUN_ID}）の start の記録が履歴に ${starts} 件あり、状態ファイルと整合しません"
+    fi
+    if (( ends > 0 )); then
+        fail_record "前回の実行（${PR_RUN_ID}）は履歴では終了（end）していますが、状態ファイルが残っています"
+    fi
+    if [[ "${PR_PHASE}" == finished ]]; then
+        fail_record "前回の実行（${PR_RUN_ID}、終了コード ${PR_EXIT}）は終了しましたが、履歴に end を記録できていません"
+    fi
+    read_boot_id_now || fail_record "現在の boot_id を確認できないため、前回の実行の状態を判定できません（${BOOT_ID_FILE}）"
+    log "パイプラインのロックは今回の実行が保持しています（ロックを取得できたことだけでは、前回の実行の終了を断定しません）"
+    if [[ "${PR_BOOT}" != "${BOOT_ID_NOW}" ]]; then
+        reason="vm_swap_or_reboot"
+        detail="VM 交換・再起動による中断の可能性"
+        log "前回の実行の boot_id が現在と異なります。${detail}があります（前回のプロセスには何もしません）"
+    else
+        cur_start="$(proc_starttime "${PR_PID}" 2>/dev/null || true)"
+        if [[ -n "${cur_start}" && "${cur_start}" == "${PR_START}" ]]; then
+            fail_record "前回の実行のプロセス（PID ${PR_PID}）が同じ識別情報（starttime）で存在します。前回の実行が終了していない可能性があります。プロセスを確認してください（このスクリプトはシグナルを送りません）"
+        fi
+        if [[ -n "${cur_start}" ]]; then
+            log "前回の実行の PID ${PR_PID} は別のプロセス（starttime が異なる）に再利用されています。そのプロセスには何もしません"
+        else
+            log "前回の実行の PID ${PR_PID} のプロセスは存在しません"
+        fi
+        reason="abnormal_exit"
+        detail="前回実行の異常終了の可能性"
+        log "同じ boot_id で前回の実行の終了記録がありません。${detail}があります（SIGKILL・強制終了など。断定はできません）"
+    fi
+    if (( interrupts > 0 )); then
+        log "前回の実行（${PR_RUN_ID}）の未完了は既に履歴に記録されています（重複して記録しません）"
+    else
+        append_history interrupted "${PR_RUN_ID}" "${PR_BOOT}" "${PR_SHA}" "${reason}" - "${PR_STEP}" - - - - - "${PR_LOG}" "detected_by=${RUN_ID}" \
+            || fail_record "前回の実行（${PR_RUN_ID}）の未完了を履歴に記録できません: ${HISTORY_FILE}"
+        log "前回の実行（${PR_RUN_ID}）の未完了を履歴に記録しました（${reason}）"
+    fi
+    add_note "前回の実行（${PR_RUN_ID}、最終ステップ ${PR_STEP}）は完了していません: ${detail}。前回のログ: ${PR_LOG}"
+    # 履歴に記録した後でだけ、検証済みの状態ファイルを片付ける
+    rm -f -- "${RUN_STATE_FILE}" || fail_record "前回の実行の状態ファイルを片付けられません: ${RUN_STATE_FILE}"
+}
+
+# 今回の実行の開始を記録する（状態ファイル → 履歴の start の順。ロックの保持中）
+record_run_start() {
+    read_boot_id_now || fail_record "現在の boot_id を確認できないため、実行の記録を開始できません（${BOOT_ID_FILE}）"
+    SELF_STARTTIME="$(proc_starttime "$$" 2>/dev/null || true)"
+    [[ "${SELF_STARTTIME}" =~ ^[0-9]+$ ]] || fail_record "このプロセスの識別情報（starttime）を取得できません"
+    ensure_history_file
+    if (( $(history_count "${RUN_ID}" start) + $(history_count "${RUN_ID}" end) + $(history_count "${RUN_ID}" interrupted) > 0 )); then
+        fail_record "今回の実行 ID（${RUN_ID}）の記録が既に履歴にあります"
+    fi
+    RUN_STARTED_AT="$(now_iso)"
+    RUN_STATE_PHASE="running"
+    write_run_state || fail_record "実行中の状態ファイルを作成できません: ${RUN_STATE_FILE}"
+    if ! append_history start "${RUN_ID}" "${BOOT_ID_NOW}" - - - "${CURRENT_STEP}" 0 - - - - "${RUN_LOG_DIR}" ""; then
+        # 状態ファイルは start の記録と対になるため、作成した直後のものに限り片付ける
+        rm -f -- "${RUN_STATE_FILE}"
+        fail_record "実行履歴に start を記録できません: ${HISTORY_FILE}"
+    fi
+    RUN_STARTED=1
+    log "実行履歴に記録しました（start）: ${HISTORY_FILE}"
+}
+
+# 終了を記録する（on_exit から。end の記録後に状態ファイルを削除する。失敗しても終了コードは変えない）
+record_run_end() {
+    local status="$1" result elapsed
+    (( RUN_STARTED == 1 && RUN_STATE_FINISHED == 0 )) || return 0
+    RUN_STATE_FINISHED=1
+    if [[ -n "${INTERRUPT_SIGNAL}" ]]; then
+        result="interrupted"
+    elif (( status == 0 )); then
+        result="success"
+    else
+        result="failure"
+    fi
+    elapsed=$(( $(date +%s) - PIPELINE_START ))
+    [[ "${GIT_SHA}" =~ ^[0-9a-f]{40}$ ]] && GIT_SHA_RECORDED="${GIT_SHA}"
+    if append_history end "${RUN_ID}" "${BOOT_ID_NOW}" "${GIT_SHA_RECORDED:-}" "${result}" "${status}" "${CURRENT_STEP}" "${elapsed}" \
+            "$(kib_to_mib "${WEBGL_PEAK_KIB}")" "$(kib_to_mib "${WEBGL_MIN_AVAIL_KIB}")" "$(kib_to_mib "${WEBGL_MAX_SWAP_KIB}")" \
+            "${ZIP_SHA256}" "${RUN_LOG_DIR}" "${INTERRUPT_SIGNAL}"; then
+        if rm -f -- "${RUN_STATE_FILE}"; then
+            log "実行履歴に記録しました（end、${result}、終了コード ${status}）"
+        else
+            warn "実行中の状態ファイルを削除できませんでした: ${RUN_STATE_FILE}（次回の実行で確認が必要です）"
+        fi
+    else
+        # 状態ファイルに終了したことを残す（次回の実行で、履歴との不一致として確認を求める）
+        RUN_STATE_PHASE="finished"; RUN_STATE_EXIT="${status}"
+        write_run_state || true
+        err "実行履歴に end を記録できませんでした: ${HISTORY_FILE}（終了コード ${status} は変更しません。次回の実行で確認が必要です）"
+        add_note "実行履歴に end を記録できませんでした（${HISTORY_FILE}）"
+    fi
+}
+
+# ============================================================================
+# ログディレクトリ（新規作成するものを 0700、pipeline.log・summary.txt を 0600 にする）
+#   既存の親ディレクトリ（logs/cc-muse/pipeline）の権限は変更しない（既存の運用で 2770 など）。
+#   ただし、シンボリックリンク、所有者が実行ユーザーでない、その他（other）に権限がある場合は使用しない。
+#   既存の実行ごとのディレクトリ・ファイルは変更しない。
+# ============================================================================
+setup_run_log_dir() {
+    local parent="${LOG_ROOT}/pipeline" owner mode
+    if [[ -L "${parent}" ]]; then
+        printf '%s\n' "[run_pipeline] ERROR: ログの親ディレクトリがシンボリックリンクのため使用しません: ${parent}" >&2
+        exit "${EXIT_PRECHECK}"
+    fi
+    if [[ ! -d "${parent}" ]]; then
+        if ! mkdir -p -- "${LOG_ROOT}" 2>/dev/null || ! mkdir -m 0700 -- "${parent}" 2>/dev/null; then
+            [[ -d "${parent}" && ! -L "${parent}" ]] || {
+                printf '%s\n' "[run_pipeline] ERROR: ログの親ディレクトリを作成できません: ${parent}" >&2
+                exit "${EXIT_PRECHECK}"
+            }
+        fi
+    fi
+    owner="$(stat -c '%u' -- "${parent}" 2>/dev/null || true)"
+    mode="$(stat -c '%a' -- "${parent}" 2>/dev/null || true)"
+    if [[ "${owner}" != "$(id -u)" ]] || [[ ! "${mode}" =~ ^[0-7]{3,4}$ ]]; then
+        printf '%s\n' "[run_pipeline] ERROR: ログの親ディレクトリの所有者が実行ユーザーでないため使用しません（所有者 UID ${owner:-?}、権限 ${mode:-?}）: ${parent}" >&2
+        exit "${EXIT_PRECHECK}"
+    fi
+    # 既存の親ディレクトリの権限は変更しない（互換性）。other に権限がある場合も、実行ごとのディレクトリ（0700）で保護する
+    PARENT_LOG_WARNING=""
+    if (( (8#${mode}) & 8#007 )); then
+        PARENT_LOG_WARNING="ログの親ディレクトリにその他（other）の権限があります（権限 ${mode}。変更はしません。実行ごとのログディレクトリは 0700 で保護します）: ${parent}"
+    fi
+    if ! mkdir -m 0700 -- "${RUN_LOG_DIR}" 2>/dev/null || [[ -L "${RUN_LOG_DIR}" ]]; then
+        printf '%s\n' "[run_pipeline] ERROR: ログディレクトリを作成できません: ${RUN_LOG_DIR}" >&2
+        exit "${EXIT_PRECHECK}"
+    fi
+    # 親が setgid の場合に引き継ぐ setgid ビットも外し、0700 にする（新規作成したディレクトリのみ）
+    chmod 00700 -- "${RUN_LOG_DIR}" 2>/dev/null || true
+    ( umask 077; : >>"${PIPELINE_LOG}" ) 2>/dev/null || true
+    chmod 0600 -- "${PIPELINE_LOG}" 2>/dev/null || true
+}
+
+# ============================================================================
 # 1. 事前確認（リポジトリの状態を含む）
 # ============================================================================
 step_precheck() {
@@ -895,12 +1321,16 @@ step_precheck() {
     # ロックはスクリプト終了時に自動で解放される）。両方を取得した後で、復旧セッションの進行中を確認する
     acquire_locks
     check_restore_session
+    # 前回の実行の未完了を確認してから、今回の実行の開始を記録する（ロックの保持中）
+    check_previous_run
+    record_run_start
 
     # Blender・Unity が他で実行中なら開始しない（並列実行を避ける）。Unity CLI の認証ブローカーだけは許可する
     init_process_rules
     check_running_processes
 
     check_repository
+    update_run_state
 
     # 検証用コピーのパス（削除はしない。固定パス以外が指定されていればここで停止する）
     check_test_project_path
@@ -1031,6 +1461,7 @@ remove_staging_dir() {
 
 step_copy() {
     CURRENT_STEP="2. 検証用コピーの作成"
+    update_run_state
     section "${CURRENT_STEP}"
 
     check_test_project_path
@@ -1072,6 +1503,7 @@ step_copy() {
     #   プロジェクトの初期化（Library の作成）も兼ねる。処理時間・メモリはサマリーに記録する。
     #   終了コード 0 でも、ライセンスが後続のステップまで有効であることは保証しない（各 Unity 実行でも検知する）。
     CURRENT_STEP="2b. Unity 起動確認・ライセンスエラー検知"
+    update_run_state
     section "${CURRENT_STEP}"
     show_memory "Unity 起動前"
     run_unity startup_check
@@ -1088,6 +1520,7 @@ step_copy() {
 # ============================================================================
 step_blender() {
     CURRENT_STEP="3. Blender（FBX 生成）"
+    update_run_state
     section "${CURRENT_STEP}"
     show_memory "Blender 実行前"
 
@@ -1130,6 +1563,7 @@ step_blender() {
 # ============================================================================
 step_scene() {
     CURRENT_STEP="4. Unity（シーン生成）"
+    update_run_state
     section "${CURRENT_STEP}"
     show_memory "Unity 実行前"
 
@@ -1150,6 +1584,7 @@ step_scene() {
 # ============================================================================
 step_webgl() {
     CURRENT_STEP="5. Unity（WebGL ビルド）"
+    update_run_state
     section "${CURRENT_STEP}"
     show_memory "WebGL ビルド前"
     WEBGL_STEP_START="$(date +%s)"
@@ -1173,6 +1608,7 @@ step_webgl() {
 # ============================================================================
 step_verify_webgl() {
     CURRENT_STEP="6. WebGL 成果物の検証"
+    update_run_state
     section "${CURRENT_STEP}"
 
     local name file path problems=0
@@ -1263,6 +1699,7 @@ print("zip: integrity OK")
 
 step_zip() {
     CURRENT_STEP="7. ZIP 作成"
+    update_run_state
     section "${CURRENT_STEP}"
 
     local zip_dir zip_tmp
@@ -1291,6 +1728,7 @@ step_zip() {
     local size sha
     size="$(stat -c %s "${ZIP_PATH}")"
     sha="$(sha256sum "${ZIP_PATH}" | awk '{print $1}')"
+    ZIP_SHA256="${sha}"
     log "ZIP: ${ZIP_PATH}"
     log "  サイズ : ${size} bytes"
     log "  SHA256 : ${sha}"
@@ -1339,8 +1777,9 @@ main() {
         esac
     done
 
-    mkdir -p "${RUN_LOG_DIR}"
+    setup_run_log_dir
     log "パイプラインを開始します（実行 ID ${RUN_ID}、ログ ${RUN_LOG_DIR}）"
+    [[ -z "${PARENT_LOG_WARNING}" ]] || warn "${PARENT_LOG_WARNING}"
 
     step_precheck
     step_copy

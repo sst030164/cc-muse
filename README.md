@@ -602,7 +602,7 @@ Unity 設定ファイルの Git 管理:
 
 Muse 上で、Blender による FBX 生成から Unity の WebGL ビルド、ZIP 化までを 1 コマンドで逐次実行する。各ステップの終了コード・処理時間・メモリ使用量を記録し、失敗時はどのステップで止まったかとログの場所を示して停止する。
 
-> **検証状況:** 2026-12-09 に Muse で正常系の一気通貫実行に成功した（「Muse での検証結果（STEP 7-5）」を参照）。2026-12-11 に、環境復旧との排他（STEP 10-2、コミット `5d905f6`）を含む版で、正常系の一気通貫実行（終了コード 0、2 回）、ライセンス無効時の 198 と案内、復旧セッションの進行中の 60、実行中の復旧スクリプトの停止（70）を Muse で確認した（「環境復旧との関係」の「Muse での検証結果（STEP 10-2）」を参照）。事前確認のプロセス判定のうち、Unity CLI 認証ブローカー・Unity Licensing Client が実行中の状態での許可は、Muse での記録がない。実際の Ctrl+C による中断、VM 交換による実行途中の中断、異常系での成果物の入れ替え・復元は Muse では未検証。
+> **検証状況:** 2026-12-09 に Muse で正常系の一気通貫実行に成功した（「Muse での検証結果（STEP 7-5）」を参照）。2026-12-11 に、環境復旧との排他（STEP 10-2、コミット `5d905f6`）を含む版で、正常系の一気通貫実行（終了コード 0、2 回）、ライセンス無効時の 198 と案内、復旧セッションの進行中の 60、実行中の復旧スクリプトの停止（70）を Muse で確認した（「環境復旧との関係」の「Muse での検証結果（STEP 10-2）」を参照）。2026-12-11〜12 に、実行履歴の記録（STEP 10-3a、コミット `00260b2`）を含む版で、198 の異常終了と正常系（終了コード 0）の履歴の記録、新しいログの権限を Muse で確認した（「Muse での検証結果（STEP 10-3a）」を参照）。事前確認のプロセス判定のうち、Unity CLI 認証ブローカー・Unity Licensing Client が実行中の状態での許可は、Muse での記録がない。実際の Ctrl+C による中断、VM 交換による実行途中の中断、異常系での成果物の入れ替え・復元は Muse では未検証。
 
 ### 前提条件
 
@@ -722,7 +722,8 @@ Unity は各ステップで次の形式で実行する（`-executeMethod` 以降
 | Blender 出力 | `/home/hatch/workspace/output/cc-muse/blender/sample-house/`（`sample_house.blend` / `.fbx` / `.png`） |
 | WebGL 成果物 | `/home/hatch/workspace/output/cc-muse/unity/sample-house-webgl/` |
 | ZIP | `/home/hatch/workspace/output/cc-muse/unity/sample-house-webgl.zip` |
-| ログ | `/home/hatch/workspace/logs/cc-muse/pipeline/<日時>_<PID>/` |
+| ログ | `/home/hatch/workspace/logs/cc-muse/pipeline/<日時>_<PID>/`（新規作成は 0700。「実行履歴と中断の検知」を参照） |
+| 実行履歴・実行中の状態 | `/home/hatch/workspace/state/cc-muse/pipeline-history.tsv`・`pipeline-current.state`（0600） |
 
 ログディレクトリの内容:
 
@@ -741,6 +742,157 @@ ZIP の内容:
 - シンボリックリンク、ライセンスファイル（`*.ulf` `*.alf`）、認証情報（`.env*` `*.pem` `*.key` `id_rsa*` `id_ed25519*` `credentials*` `secrets*`）、ログ（`*.log`）は含めない
 - 一時ファイルに作成して整合性（CRC）と `index.html` の存在を確認してから置き換えるため、失敗時に既存の ZIP は壊れない
 - ZIP を Muse の外へ公開する処理や外部トンネルの作成は行わない。ZIP は手動でユーザーの PC に転送し、ローカル HTTP サーバーで確認する
+
+### 実行履歴と中断の検知（STEP 10-3a）
+
+実行の開始・終了を実行履歴に記録し、実行中は状態ファイルを置く。VM 交換や SIGKILL などで終了処理が動かなかった実行は、
+状態ファイルが残ることで次回の実行が検知する。記録するのは、復旧のロックとパイプラインのロックを取得し、
+復旧セッションの確認を通過した後だけ（ロックの競合・復旧の進行中で止まった実行は記録しない）。
+
+> **検証状況:** 2026-12-11〜12 に Muse で、異常終了（198）と正常終了（0）の履歴の記録、新しいログの権限を確認した（主要な実機検証は合格。下記「Muse での検証結果（STEP 10-3a）」を参照）。
+> 中断の検知（VM 交換・同じ boot での異常終了）、実際の SIGINT・SIGTERM、不正な履歴・状態ファイルと run_id の重複の拒否は、開発コンテナのスタブでのみ確認しており、Muse では未検証。
+
+| ファイル | 内容 | 権限 |
+| --- | --- | --- |
+| `/home/hatch/workspace/state/cc-muse/pipeline-history.tsv` | 実行履歴（追記のみ。自動では削除しない） | 0600（ディレクトリ 0700） |
+| `/home/hatch/workspace/state/cc-muse/pipeline-current.state` | 実行中の状態（キー<TAB>値）。各ステップの開始時に一時ファイルへ書いてから置き換える。終了の記録後に削除する | 0600 |
+
+実行履歴（TSV、1 行目は列名の見出し行。形式のバージョンは 1）:
+
+| # | 列 | 内容 |
+| --- | --- | --- |
+| 1 | `version` | 形式のバージョン（`1`） |
+| 2 | `event` | `start` / `end` / `interrupted` |
+| 3 | `run_id` | 実行 ID（`<日時>_<PID>`。ログディレクトリ名と同じ） |
+| 4 | `recorded_at` | 記録した時刻（ISO 8601、タイムゾーン付き） |
+| 5 | `boot_id` | 実行した起動の boot_id（`interrupted` では前回の実行の boot_id） |
+| 6 | `git_sha` | 使用したコミット（`start` では未確定のため `-`） |
+| 7 | `result` | `end`: `success` / `failure` / `interrupted`（SIGINT・SIGTERM）。`interrupted`: `vm_swap_or_reboot` / `abnormal_exit` |
+| 8 | `exit_code` | `end` の終了コード（既存の終了コードそのまま） |
+| 9 | `step` | 最終ステップ（`end`）、開始時のステップ（`start`）、前回の実行の最後に記録されたステップ（`interrupted`） |
+| 10 | `elapsed_sec` | 経過時間（秒） |
+| 11〜13 | `webgl_peak_mib`・`webgl_min_avail_mib`・`webgl_max_swap_mib` | WebGL ビルドのピークメモリ（子プロセス込み）・最小 MemAvailable・最大スワップ使用量（MiB。WebGL ビルドまで進まなければ `-`） |
+| 14 | `zip_sha256` | 作成した ZIP の SHA256（ZIP を作成しなければ `-`） |
+| 15 | `log_dir` | ログディレクトリ |
+| 16 | `detail` | `end`: 中断のシグナル名（`SIGINT` / `SIGTERM`）。`interrupted`: 検知した実行（`detected_by=<run_id>`） |
+
+イベントの種類:
+
+| event | 記録する時点 |
+| --- | --- |
+| `start` | 事前確認でロックを取得し、前回の実行を確認した後 |
+| `end` | 終了処理（`on_exit`）。正常終了・失敗・SIGINT（130）・SIGTERM（143）のいずれも記録する |
+| `interrupted` | 次回の実行が、前回の実行の状態ファイルが残っていることを検知したとき（同じ `run_id` には 1 件だけ） |
+
+**履歴の検証**: 履歴を読み取る・追記する前に、ファイル全体を検証する。不正な点があれば 60 で停止し、行番号と理由を表示する
+（自動では修復・削除・上書きしない。追記の直前に不正になっていた場合、`end` は追記せず「end を記録できなかった」扱いにする）。
+
+| 対象 | 正しい条件 |
+| --- | --- |
+| ファイル全体 | 1 行目が見出し行と一致、最後が改行で終わる、タブ・改行以外の制御文字がない |
+| 列 | 各行がちょうど 16 列で、空の列がない（値がない列は `-`） |
+| `version`・`event` | `1`。`start` / `end` / `interrupted` のいずれか |
+| `run_id`・`recorded_at`・`boot_id` | `<8 桁>_<6 桁>_<数字>`・`YYYY-MM-DDThh:mm:ss±hhmm`・UUID（小文字の 16 進数） |
+| `git_sha`・`zip_sha256`・メモリの 3 列 | `-` または 40 桁の 16 進数・`-` または 64 桁の 16 進数・`-` または整数 |
+| `log_dir` | `-` ではない |
+| `start` | `result`・`exit_code`・`detail` が `-`、`elapsed_sec` が整数 |
+| `end` | `result` が `success`（`exit_code` 0）/ `failure`（0 以外）/ `interrupted`（0 以外、`detail` が `SIGINT` か `SIGTERM`）。`exit_code` は 0〜255、`elapsed_sec` は整数。`interrupted` 以外の `detail` は `-` |
+| `interrupted` | `result` が `vm_swap_or_reboot` / `abnormal_exit`、`exit_code`・`elapsed_sec` が `-`、`detail` が `detected_by=<別の run_id>` |
+| 同じ `run_id` の組み合わせ | `start`・`end`・`interrupted` はそれぞれ 1 件まで。`end`・`interrupted` は `start` より後の行で、`start` と同じ `boot_id`。`end` と `interrupted` の両方はない。今回の実行 ID の記録がまだない |
+
+`start` だけで `end`・`interrupted` のない実行は、状態ファイルを手動で別名に移した場合に残るため許容する（前回の実行の状態ファイルがある場合は、その実行についてだけ「`start` が 1 件、`end` が 0 件」を確認する）。
+無関係な `run_id` の行が壊れている場合も停止する。履歴は 1 実行あたり 2 行（数百バイト）のため、毎回全体を検証する。
+
+状態ファイルのキー:
+
+| キー | 内容 |
+| --- | --- |
+| `format_version` | 形式のバージョン（`1`） |
+| `run_id`・`boot_id`・`git_sha` | 実行 ID・実行した起動の boot_id・使用するコミット（確定前は `-`） |
+| `pid`・`pid_starttime` | 実行主体（`run_pipeline.sh`）の PID と、`/proc/PID/stat` の starttime（PID の再利用の判別に使う） |
+| `started_at`・`started_epoch` | 開始時刻 |
+| `step`・`updated_at` | 現在のステップ・更新時刻（各ステップの開始時に更新） |
+| `log_dir` | ログディレクトリ |
+| `phase`・`exit_code` | 通常は `running`・`-`。`end` を履歴に書けなかった場合だけ `finished` と終了コード |
+
+記録しないもの: 認証情報、サインイン URL、ライセンスの内容、コマンドライン引数。
+
+**前回の実行が完了していない場合**（状態ファイルが残っている）。次回の事前確認で、状態ファイルの形式・権限、履歴の `start`・`end`・`interrupted`、
+現在の boot_id、前回の PID・starttime を確認する。
+
+| 状況 | 動作 |
+| --- | --- |
+| boot_id が現在と異なる | 「VM 交換・再起動による中断の可能性」として `interrupted`（`vm_swap_or_reboot`）を記録し、状態ファイルを片付けて実行を続ける |
+| 同じ boot_id で、前回の PID のプロセスがない、または別のプロセスに再利用されている（starttime が異なる） | 「前回実行の異常終了の可能性」として `interrupted`（`abnormal_exit`）を記録し、続ける。再利用されたプロセスには何もしない |
+| 同じ boot_id で、同じ PID・starttime のプロセスが存在する | 前回の実行が終了していない可能性があるため 60 で停止（シグナルは送らない） |
+| 既に `interrupted` を記録済み | 重複して記録せず、状態ファイルを片付けて続ける |
+| 状態ファイルが壊れている・形式が不明・シンボリックリンク・権限や所有者が不正、履歴と整合しない（`start` がない、`end` がある、`end` を書けなかった記録がある）、履歴の見出し行・レコード・権限が不正（「履歴の検証」を参照）、現在の boot_id を読めない | 60 で停止し、手動での確認を案内する（自動では削除・上書きしない） |
+
+ロックを取得できたことや boot_id が同じことだけでは、前回の実行が終了したと断定しない（記録は「可能性」として残す）。
+
+**60 で停止した場合の確認方法**（Muse）:
+
+```bash
+cat /home/hatch/workspace/state/cc-muse/pipeline-current.state
+tail -n 5 /home/hatch/workspace/state/cc-muse/pipeline-history.tsv
+ps -o pid,lstart,args -p <状態ファイルの pid>
+```
+
+前回の実行が動いていないことを確認したうえで、状態ファイルを別名に移してから再実行する（記録として残す。削除はしない）。
+
+```bash
+mv /home/hatch/workspace/state/cc-muse/pipeline-current.state /home/hatch/workspace/state/cc-muse/pipeline-current.state.checked-$(date +%Y%m%d_%H%M%S)
+```
+
+履歴の見出し行・レコード・権限が不正な場合も、表示された行番号と理由をもとに内容を確認し、別名に移すか（新しい履歴は次回の実行が作る）、権限を 0600 に戻す（スクリプトは変更しない）。
+
+**ログの権限**: 新しく作るログディレクトリ（実行ごと）は 0700、`pipeline.log`・`summary.txt`・各 `*.stdout.log` は 0600。
+Unity の `-logFile`・Blender のログは 0700 のディレクトリの中に置くことで保護する。親ディレクトリ（`logs/cc-muse/pipeline`）は、
+新規作成する場合だけ 0700 にする。既存の親ディレクトリ（Muse では 2770）と既存のログは変更しない。親ディレクトリが
+シンボリックリンク、所有者が実行ユーザーでない場合は 60 で停止する。既存の親ディレクトリにその他（other）の権限がある場合（例: 755）は、変更せず警告して続ける。
+
+#### Muse での検証結果（STEP 10-3a、コミット `00260b2`）
+
+**STEP 10-3a の主要な Muse 実機検証は合格した**（異常終了（198）と正常終了（0）の履歴記録、ログの権限）。以下は Muse 実機での確認結果。
+開発コンテナのスタブによるテスト（`test_run_pipeline_history.sh` の 59 ケース、すべて成功）とは区別して記載する。
+
+**第 1 段階: 異常終了の履歴記録（2026-12-11）**
+
+| 項目 | 結果 |
+| --- | --- |
+| ライセンスの判定 | 無効（74） |
+| パイプライン | 終了コード 198、実行時間 4 秒（run_id `20261211_234006_3322`） |
+| 履歴 | `start`・`end` が各 1 件、`end` は `result=failure`・`exit_code=198`、全レコード 16 列 |
+| 状態ファイル | `pipeline-current.state` は削除済み |
+| 後片付け | 両方のロックを解放、関連プロセスの残留なし、Git はクリーン、WebGL の ZIP は変更なし |
+| ログの権限 | 既存の親ディレクトリ 2770（変更なし）、新しい実行ごとのディレクトリ 0700、`pipeline.log`・`summary.txt` 0600。`unity_startup_check.log`（Unity の `-logFile`）は 0660 だが、0700 のディレクトリの中にある。既存のログの権限・内容は変更なし |
+
+**第 2 段階: 正常終了の履歴記録（2026-12-12）**
+
+事前に Unity ライセンスを復旧した（終了コード 0、Unity Personal・Assigned、`verified`、`license_recovery=completed`）。
+
+| 項目 | 結果 |
+| --- | --- |
+| パイプライン | 終了コード 0、実行時間 318 秒、全ステップ成功（run_id `20261212_002638_9498`） |
+| WebGL ビルド | 267 秒。`summary.txt`: ピークメモリ 1,642 MiB、最小 MemAvailable 333 MiB、最大スワップ使用量 591 MiB |
+| ZIP | 4,011,903 バイト、17 ファイル、testzip 正常、SHA256 `8ff64afb3e5ba602dc23a681414e44b844af289d1268ec1ca0d8cb4e484ffac4` |
+| 履歴 | `start`・`end` が各 1 件、`result=success`・`exit_code=0`、WebGL のピークメモリ 1,641 MiB・最小 MemAvailable 332 MiB・最大スワップ 590 MiB、ZIP の SHA256 を記録。第 1 段階の `failure`・198 の記録も保持 |
+| 最終確認 | 履歴は全レコード 16 列・ファイル 0600、`pipeline-current.state` は削除済み、新しいログディレクトリ 0700（`~/workspace/logs/cc-muse/pipeline/20261212_002638_9498/`）、`pipeline.log`・`summary.txt` 0600、両方のロックを解放、関連プロセスの残留なし、Git はクリーン、boot_id は実行の前後で同じ |
+
+**メモリ値の差（1 MiB）について**: 第 2 段階では、`summary.txt` の WebGL ビルドの値（ピーク 1,642 MiB・最小 MemAvailable 333 MiB・最大スワップ 591 MiB）と、
+履歴の値（1,641・332・590 MiB）がそれぞれ 1 MiB 異なる。上記は実測値をそのまま記録したもの。実装を読むと、両者は同じ測定値（KiB、WebGL ビルドの監視結果
+`LAST_PEAK_KIB` などを `WEBGL_*_KIB` に複写したもの）から換算しており、換算の方法だけが異なる:
+`summary.txt` は `fmt_mib`（awk の `printf "%.0f"`、四捨五入）、履歴は `kib_to_mib`（Bash の整数除算 `/ 1024`、切り捨て）。
+KiB の値の端数が 0.5 MiB（512 KiB）以上であれば、表示は 1 MiB 異なる。3 つの値がすべて履歴の方が 1 MiB 小さいことはこの説明と矛盾しないが、
+元の KiB の値は記録していないため、原因として断定はしていない（実装は変更していない）。
+
+**Muse 実機で未検証**（開発コンテナのスタブによるテストでのみ確認）:
+
+- VM 交換後の未完了の実行の検知（boot_id の不一致による `vm_swap_or_reboot`）
+- 同じ boot での異常終了の検知（`abnormal_exit`。PID の再利用の判別を含む）
+- 実際の SIGINT・SIGTERM による中断時の履歴の記録（`end` の `result=interrupted`）
+- 不正な履歴・状態ファイルの拒否（60 で停止し、変更しないこと）
+- run_id の重複の拒否
 
 ### 実行中のプロセスの確認
 
@@ -875,7 +1027,14 @@ Unity の終了コードが `198` の場合、またはログにライセンス�
 
 ```bash
 bash scripts/tests/test_run_pipeline_restore_lock.sh   # 環境復旧との排他・案内（Claude Code の作業コンテナ専用）
+bash scripts/tests/test_run_pipeline_history.sh        # 実行履歴・中断の検知・ログの権限（同上）
 ```
+
+`test_run_pipeline_history.sh` は、start・end（正常・失敗・198）、SIGINT・SIGTERM（テストが起動したパイプラインにだけ送る）、前回の boot_id の不一致、
+同じ boot での終了記録なし、PID の再利用、同じ識別情報のプロセスの存在、状態ファイルの破損・形式・権限・所有者・シンボリックリンク、
+履歴との不一致、`interrupted` の重複防止、ロックの競合、履歴の書き込み失敗、状態の原子的な更新、新規ログの権限、既存ログの非変更、
+履歴レコードの検証（列数の不足・超過、version・event・run_id・boot_id・exit_code の不正、必須の列の欠落、start・end・interrupted の重複、
+end と interrupted の併存、過去の正しい interrupted の許容、無関係な run_id の壊れた行、実行中に壊された履歴、不正時に履歴・状態ファイルを変更しないこと）を確認する。
 
 Unity（`unity-run`）と Blender をスタブに置き換え、テスト用の一時ディレクトリに偽の `/home/hatch` と boot_id を作って `run_pipeline.sh` を実際に実行する。
 ロックの取得順序と保持、競合（復旧のロック・パイプラインのロック・同時起動・実行中の `restore_environment.sh`）、子プロセスへの fd 8・9 の非継承、
