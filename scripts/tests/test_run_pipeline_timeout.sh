@@ -49,6 +49,8 @@ trap cleanup_all EXIT
 #     license : 終了しない。SIGTERM を受けるとログにライセンスエラーを書いて 198 で終了する
 #     sleep:N : N 秒後に正常に処理を続ける
 #     escape  : 別のセッションに sleep を残してから（R/escaped.pid）、SIGTERM で終了する
+#     leader_exits : 同じグループに子プロセス（R/child.pid）を残し、2.5 秒後にリーダーだけが正常に終了する
+#     leader_dies_child_ignores : 同じグループに SIGTERM を無視する子プロセス（R/child.pid）を残し、リーダーは SIGTERM で終了する
 #   停止した処理の PID を R/pid-<処理> に、停止し始めたことを R/hanging-<処理> に書く
 # ----------------------------------------------------------------------------
 STUB="${WORK}/stub"
@@ -68,6 +70,17 @@ hang_if_requested() {
         escape)
             setsid sleep 300 </dev/null >/dev/null 2>&1 &
             echo $! >"${STUB_ROOT}/escaped.pid"
+            trap 'exit 143' TERM ;;
+        leader_exits)
+            # 同じグループに子プロセスを残してリーダーだけが正常に終了する
+            ( trap 'exit 143' TERM; while :; do sleep 0.2; done ) </dev/null >/dev/null 2>&1 &
+            echo $! >"${STUB_ROOT}/child.pid"
+            sleep 2.5
+            return 0 ;;
+        leader_dies_child_ignores)
+            # リーダーは SIGTERM で終了し、同じグループの子プロセスは SIGTERM を無視する
+            ( trap '' TERM; while :; do sleep 0.2; done ) </dev/null >/dev/null 2>&1 &
+            echo $! >"${STUB_ROOT}/child.pid"
             trap 'exit 143' TERM ;;
     esac
     : >"${STUB_ROOT}/hanging-${what}"
@@ -302,7 +315,8 @@ timeout_case() {
     EXTRA_ENV=("${var}=2")
     run_pipeline
     EXTRA_ENV=()
-    expect_timeout "${step}" 2 "SIGTERM で停止した"
+    expect_timeout "${step}" 2 "SIGTERM で停止した（SIGKILL は送っていない）"
+    out_lacks "SIGKILL を送ります"
     pid_gone "${R}/pid-${what}" "停止した処理"
     artifacts_unchanged
     case_end
@@ -441,6 +455,120 @@ signal_case() {
 }
 signal_case signal_int INT 130
 signal_case signal_term TERM 143
+
+# ----------------------------------------------------------------------------
+# 停止対象の同一性（PID・PGID の再利用は、テスト用の失敗点 CC_MUSE_PIPELINE_TEST_FAIL_AT で模擬する）
+# ----------------------------------------------------------------------------
+# テストが起動したスタブ（同一性を確認できず停止されなかったもの）を後片付けする
+kill_own_stub() { local p; p="$(cat "$1" 2>/dev/null)"; [[ -n "${p}" ]] && kill -KILL "${p}" 2>/dev/null; sleep 0.3; true; }
+still_alive() { local p; p="$(cat "$1" 2>/dev/null)"; [[ -n "${p}" ]] && ! proc_gone "${p}" && ok "$2 は停止されていない（シグナルを送っていない）" || ng "$2 が停止された"; }
+
+# グループを確定できない（リーダーを直接停止する経路）: SIGTERM で終了したリーダーに SIGKILL を送らない
+if selected leader_direct_term_no_kill; then
+    case_begin leader_direct_term_no_kill
+    echo term >"${R}/hang-startup_check"
+    EXTRA_ENV=(CC_MUSE_TIMEOUT_UNITY_STARTUP_SEC=2 CC_MUSE_PIPELINE_TEST_FAIL_AT=pgid_unconfirmed)
+    run_pipeline
+    EXTRA_ENV=()
+    expect_timeout "2b. Unity 起動確認・ライセンスエラー検知" 2 "SIGTERM で停止した（SIGKILL は送っていない）"
+    out_has "リーダー（PID"
+    out_lacks "SIGKILL を送ります"
+    pid_gone "${R}/pid-startup_check" "リーダー"
+    case_end
+fi
+
+# グループリーダーが先に正常終了し、同じグループに子プロセスが残る → 記録済みのメンバーで同一性を確認して停止し、続行（0）
+if selected leader_exits_first; then
+    case_begin leader_exits_first
+    echo leader_exits >"${R}/hang-blender"
+    run_pipeline
+    rc_is 0
+    out_has "コマンドの終了後もプロセスが残っています"
+    out_has "のプロセスを停止します"
+    pid_gone "${R}/child.pid" "残った子プロセス"
+    case_end
+fi
+
+# タイムアウトでリーダーは SIGTERM で終了、子プロセスは SIGTERM を無視 → 記録済みの子で同一性を確認して SIGKILL
+if selected leader_dies_child_killed; then
+    case_begin leader_dies_child_killed
+    echo leader_dies_child_ignores >"${R}/hang-SampleHouseBuilder.Run"
+    EXTRA_ENV=(CC_MUSE_TIMEOUT_UNITY_SCENE_SEC=3)
+    run_pipeline
+    EXTRA_ENV=()
+    expect_timeout "4. Unity（シーン生成）" 3 "SIGTERM から 15 秒以内に停止しなかったため SIGKILL で停止した"
+    pid_gone "${R}/pid-SampleHouseBuilder.Run" "リーダー"
+    pid_gone "${R}/child.pid" "SIGTERM を無視した子プロセス"
+    case_end
+fi
+
+# 同一性を確認できない場合の共通確認（シグナルを送らず、67・停止未完了を報告し、状態ファイル・ロックは整理する）
+#   expect_refused <ステップ> <上限>
+expect_refused() {
+    expect_timeout "$1" "$2" "$3"
+    out_has "停止未完了: 停止できなかったプロセスが残っています"
+    summary_has "停止未完了: 停止できなかったプロセスが残っています"
+}
+
+# 停止の直前に PID が再利用された（リーダー・グループとも記録と一致しない）→ シグナルを送らない
+if selected pid_reused_before_stop; then
+    case_begin pid_reused_before_stop
+    echo term >"${R}/hang-startup_check"
+    EXTRA_ENV=(CC_MUSE_TIMEOUT_UNITY_STARTUP_SEC=2 CC_MUSE_PIPELINE_TEST_FAIL_AT=leader_reused_before_stop)
+    run_pipeline
+    EXTRA_ENV=()
+    expect_refused "2b. Unity 起動確認・ライセンスエラー検知" 2 "停止対象が起動したプロセス（グループ）と同一であることを確認できないため、シグナルを送らなかった"
+    out_has "起動したグループと同一であることを確認できないため、シグナルを送りません"
+    out_lacks "のプロセスを停止します"
+    still_alive "${R}/pid-startup_check" "スタブ"
+    kill_own_stub "${R}/pid-startup_check"
+    case_end
+fi
+
+# SIGTERM の後に PID が再利用された（SIGTERM を無視して残ったプロセスが記録と一致しない）→ SIGKILL を送らない
+if selected pid_reused_after_term; then
+    case_begin pid_reused_after_term
+    echo ignore >"${R}/hang-startup_check"
+    EXTRA_ENV=(CC_MUSE_TIMEOUT_UNITY_STARTUP_SEC=2 CC_MUSE_PIPELINE_TEST_FAIL_AT=leader_reused_after_term)
+    run_pipeline
+    EXTRA_ENV=()
+    expect_refused "2b. Unity 起動確認・ライセンスエラー検知" 2 "SIGTERM の後、停止対象の同一性を確認できなくなったため、SIGKILL を送らなかった"
+    out_has "のプロセスを停止します"
+    out_has "SIGKILL を送りません"
+    out_lacks "SIGKILL を送ります"
+    still_alive "${R}/pid-startup_check" "SIGTERM を無視したスタブ"
+    kill_own_stub "${R}/pid-startup_check"
+    case_end
+fi
+
+# PGID の再利用の疑い（リーダーの終了後に残ったメンバーが記録と一致しない）→ 停止せず、残留を記録して続行
+if selected pgid_reuse_suspected; then
+    case_begin pgid_reuse_suspected
+    echo leader_exits >"${R}/hang-blender"
+    EXTRA_ENV=(CC_MUSE_PIPELINE_TEST_FAIL_AT=pgid_reuse)
+    run_pipeline
+    EXTRA_ENV=()
+    out_has "コマンドの終了後もプロセスが残っています"
+    out_has "起動したグループと同一であることを確認できないため、シグナルを送りません"
+    summary_has "コマンドの終了後に残ったプロセスを停止できませんでした"
+    still_alive "${R}/child.pid" "残った子プロセス"
+    kill_own_stub "${R}/child.pid"
+    case_end
+fi
+
+# 停止対象の識別情報（/proc/PID/stat）を読めない → シグナルを送らない
+if selected identity_unreadable; then
+    case_begin identity_unreadable
+    echo term >"${R}/hang-WebGLBuilder.Run"
+    EXTRA_ENV=(CC_MUSE_TIMEOUT_WEBGL_SEC=2 CC_MUSE_PIPELINE_TEST_FAIL_AT=stop_identity_unreadable)
+    run_pipeline
+    EXTRA_ENV=()
+    expect_refused "5. Unity（WebGL ビルド）" 2 "停止対象が起動したプロセス（グループ）と同一であることを確認できないため、シグナルを送らなかった"
+    out_lacks "のプロセスを停止します"
+    still_alive "${R}/pid-WebGLBuilder.Run" "スタブ"
+    kill_own_stub "${R}/pid-WebGLBuilder.Run"
+    case_end
+fi
 
 # タイムアウトの後の実行は通常どおり（前回は終了を記録済みのため、未完了の検知をしない）
 if selected after_timeout_rerun; then
