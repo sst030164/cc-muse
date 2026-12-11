@@ -319,7 +319,7 @@ if want normal; then
     check_state check.unity_run OK
     check_state machine_id "${MID}"
     check_state machine_id_change first
-    check_state license_recovery not_implemented
+    check_state license_recovery not_needed
     [[ -f "${PROBE}/.cc-muse-license-probe" && -f "${PROBE}/ProjectSettings/ProjectVersion.txt" && -f "${PROBE}/Packages/manifest.json" && -d "${PROBE}/Assets" ]] \
         && ok "probe project created" || ng "probe project missing"
     expected="$(printf '%s\n' --reuid 0 --regid 65534 --clear-groups /home/hatch/bin/unity -batchmode -nographics -quit -projectPath "${PROBE}" -logFile "$(run_dir)unity_license_probe.log")"
@@ -346,10 +346,13 @@ fi
 if want unity198; then
     begin unity198
     export FAKE_UNITY_MODE=198
-    run
+    # 復旧を行わない従来の動作（--license-mode none）。既定の動作（復旧）は test_restore_integration.sh で確認する
+    run --license-mode none
     check_rc 74
     check_state license invalid
-    out_has "restore_unity_license.sh）はまだ実装されていない"
+    check_state license_recovery not_attempted
+    out_has "--license-mode none のため、復旧は行いません"
+    [[ ! -e "${STATE}/license-restore" ]] && ok "restore_unity_license.sh not invoked" || ng "license-restore state created"
     out_has "正規の手順で再認証"
     summary_has "Unity ライセンス: 無効"
     end_case
@@ -368,14 +371,14 @@ fi
 if want license_log; then
     begin license_log
     export FAKE_UNITY_MODE=licerr
-    run
+    run --license-mode none
     check_rc 74
     check_state license invalid
     out_has "ライセンスエラーを検知"
     end_case
     begin license_log_exit0
     export FAKE_UNITY_MODE=licerr0
-    run
+    run --check-only
     check_rc 74
     check_state license invalid
     end_case
@@ -971,10 +974,34 @@ if want options; then
     end_case
 
     begin bad_args
-    run --license-mode auto
+    run --license-mode bogus
+    check_rc 2
+    run --license-mode
+    check_rc 2
+    run --license-mode=split=x
     check_rc 2
     run --nope
     check_rc 2
+    [[ ! -e "${STATE}/environment-status.tsv" ]] && ok "no state written for bad args" || ng "state written for bad args"
+    end_case
+
+    begin license_mode_valid
+    run --license-mode auto
+    check_rc 0
+    check_state license_mode auto:split
+    check_state license_recovery not_needed
+    run --license-mode=interactive --skip-network
+    check_rc 0
+    check_state license_mode interactive:interactive
+    end_case
+
+    begin help
+    run --help
+    check_rc 0
+    out_has "--license-mode"
+    out_has "--user-ready"
+    out_has "--retry-activate"
+    out_has "130/143"
     end_case
 fi
 
@@ -1095,7 +1122,7 @@ if want machine_id; then
     run
     echo "fedcba9876543210fedcba9876543210" >"${ROOT}/etc/machine-id"
     export FAKE_UNITY_MODE=198
-    run
+    run --license-mode none
     check_rc 74
     out_has "machine-id が前回の記録から変化しています"
     end_case

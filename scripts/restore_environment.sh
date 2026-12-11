@@ -1,34 +1,52 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2317  # trap から呼ばれる関数を到達不能と誤検知するため
-# Muse の実行環境の確認と Unity ライセンスの判定（VM 交換後・ライセンスエラー時用）。
+# Muse の実行環境の確認・Unity ライセンスの判定・ライセンス復旧の統一の入口（VM 交換後・ライセンスエラー時用）。
 #
 # 使い方:
-#   scripts/restore_environment.sh [--check-only] [--skip-network] [--skip-unity] [-h|--help]
+#   scripts/restore_environment.sh [--check-only] [--skip-network] [--skip-unity]
+#                                  [--license-mode auto|interactive|split|none] [--user-ready] [--retry-activate] [-h|--help]
 #
-#   --check-only    確認だけを行う（パッケージの導入・認証・プロセスの終了・設定の変更をしない）
-#   --skip-network  GitHub への接続確認（git ls-remote）を省略する。SSH・Git の設定ファイルの確認は行う
-#   --skip-unity    Unity Editor によるライセンス確認を省略する（ライセンスは「未確認」として記録する）
-#   -h, --help      使い方を表示する
-#
-# 現時点ではライセンスの復旧（restore_unity_license.sh）は未実装のため、--check-only の有無に
-# かかわらず、ライセンスが無効なら復旧を行わずに終了コード 74 で停止する。
+#   --check-only      確認だけを行う（パッケージの導入・認証・プロセスの終了・設定の変更をしない。復旧も再開もしない）
+#   --skip-network    GitHub への接続確認（git ls-remote）を省略する。SSH・Git の設定ファイルの確認は行う
+#   --skip-unity      Unity Editor によるライセンス確認を省略する（ライセンスは「未確認」として記録する。復旧もしない）
+#   --license-mode M  ライセンスが無効な場合の動作（既定 auto）
+#                       auto        標準入力・標準出力が端末なら interactive、そうでなければ split
+#                       interactive restore_unity_license.sh run（対話モード）で復旧する
+#                       split       段階的に復旧する。ユーザーの操作が必要な時点で終了し、再実行で続きから再開する
+#                       none        復旧しない（無効なら終了コード 74。従来の動作）
+#   --user-ready      ブラウザで Unity ID にサインインできる状態であることを示す（split でサインイン URL を発行する。
+#                     interactive では準備完了の確認を省略する）
+#   --retry-activate  前回の license activate が失敗した復旧セッションで、activate を再実行することを明示する
+#                     （指定しなければ activate を自動では再試行しない）
+#   -h, --help        使い方を表示する
 #
 # 処理順序:
-#   1. 前提確認（必要コマンド、ログ・状態ディレクトリ、多重起動・run_pipeline.sh 実行中の確認）
+#   1. 前提確認（必要コマンド、ログ・状態ディレクトリ、ロックの取得: 多重起動・run_pipeline.sh 実行中の確認）
 #   2. 実行環境の確認（OS、machine-id、boot_id、永続領域、ディスク、Blender、Unity、unity-run、メモリ など）
 #   3. Git・SSH・GitHub 接続の確認（読み取りのみ。失敗は WARN）
-#   4. 実行中の Blender・Unity 関連プロセスの確認（終了させない）
-#   5. ライセンス確認（固定パスの最小プロジェクトで unity-run を起動し、有効・無効・判定不能を判定）
-#   6. 結果サマリー・状態ファイルの記録
+#   4. 進行中の復旧セッション（restore_unity_license.sh の状態ファイル）の確認。同じ boot_id で進行中なら、
+#      その続きから再開する（5・6 は行わない。各フェーズの確認は restore_unity_license.sh が行う）。
+#      boot_id が異なる記録（VM 交換・再起動の前）は再開せず、そのプロセスにも何もしない
+#   5. 実行中の Blender・Unity 関連プロセスの確認（終了させない）
+#   6. ライセンス確認（固定パスの最小プロジェクトで unity-run を起動し、有効・無効・判定不能を判定）
+#      有効なら復旧を行わずに終了する
+#   7. 無効なら復旧（restore_unity_license.sh を、取得済みのロックを引き継いで呼ぶ）:
+#      prepare（パッケージ・隔離環境）→ サインイン URL の表示 → サインインの完了待ち → activate → cleanup → verify
+#   8. 結果サマリー・状態ファイル・履歴の記録
 #
 # 終了コード:
-#   0        環境に問題がなく、ライセンスが有効（--skip-unity の場合はライセンス未確認）
+#   0        環境に問題がなく、ライセンスが有効（復旧して有効になった場合を含む。--skip-unity の場合は未確認）
 #   2        引数が不正
 #   70       前提確認の失敗（ロック取得不可、run_pipeline.sh 実行中、ログ・状態ディレクトリを作れない、想定外のエラー）
 #   71       環境確認の失敗（OS・ツール・バージョン・ディスク・永続領域・ライセンス確認用プロジェクト）
+#   72       復旧: 隔離環境（専用 D-Bus・一時キーリング・監視プロセス）の起動・検証の失敗
 #   73       Blender・Unity Editor・判別できない Unity 関連プロセスが実行中
-#   74       ライセンス無効（終了コード 198 またはログのライセンスエラー）
-#   75       ライセンス判定不能（タイムアウト、198 以外の失敗、ログなし）
+#   74       ライセンス無効で、復旧を行わなかった（--check-only・--license-mode none）
+#   75       ライセンス判定不能（タイムアウト、198 以外の失敗、ログなし。復旧後の verify で判定できない場合を含む）
+#   76       復旧の失敗（パッケージ導入・サインイン・有効化・verify の失敗、再開できない状態。次の手順を表示する）
+#   77       復旧: ユーザーの準備待ち（ブラウザでサインインできる状態にしてから --user-ready を付けて再実行する）
+#   78       復旧: ブラウザでのサインイン待ち（表示した URL でサインインした後に再実行する）
+#   79       復旧: 後片付けが必要・未完了（cleanup_pending。再実行で後片付けを再試行する）
 #   130/143  SIGINT / SIGTERM による中断
 
 set -Eeuo pipefail
@@ -58,15 +76,22 @@ readonly EXIT_OK=0
 readonly EXIT_ARGS=2
 readonly EXIT_PREREQ=70
 readonly EXIT_ENV=71
+readonly EXIT_ISOLATION=72
 readonly EXIT_PROCESS=73
 readonly EXIT_LICENSE_INVALID=74
 readonly EXIT_LICENSE_UNKNOWN=75
+readonly EXIT_RECOVERY_FAILED=76
+readonly EXIT_AWAIT_READY=77
+readonly EXIT_AWAIT_SIGNIN=78
+readonly EXIT_CLEANUP=79
+readonly LICENSE_SCRIPT="${SCRIPT_DIR}/restore_unity_license.sh"
 
 MEM_WARN_MIB=600
 PROBE_TIMEOUT_SEC=600
 VERSION_TIMEOUT_SEC=60
 GIT_TIMEOUT_SEC=60
 KILL_GRACE_SEC=15
+USER_READY_TIMEOUT_SEC=1800   # interactive で再開する場合の準備完了の確認
 
 # ============================================================================
 # テスト用のルート（テストでのみ使う）
@@ -88,6 +113,7 @@ if [[ -n "${CC_MUSE_RESTORE_TEST_ROOT:-}" ]]; then
     PROBE_TIMEOUT_SEC="$(_int_or_default "${CC_MUSE_RESTORE_TEST_PROBE_TIMEOUT:-}" "${PROBE_TIMEOUT_SEC}")"
     KILL_GRACE_SEC="$(_int_or_default "${CC_MUSE_RESTORE_TEST_KILL_GRACE:-}" "${KILL_GRACE_SEC}")"
     GIT_TIMEOUT_SEC="$(_int_or_default "${CC_MUSE_RESTORE_TEST_GIT_TIMEOUT:-}" "${GIT_TIMEOUT_SEC}")"
+    USER_READY_TIMEOUT_SEC="$(_int_or_default "${CC_MUSE_RESTORE_TEST_USER_READY_TIMEOUT:-}" "${USER_READY_TIMEOUT_SEC}")"
 fi
 
 # テスト用の停止点・失敗点（テスト用のルートを指定した場合だけ有効）
@@ -143,6 +169,7 @@ readonly STATUS_FILE="${STATE_DIR}/environment-status.tsv"
 readonly HISTORY_FILE="${STATE_DIR}/machine-id-history.tsv"
 readonly PROBE_TESTS_ROOT="${HATCH_ROOT}/workspace/tests/cc-muse"
 readonly PROBE_DIR="${PROBE_TESTS_ROOT}/license-probe"
+readonly LR_STATE_FILE="${STATE_DIR}/license-restore/current.state"   # restore_unity_license.sh の状態（読み取りのみ）
 
 # ============================================================================
 # 実行時の状態
@@ -164,10 +191,27 @@ MACHINE_ID=""
 PREV_MACHINE_ID=""
 MACHINE_ID_CHANGE="unknown"   # changed / unchanged / first / unknown
 BOOT_ID=""
-LICENSE_STATE="not_run"       # valid / invalid / undeterminable / unchecked / not_run / interrupted
+LICENSE_STATE="not_run"       # valid / invalid / undeterminable / unchecked / not_run / interrupted / running / recovering
+LICENSE_MODE="auto"           # --license-mode
+LICENSE_MODE_GIVEN=0
+EFFECTIVE_MODE=""             # interactive / split / none（auto を解決したもの）
+USER_READY=0
+RETRY_ACTIVATE=0
+# 復旧の結果（状態ファイルの license_recovery、履歴の recovery 列）:
+#   not_run（確認・判定の前に終了）/ not_needed（有効）/ not_attempted（無効だが --check-only・none）/ skipped（--skip-unity）/
+#   awaiting_user_ready（77）/ awaiting_signin（78）/ completed（復旧して有効）/ failed（76）/ isolation_failed（72）/
+#   cleanup_pending（79）/ undeterminable（75）/ interrupted（130・143）
+RECOVERY="not_run"
+RECOVERY_DETAIL=""
+RECOVERY_CHILD_RC=""          # 最後に呼んだ restore_unity_license.sh の終了コード
+RECOVERY_CHILD_CMD=""         # 最後に呼んだサブコマンド
+RECOVERY_STEPS=()             # 呼んだサブコマンドと終了コード（サマリー用）
+LR_STATUS="none"              # none / ok / invalid / boot_mismatch（復旧セッションの状態ファイル）
+LR_ERROR=""
+LR_SESSION=""; LR_PHASE=""; LR_BOOT=""; LR_ACT_STATE=""; LR_REASON=""; LR_LOGIN_ATTEMPTS=""
 NOTES=()
 
-usage() { sed -n '3,32p' "${SCRIPT_PATH}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,/^# *130\/143/p' "${SCRIPT_PATH}" | sed 's/^# \{0,1\}//'; }
 
 add_note() { NOTES+=("$*"); }
 
@@ -180,9 +224,14 @@ exit_meaning() {
         2) echo "引数が不正" ;;
         70) echo "前提確認の失敗" ;;
         71) echo "環境確認の失敗" ;;
+        72) echo "ライセンス復旧の隔離環境の起動・検証の失敗" ;;
         73) echo "Blender・Unity 関連プロセスが実行中" ;;
-        74) echo "Unity のライセンスが無効" ;;
+        74) echo "Unity のライセンスが無効（復旧は行っていません）" ;;
         75) echo "Unity のライセンスを判定できません" ;;
+        76) echo "ライセンス復旧の失敗" ;;
+        77) echo "ライセンス復旧: ユーザーの準備待ち" ;;
+        78) echo "ライセンス復旧: ブラウザでのサインイン待ち" ;;
+        79) echo "ライセンス復旧: 後片付けが必要・未完了" ;;
         130) echo "SIGINT による中断" ;;
         143) echo "SIGTERM による中断" ;;
         *) echo "不明" ;;
@@ -196,6 +245,24 @@ license_label() {
         undeterminable) echo "判定不能" ;;
         unchecked) echo "未確認（--skip-unity）" ;;
         interrupted) echo "中断（判定なし）" ;;
+        recovering) echo "復旧中（復旧セッションの完了後に verify で判定します）" ;;
+        *) echo "未実施" ;;
+    esac
+}
+
+recovery_label() {
+    case "$1" in
+        not_needed) echo "不要（ライセンスは有効）" ;;
+        not_attempted) echo "行っていません（--check-only または --license-mode none）" ;;
+        skipped) echo "行っていません（--skip-unity）" ;;
+        awaiting_user_ready) echo "ユーザーの準備待ち" ;;
+        awaiting_signin) echo "ブラウザでのサインイン待ち" ;;
+        completed) echo "完了（verify で有効を確認）" ;;
+        failed) echo "失敗" ;;
+        isolation_failed) echo "隔離環境の起動・検証の失敗" ;;
+        cleanup_pending) echo "後片付けが必要・未完了" ;;
+        undeterminable) echo "復旧後のライセンスを判定できません" ;;
+        interrupted) echo "中断" ;;
         *) echo "未実施" ;;
     esac
 }
@@ -228,6 +295,13 @@ print_summary() {
         if [[ -n "${PROBE_EXIT_CODE}" ]]; then
             echo "Unity 起動     : 終了コード ${PROBE_EXIT_CODE}、${LAST_DURATION} 秒、ピークメモリ $(fmt_mib "${LAST_PEAK_KIB}")、最小 MemAvailable $(fmt_mib "${LAST_MIN_AVAIL_KIB}")"
         fi
+        echo "ライセンス復旧 : $(recovery_label "${RECOVERY}")${RECOVERY_DETAIL:+（${RECOVERY_DETAIL}）}（--license-mode ${LICENSE_MODE}${EFFECTIVE_MODE:+ → ${EFFECTIVE_MODE}}）"
+        if [[ -n "${LR_SESSION}" ]]; then
+            echo "復旧セッション : ${LR_SESSION}（状態 ${LR_PHASE:-?}）"
+        fi
+        for item in "${RECOVERY_STEPS[@]+"${RECOVERY_STEPS[@]}"}"; do
+            echo "- restore_unity_license.sh ${item}"
+        done
         echo
         echo "項目 | 結果 | 説明"
         for row in "${CHECK_ROWS[@]+"${CHECK_ROWS[@]}"}"; do
@@ -264,7 +338,13 @@ write_state() {
         printf 'machine_id_change\t%s\n' "${MACHINE_ID_CHANGE}"
         printf 'license\t%s\n' "${LICENSE_STATE}"
         printf 'license_detail\t%s\n' "$(sanitize_value "${LICENSE_DETAIL}")"
-        printf 'license_recovery\t%s\n' "not_implemented"
+        printf 'license_mode\t%s\n' "${LICENSE_MODE}${EFFECTIVE_MODE:+:${EFFECTIVE_MODE}}"
+        printf 'license_recovery\t%s\n' "${RECOVERY}"
+        printf 'license_recovery_detail\t%s\n' "$(sanitize_value "${RECOVERY_DETAIL}")"
+        printf 'license_recovery_session\t%s\n' "${LR_SESSION}"
+        printf 'license_recovery_phase\t%s\n' "${LR_PHASE}"
+        printf 'license_recovery_last_command\t%s\n' "${RECOVERY_CHILD_CMD}"
+        printf 'license_recovery_exit_code\t%s\n' "${RECOVERY_CHILD_RC}"
         printf 'unity_exit_code\t%s\n' "${PROBE_EXIT_CODE}"
         if [[ -n "${PROBE_EXIT_CODE}" ]]; then
             printf 'unity_duration_sec\t%s\nunity_peak_rss_kib\t%s\nunity_min_mem_available_kib\t%s\n' \
@@ -289,7 +369,7 @@ write_state() {
             fi
             chmod 0600 -- "${HISTORY_FILE}" 2>/dev/null || true
             printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$(sanitize_value "${MACHINE_ID}")" \
-                "$(sanitize_value "${BOOT_ID}")" "${LICENSE_STATE}" "none" "${RUN_ID}" >>"${HISTORY_FILE}" \
+                "$(sanitize_value "${BOOT_ID}")" "${LICENSE_STATE}" "${RECOVERY}" "${RUN_ID}" >>"${HISTORY_FILE}" \
                 || err "machine-id の履歴に追記できませんでした: ${HISTORY_FILE}"
         fi
     fi
@@ -330,7 +410,7 @@ on_exit() {
     if [[ -n "${GIT_TMP}" && -f "${GIT_TMP}" ]]; then rm -f -- "${GIT_TMP}"; fi
     if (( FINISHED == 0 )); then
         case "${status}" in
-            0|2|70|71|73|74|75|130|143) ;;
+            0|2|70|71|72|73|74|75|76|77|78|79|130|143) ;;
             *) err "想定外の終了（終了コード ${status}）のため、終了コード ${EXIT_PREREQ} とします"; status="${EXIT_PREREQ}" ;;
         esac
         if [[ "${LICENSE_STATE}" == running ]]; then
@@ -338,6 +418,11 @@ on_exit() {
             LICENSE_DETAIL="ライセンス確認の途中で終了しました（起動したプロセスグループは停止済み）"
         elif [[ "${LICENSE_STATE}" == not_run && -n "${INTERRUPTED}" ]]; then
             LICENSE_STATE=interrupted
+        fi
+        if [[ -n "${INTERRUPTED}" && -n "${RECOVERY_CHILD_CMD}" ]]; then
+            RECOVERY=interrupted
+            read_lr_session   # 子（restore_unity_license.sh）の中断後の状態を記録する（読み取りのみ）
+            add_note "ライセンス復旧の途中で中断しました（復旧セッションの状態: ${LR_PHASE:-なし}）。再実行すると続きから再開します。状態は scripts/restore_unity_license.sh status で確認できます"
         fi
         add_note "処理は完了していません（ステップ: ${CURRENT_STEP}）"
         print_summary "${status}"
@@ -360,6 +445,27 @@ parse_args() {
             --check-only) CHECK_ONLY=1 ;;
             --skip-network) SKIP_NETWORK=1 ;;
             --skip-unity) SKIP_UNITY=1 ;;
+            --license-mode)
+                if (( $# < 2 )); then
+                    printf '%s\n' "[restore_environment] ERROR: --license-mode には auto・interactive・split・none のいずれかを指定してください" >&2
+                    FINISHED=1; exit "${EXIT_ARGS}"
+                fi
+                case "$2" in
+                    auto|interactive|split|none) LICENSE_MODE="$2"; LICENSE_MODE_GIVEN=1 ;;
+                    *)
+                        printf '%s\n' "[restore_environment] ERROR: --license-mode には auto・interactive・split・none のいずれかを指定してください" >&2
+                        FINISHED=1; exit "${EXIT_ARGS}" ;;
+                esac
+                shift ;;
+            --license-mode=*)
+                case "${1#--license-mode=}" in
+                    auto|interactive|split|none) LICENSE_MODE="${1#--license-mode=}"; LICENSE_MODE_GIVEN=1 ;;
+                    *)
+                        printf '%s\n' "[restore_environment] ERROR: --license-mode には auto・interactive・split・none のいずれかを指定してください" >&2
+                        FINISHED=1; exit "${EXIT_ARGS}" ;;
+                esac ;;
+            --user-ready) USER_READY=1 ;;
+            --retry-activate) RETRY_ACTIVATE=1 ;;
             -h|--help) usage; FINISHED=1; exit "${EXIT_OK}" ;;
             *)
                 printf '%s\n' "[restore_environment] ERROR: 不明な引数です（--help で使い方を表示）" >&2
@@ -368,6 +474,23 @@ parse_args() {
         esac
         shift
     done
+    resolve_license_mode
+}
+
+# --license-mode auto を解決する（--check-only・--skip-unity では復旧しない）
+resolve_license_mode() {
+    local tty=0
+    if (( CHECK_ONLY == 1 || SKIP_UNITY == 1 )); then
+        EFFECTIVE_MODE=none
+        return 0
+    fi
+    case "${LICENSE_MODE}" in
+        auto)
+            if [[ -t 0 && -t 1 ]]; then tty=1; fi
+            [[ -n "${TEST_ROOT}" && -n "${CC_MUSE_RESTORE_TEST_ASSUME_TTY:-}" ]] && tty=1
+            if (( tty == 1 )); then EFFECTIVE_MODE="interactive"; else EFFECTIVE_MODE="split"; fi ;;
+        *) EFFECTIVE_MODE="${LICENSE_MODE}" ;;
+    esac
 }
 
 prereq_fail() {
@@ -417,8 +540,13 @@ step_prerequisites() {
     log "ログ: ${RUN_LOG_DIR}"
     [[ -z "${TEST_ROOT}" ]] || warn "テスト用のルートで実行しています: ${TEST_ROOT}"
     (( CHECK_ONLY == 1 )) && log "--check-only: 確認だけを行います（パッケージの導入・認証・プロセスの終了・設定の変更は行いません）"
-    if (( CHECK_ONLY == 0 )); then
-        log "ライセンスの復旧（restore_unity_license.sh）は未実装のため、確認と判定だけを行います"
+    if (( CHECK_ONLY == 1 )); then
+        (( LICENSE_MODE_GIVEN == 1 || USER_READY == 1 || RETRY_ACTIVATE == 1 )) \
+            && warn "--check-only のため、--license-mode・--user-ready・--retry-activate は使いません（復旧・再開は行いません）"
+    elif (( SKIP_UNITY == 1 )); then
+        log "--skip-unity: ライセンスの判定と復旧は行いません"
+    else
+        log "ライセンスが無効な場合の動作: --license-mode ${LICENSE_MODE}（${EFFECTIVE_MODE}）"
     fi
 
     # 状態ディレクトリと多重起動の防止
@@ -928,7 +1056,7 @@ check_processes() {
 }
 
 step_processes() {
-    CURRENT_STEP="4. 実行中のプロセスの確認"
+    CURRENT_STEP="5. 実行中のプロセスの確認"
     section "${CURRENT_STEP}"
     check_processes "" || true
     test_hook after_process_check
@@ -939,7 +1067,7 @@ step_processes() {
 # ============================================================================
 STEP_RC=0
 step_license() {
-    CURRENT_STEP="5. ライセンス確認"
+    CURRENT_STEP="6. ライセンス確認"
     STEP_RC=0
     section "${CURRENT_STEP}"
     if (( SKIP_UNITY == 1 )); then
@@ -981,11 +1109,371 @@ guide_license_invalid() {
     if [[ "${MACHINE_ID_CHANGE}" == changed ]]; then
         err "machine-id が前回の記録から変化しています（$(short_hash "${PREV_MACHINE_ID}") → $(short_hash "${MACHINE_ID}")）。VM 交換によりライセンスが無効化された可能性があります。"
     fi
-    err "ライセンスの復旧処理（restore_unity_license.sh）はまだ実装されていないため、このスクリプトは復旧を行いません。"
-    err "docs/environment.md「Unity ライセンス運用」に従い、Unity CLI による正規の手順で再認証してください（ブラウザでのユーザー操作が必要）。"
-    err "machine-id の変更やライセンス認証の回避は行わないでください。再認証の後に、もう一度このスクリプトで確認してください:"
-    err "  scripts/restore_environment.sh --check-only"
-    add_note "ライセンスが無効です。復旧処理（restore_unity_license.sh）は未実装のため、正規の手順で手動で再認証してください（docs/environment.md「Unity ライセンス運用」）"
+    if (( CHECK_ONLY == 1 )); then
+        err "--check-only のため、復旧は行いません。復旧するには、オプションを付けずに実行してください（ブラウザでのサインインが必要です）:"
+    else
+        err "--license-mode none のため、復旧は行いません。復旧するには、--license-mode を付けずに実行してください（ブラウザでのサインインが必要です）:"
+    fi
+    err "  scripts/restore_environment.sh"
+    err "復旧では Unity CLI による正規の手順で再認証します（docs/environment.md「Unity ライセンス運用」）。machine-id の変更やライセンス認証の回避は行わないでください。"
+    local why="--license-mode none"
+    (( CHECK_ONLY == 1 )) && why="--check-only"
+    add_note "ライセンスが無効です。復旧は行っていません（${why}）。scripts/restore_environment.sh で復旧できます"
+}
+
+# ============================================================================
+# 7. ライセンスの復旧（restore_unity_license.sh の呼び出しと再開）
+# ============================================================================
+readonly LR_PHASES=" preparing prepared login_started logged_in activated cleaned verified aborted cleanup_pending "
+
+# 復旧セッションの状態ファイルを読む（読み取りのみ。書き手は restore_unity_license.sh だけ）。
+# LR_STATUS: none / ok / invalid / boot_mismatch
+read_lr_session() {
+    local f="${LR_STATE_FILE}" v
+    LR_STATUS=none; LR_ERROR=""
+    LR_SESSION=""; LR_PHASE=""; LR_BOOT=""; LR_ACT_STATE=""; LR_REASON=""; LR_LOGIN_ATTEMPTS=""
+    if [[ ! -e "${f}" && ! -L "${f}" ]]; then
+        return 0
+    fi
+    LR_STATUS=invalid
+    if [[ -L "${f}" || ! -f "${f}" ]]; then
+        LR_ERROR="通常のファイルではありません"; return 0
+    fi
+    v="$(stat -c '%a' -- "${f}" 2>/dev/null || echo 777)"
+    if (( (8#${v}) & 8#077 )); then
+        LR_ERROR="権限が 0600 ではありません（${v}）"; return 0
+    fi
+    LR_SESSION="$(read_state_value "${f}" session_id || true)"
+    LR_PHASE="$(read_state_value "${f}" phase || true)"
+    LR_BOOT="$(read_state_value "${f}" boot_id || true)"
+    LR_ACT_STATE="$(read_state_value "${f}" activate_state || true)"
+    LR_REASON="$(read_state_value "${f}" reason || true)"
+    LR_LOGIN_ATTEMPTS="$(read_state_value "${f}" login_attempts || true)"
+    if [[ ! "${LR_SESSION}" =~ ^[0-9a-f]{20}$ ]]; then
+        LR_ERROR="session_id が不正か、所有者が実行ユーザーではありません"; LR_SESSION=""; return 0
+    fi
+    if [[ ! "${LR_PHASE}" =~ ^[a-z_]{1,20}$ || "${LR_PHASES}" != *" ${LR_PHASE} "* ]]; then
+        LR_ERROR="phase が不正です"; LR_PHASE=""; return 0
+    fi
+    if [[ ! "${LR_BOOT}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+        LR_ERROR="boot_id が不正です"; return 0
+    fi
+    [[ "${LR_LOGIN_ATTEMPTS}" =~ ^[0-9]{1,3}$ ]] || LR_LOGIN_ATTEMPTS=0
+    if [[ -z "${BOOT_ID}" || "${LR_BOOT}" != "${BOOT_ID}" ]]; then
+        LR_STATUS=boot_mismatch; return 0
+    fi
+    LR_STATUS=ok
+}
+
+# 同じ boot_id で進行中（再開できる）か
+lr_in_progress() {
+    [[ "${LR_STATUS}" == ok ]] || return 1
+    case "${LR_PHASE}" in
+        preparing|prepared|login_started|logged_in|activated|cleanup_pending) return 0 ;;
+        cleaned) [[ "${LR_REASON}" != verify_invalid ]] ;;   # verify が未実施・判定不能なら verify から再開する
+        *) return 1 ;;
+    esac
+}
+
+# 再実行のコマンド（利用者が指定したオプションを引き継ぐ）
+rerun_cmd() {
+    local c="scripts/restore_environment.sh"
+    (( SKIP_NETWORK == 1 )) && c+=" --skip-network"
+    (( LICENSE_MODE_GIVEN == 1 )) && c+=" --license-mode ${LICENSE_MODE}"
+    printf '%s%s' "${c}" "${1:+ $1}"
+}
+
+# restore_unity_license.sh を、取得済みのロック（fd 8・9）を引き継いで呼ぶ（設計書 10.2）。結果は CALL_RC。
+# 子の出力（サインイン URL を含む）は端末に直接表示し、このスクリプトのログには記録しない（子は自身のログに URL を書かない）
+CALL_RC=0
+call_license() {
+    local rc=0
+    RECOVERY_CHILD_CMD="$*"
+    RECOVERY_CHILD_RC=""
+    CURRENT_STEP="7. ライセンスの復旧（restore_unity_license.sh $*）"
+    section "${CURRENT_STEP}"
+    log "restore_unity_license.sh $* を実行します（ロックを引き継ぎます。出力は端末にだけ表示し、このログには記録しません）"
+    test_hook "before_license_$1"
+    bash -- "${LICENSE_SCRIPT}" --lock-held-by-parent "$@" || rc=$?
+    CALL_RC="${rc}"
+    RECOVERY_CHILD_RC="${rc}"
+    RECOVERY_STEPS+=("$* → 終了コード ${rc}")
+    read_lr_session
+    log "restore_unity_license.sh $*: 終了コード ${rc}（復旧セッション ${LR_SESSION:-なし}、状態 ${LR_PHASE:-なし}）"
+    test_hook "after_license_$1"
+}
+
+guide_status_cmd() {
+    err "  状態の確認（読み取りのみ）: scripts/restore_unity_license.sh status"
+}
+
+# 子の失敗を終了コードに対応付けて終了する（失敗した時点の状態は restore_unity_license.sh が記録している）
+recovery_fail() {
+    local rc="${CALL_RC}" left
+    CURRENT_STEP="完了"
+    case "${rc}" in
+        130|143)
+            RECOVERY=interrupted
+            RECOVERY_DETAIL="restore_unity_license.sh ${RECOVERY_CHILD_CMD} が中断されました（状態 ${LR_PHASE:-なし}）"
+            err "${RECOVERY_DETAIL}。再実行すると続きから再開します:"
+            err "  $(rerun_cmd)"
+            guide_status_cmd
+            finish "${rc}" ;;
+        2)
+            RECOVERY=failed
+            RECOVERY_DETAIL="restore_unity_license.sh の呼び出しが不正です（終了コード 2）"
+            err "${RECOVERY_DETAIL}"
+            finish "${EXIT_PREREQ}" ;;
+        82|83)
+            RECOVERY=isolation_failed
+            RECOVERY_DETAIL="隔離環境の起動・検証に失敗しました（restore_unity_license.sh ${RECOVERY_CHILD_CMD}: 終了コード ${rc}）"
+            err "${RECOVERY_DETAIL}。既存のキーリング・D-Bus へのフォールバックは行っていません。"
+            err "restore_unity_license.sh のログ（${LOG_ROOT}/restore/ の最新のディレクトリ）で原因を確認してください。"
+            if [[ "${LR_PHASE}" == cleanup_pending ]]; then
+                err "後片付けが完了していません。原因を確認した後に再実行すると、後片付けを再試行します: $(rerun_cmd)"
+            fi
+            guide_status_cmd
+            finish "${EXIT_ISOLATION}" ;;
+        90)
+            RECOVERY=undeterminable
+            LICENSE_STATE=undeterminable
+            LICENSE_DETAIL="復旧後の verify でライセンスを判定できませんでした"
+            RECOVERY_DETAIL="${LICENSE_DETAIL}"
+            err "${LICENSE_DETAIL}（Unity のログ・メモリの状況を確認してください）。再実行すると verify から再開します:"
+            err "  $(rerun_cmd)"
+            finish "${EXIT_LICENSE_UNKNOWN}" ;;
+    esac
+    if [[ "${LR_PHASE}" == cleanup_pending ]]; then
+        RECOVERY=cleanup_pending
+        RECOVERY_DETAIL="restore_unity_license.sh ${RECOVERY_CHILD_CMD}: 終了コード ${rc}。復旧セッションの後片付けが必要です（${LR_REASON:-cleanup_pending}）"
+        err "${RECOVERY_DETAIL}。"
+        if [[ "${rc}" == 88 ]]; then
+            err "停止できない・識別できないプロセス、または削除できないディレクトリがあります（SIGKILL は送りません。識別できないプロセスにはシグナルを送りません）。"
+            err "表示された PID・ディレクトリを確認し、必要なら手動で対処してから再実行してください（後片付けを再試行します）:"
+        else
+            err "再実行すると、後片付けから再開します（有効化の成否が不明な場合は、後片付けの後に確認し直します）:"
+        fi
+        err "  $(rerun_cmd)"
+        guide_status_cmd
+        add_note "ライセンス復旧の後片付けが完了していません。再実行で再試行します"
+        finish "${EXIT_CLEANUP}"
+    fi
+    RECOVERY=failed
+    RECOVERY_DETAIL="restore_unity_license.sh ${RECOVERY_CHILD_CMD}: 終了コード ${rc}（状態 ${LR_PHASE:-なし}）"
+    err "ライセンスの復旧に失敗しました（${RECOVERY_DETAIL}）。"
+    case "${rc}:${LR_PHASE}" in
+        84:prepared)
+            left=$(( 3 - ${LR_LOGIN_ATTEMPTS:-0} ))
+            err "サインインが完了しませんでした（失敗・タイムアウト・中止）。サインインの試行は残り ${left} 回です。"
+            err "再試行する場合は、ブラウザで Unity ID にサインインできる状態にしてから: $(rerun_cmd --user-ready)"
+            err "中止する場合: scripts/restore_unity_license.sh cleanup" ;;
+        84:*)
+            err "サインインを開始できませんでした（準備完了の確認がない、URL が出力されない、試行回数の上限など）。"
+            err "中止する場合: scripts/restore_unity_license.sh cleanup（その後、$(rerun_cmd) で最初からやり直せます）" ;;
+        85:logged_in)
+            if [[ "${LR_ACT_STATE}" == failed ]]; then
+                err "license activate が失敗しました。有効化の上限に達している可能性があります。Unity ID のアカウントページで不要になった有効化（過去の VM など）を確認してください（このスクリプトはライセンスの返却を行いません）。"
+                err "activate を再実行する場合（自動では再試行しません）: $(rerun_cmd --retry-activate)"
+            else
+                err "license activate の成否が不明です。再実行すると、activate を再実行せずに license status で確認します: $(rerun_cmd)"
+            fi
+            err "中止する場合: scripts/restore_unity_license.sh cleanup" ;;
+        86:*)
+            err "license status で Unity Personal / Assigned を確認できませんでした。再実行すると license status で確認し直します（activate は再実行しません）: $(rerun_cmd)"
+            err "中止する場合: scripts/restore_unity_license.sh cleanup" ;;
+        87:*)
+            LICENSE_STATE=invalid
+            LICENSE_DETAIL="復旧後の verify で Unity Editor がライセンスを認識しませんでした"
+            err "${LICENSE_DETAIL}。Unity ID のアカウントページで有効化の状況を確認してください。"
+            err "復旧をやり直す場合は再実行してください（新しい復旧セッションを準備します。サインインが再び必要です）: $(rerun_cmd)" ;;
+        89:*)
+            err "サインインの結果を判定できません（監視プロセスの消失・結果の欠落など）。後片付けをしてからやり直してください:"
+            err "  scripts/restore_unity_license.sh cleanup"
+            err "  $(rerun_cmd)" ;;
+        *)
+            err "前提・順序の不正、監視プロセスの消失などで続行できません。restore_unity_license.sh のメッセージを確認してください。"
+            err "復旧セッションを中止して最初からやり直す場合: scripts/restore_unity_license.sh cleanup → $(rerun_cmd)" ;;
+    esac
+    guide_status_cmd
+    add_note "ライセンスの復旧に失敗しました（${RECOVERY_DETAIL}）"
+    finish "${EXIT_RECOVERY_FAILED}"
+}
+
+recovery_completed() {
+    LICENSE_STATE=valid
+    LICENSE_DETAIL="復旧後の verify（専用 D-Bus・キーリングなしでの Unity Editor の起動）で有効を確認"
+    RECOVERY=completed
+    RECOVERY_DETAIL="復旧セッション ${LR_SESSION}"
+    CURRENT_STEP="完了"
+    log "ライセンスの復旧が完了しました（${LICENSE_DETAIL}）"
+    add_note "Unity ライセンスを復旧しました（復旧セッション ${LR_SESSION}）"
+    finish "${EXIT_OK}"
+}
+
+await_user_ready() {
+    RECOVERY=awaiting_user_ready
+    RECOVERY_DETAIL="復旧セッション ${LR_SESSION} を準備しました"
+    CURRENT_STEP="完了"
+    log "ライセンス復旧の準備ができました（復旧セッション ${LR_SESSION}）。ここで終了します（ユーザーの操作待ち）"
+    log "次に、ブラウザで Unity ID にサインインできる状態にしてから、次を実行してください（サインイン URL を表示します。URL の有効時間は約 5 分）:"
+    log "  $(rerun_cmd --user-ready)"
+    log "復旧を中止する場合: scripts/restore_unity_license.sh cleanup"
+    add_note "ライセンス復旧: ユーザーの準備待ち。ブラウザでサインインできる状態にしてから $(rerun_cmd --user-ready) を実行してください"
+    finish "${EXIT_AWAIT_READY}"
+}
+
+await_signin() {
+    RECOVERY=awaiting_signin
+    RECOVERY_DETAIL="復旧セッション ${LR_SESSION}、サインインの試行 ${LR_LOGIN_ATTEMPTS}"
+    CURRENT_STEP="完了"
+    log "サインイン URL を表示しました（このログには記録していません）。ブラウザで URL を開いてサインインしてください（約 5 分以内）"
+    log "サインインした後に、次を実行してください（サインインの完了を判定し、有効化・後片付け・確認まで続けます。別のシェルから実行できます）:"
+    log "  $(rerun_cmd)"
+    add_note "ライセンス復旧: ブラウザでのサインイン待ち。サインインした後に $(rerun_cmd) を実行してください"
+    finish "${EXIT_AWAIT_SIGNIN}"
+}
+
+# prepared: ユーザーの準備ができていればサインイン URL を発行する
+handle_prepared() {
+    local ans=""
+    if [[ "${EFFECTIVE_MODE}" == interactive ]]; then
+        if (( USER_READY == 0 )); then
+            CURRENT_STEP="7. ライセンスの復旧（準備完了の確認）"
+            section "${CURRENT_STEP}"
+            printf '%s\n' "ブラウザで Unity ID にサインインできる状態になったら yes と入力してください（${USER_READY_TIMEOUT_SEC} 秒以内。それ以外の入力で中断します。復旧セッションは残し、再実行で再開できます）:"
+            if ! IFS= read -r -t "${USER_READY_TIMEOUT_SEC}" ans || [[ "${ans}" != yes ]]; then
+                await_user_ready
+            fi
+        fi
+        call_license login --user-ready
+    else
+        (( USER_READY == 1 )) || await_user_ready
+        call_license login --user-ready --detach
+        (( CALL_RC == 0 )) || recovery_fail
+        await_signin
+    fi
+    (( CALL_RC == 0 )) || recovery_fail
+}
+
+# 復旧セッションを現在のフェーズから進める（$1: 1 = 実行開始時の再開。0 = この実行で prepare した後）。
+# 完了・失敗・ユーザーの操作待ちでは finish する。後片付けで中止（aborted）になった場合と、
+# 再開の対象ではない（終了済み）場合だけ戻る（呼び出し側は最初からライセンスを確認する）
+drive_session() {
+    local entry="$1" before
+    while :; do
+        before="${LR_PHASE}"
+        case "${LR_PHASE}" in
+            verified)
+                (( entry == 1 )) || recovery_completed
+                return 0 ;;
+            aborted)
+                if (( entry == 0 )); then
+                    log "復旧セッション ${LR_SESSION} は後片付けを終えて中止（aborted）になりました"
+                    add_note "以前の復旧セッション（${LR_SESSION}）は後片付けを終えて中止されました。ライセンスを確認し直します"
+                fi
+                return 0 ;;
+            cleaned)
+                if [[ "${LR_REASON}" == verify_invalid ]] && (( entry == 1 )); then
+                    add_note "以前の復旧セッション（${LR_SESSION}）は verify でライセンス無効と判定されました。ライセンスを確認し直します"
+                    return 0
+                fi
+                call_license verify ;;
+            preparing|cleanup_pending|activated)
+                call_license cleanup ;;
+            prepared)
+                handle_prepared ;;
+            login_started)
+                call_license login-wait ;;
+            logged_in)
+                if [[ "${LR_ACT_STATE}" == failed ]] && (( RETRY_ACTIVATE == 0 )); then
+                    CALL_RC=85
+                    RECOVERY_CHILD_CMD="activate（前回失敗。自動では再試行しません）"
+                    recovery_fail
+                fi
+                call_license activate ;;
+            *)
+                CALL_RC=80; recovery_fail ;;
+        esac
+        (( CALL_RC == 0 )) || recovery_fail
+        if [[ "${LR_STATUS}" != ok ]]; then
+            CALL_RC=80
+            err "restore_unity_license.sh の実行後に復旧セッションの状態を読み取れません（${LR_STATUS}${LR_ERROR:+、${LR_ERROR}}）"
+            recovery_fail
+        fi
+        if [[ "${LR_PHASE}" == "${before}" ]]; then
+            CALL_RC=80
+            err "復旧セッションの状態が ${before} から進みません（restore_unity_license.sh ${RECOVERY_CHILD_CMD}）"
+            recovery_fail
+        fi
+        entry=0
+    done
+}
+
+# 実行開始時の復旧セッションの確認。同じ boot_id で進行中なら RESUME=1
+RESUME=0
+step_session() {
+    CURRENT_STEP="4. 復旧セッションの確認"
+    section "${CURRENT_STEP}"
+    read_lr_session
+    case "${LR_STATUS}" in
+        none)
+            log "進行中のライセンス復旧セッションはありません"; return 0 ;;
+        invalid)
+            warn "ライセンス復旧の状態ファイルを使用できません（${LR_ERROR}）: ${LR_STATE_FILE}（内容を確認してください。自動では削除しません）"
+            add_note "ライセンス復旧の状態ファイルを使用できません（${LR_ERROR}）。復旧が必要な場合は内容を確認してください"
+            return 0 ;;
+        boot_mismatch)
+            log "復旧セッション ${LR_SESSION}（状態 ${LR_PHASE}）は VM 交換・再起動の前のものです（boot_id 不一致）。再開せず、そのプロセスにも何もしません"
+            add_note "VM 交換・再起動の前の復旧セッション（${LR_SESSION}、状態 ${LR_PHASE}）は再開しません。そのプロセスには何もしていません（記録は次の復旧の準備で履歴に移します）"
+            return 0 ;;
+    esac
+    if ! lr_in_progress; then
+        log "以前の復旧セッション ${LR_SESSION} は終了しています（状態 ${LR_PHASE}）"
+        return 0
+    fi
+    if [[ "${EFFECTIVE_MODE}" == none ]]; then
+        local why="--license-mode none"
+        (( SKIP_UNITY == 1 )) && why="--skip-unity"
+        (( CHECK_ONLY == 1 )) && why="--check-only"
+        warn "復旧セッション ${LR_SESSION} が進行中です（状態 ${LR_PHASE}）。${why} のため再開しません"
+        add_note "ライセンス復旧セッション ${LR_SESSION} が進行中です（状態 ${LR_PHASE}）。再開するには $(rerun_cmd) を実行してください（状態の確認: scripts/restore_unity_license.sh status）"
+        return 0
+    fi
+    log "復旧セッション ${LR_SESSION} が進行中です（状態 ${LR_PHASE}）。続きから再開します（実行中のプロセスの確認と最初のライセンス確認は、restore_unity_license.sh の各フェーズの確認に委ねます）"
+    RESUME=1
+}
+
+# 最初のライセンス確認で無効と判定した後の復旧
+start_recovery() {
+    case "${EFFECTIVE_MODE}" in
+        none)
+            RECOVERY=not_attempted
+            guide_license_invalid
+            finish "${EXIT_LICENSE_INVALID}" ;;
+    esac
+    if [[ "${LR_STATUS}" == invalid ]]; then
+        CURRENT_STEP="完了"
+        RECOVERY=failed
+        RECOVERY_DETAIL="復旧セッションの状態ファイルを使用できません（${LR_ERROR}）"
+        err "Unity のライセンスが無効ですが、${RECOVERY_DETAIL}: ${LR_STATE_FILE}"
+        err "内容を確認してください（自動では削除しません）。状態の確認: scripts/restore_unity_license.sh status"
+        finish "${EXIT_RECOVERY_FAILED}"
+    fi
+    if [[ "${MACHINE_ID_CHANGE}" == changed ]]; then
+        log "machine-id が前回の記録から変化しています（VM 交換によりライセンスが無効化された可能性があります）"
+    fi
+    log "Unity のライセンスが無効のため、復旧を開始します（${EFFECTIVE_MODE}。Unity CLI による正規の手順で、ブラウザでのサインインが必要です）"
+    if [[ "${EFFECTIVE_MODE}" == interactive ]]; then
+        call_license run
+        (( CALL_RC == 0 )) || recovery_fail
+        recovery_completed
+    fi
+    call_license prepare
+    (( CALL_RC == 0 )) || recovery_fail
+    drive_session 0
+    CALL_RC=80
+    err "復旧セッションが準備の直後に終了しました（状態 ${LR_PHASE:-なし}）"
+    recovery_fail
 }
 
 # ============================================================================
@@ -996,7 +1484,14 @@ main() {
     step_prerequisites
     step_environment
     step_git
-    step_processes
+    if (( CHECK_NG_ENV == 0 )); then
+        step_session
+    fi
+    if (( RESUME == 1 )); then
+        record processes SKIP proc "復旧セッション ${LR_SESSION} が進行中のため省略（restore_unity_license.sh の各フェーズで確認します）"
+    else
+        step_processes
+    fi
 
     if (( CHECK_NG_ENV > 0 )); then
         add_note "環境確認で NG の項目があるため、ライセンス確認を行わずに停止しました"
@@ -1009,20 +1504,34 @@ main() {
         finish "${EXIT_PROCESS}"
     fi
 
+    if (( RESUME == 1 )); then
+        LICENSE_STATE=recovering
+        drive_session 1
+        # 再開の対象ではなくなった（後片付けで中止された）: 最初からライセンスを確認する
+        LICENSE_STATE=not_run
+        CURRENT_STEP="5. 実行中のプロセスの確認（復旧セッションの後片付けの後）"
+        section "${CURRENT_STEP}"
+        if ! check_processes _after_session; then
+            add_note "Blender・Unity 関連プロセスが実行中のため、ライセンス確認を行わずに停止しました。プロセスは終了させていません"
+            CURRENT_STEP="完了"
+            finish "${EXIT_PROCESS}"
+        fi
+    fi
+
     local rc
     step_license
     rc="${STEP_RC}"
     CURRENT_STEP="完了"
     case "${rc}" in
         0)
+            if (( SKIP_UNITY == 1 )); then RECOVERY=skipped; else RECOVERY=not_needed; fi
             if (( CHECK_WARN > 0 )); then add_note "WARN の項目が ${CHECK_WARN} 件あります（処理は継続しました）"; fi
             finish "${EXIT_OK}" ;;
         "${EXIT_LICENSE_INVALID}")
-            guide_license_invalid
-            finish "${EXIT_LICENSE_INVALID}" ;;
+            start_recovery ;;
         "${EXIT_LICENSE_UNKNOWN}")
             err "Unity のライセンスを判定できませんでした（${LICENSE_DETAIL}）。ログ: ${PROBE_LOG}"
-            add_note "ライセンスを判定できませんでした。Unity のログ（unity_license_probe.log）・メモリの状況を確認して再実行してください。machine-id の変化だけで無効とは判定していません"
+            add_note "ライセンスを判定できませんでした。Unity のログ（unity_license_probe.log）・メモリの状況を確認して再実行してください。machine-id の変化だけで無効とは判定していません（復旧は行っていません）"
             finish "${EXIT_LICENSE_UNKNOWN}" ;;
         *)
             finish "${rc}" ;;
