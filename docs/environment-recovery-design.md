@@ -5,7 +5,7 @@
 **実装状況**: `restore_environment.sh` の「環境確認・Unity ライセンス判定」部分を STEP 9-3b-1 で実装した（5.7）。
 `restore_unity_license.sh` の `prepare`・`status`・`cleanup`（パッケージ確認・apt の待機、隔離ディレクトリ、セッション監視プロセス、専用 D-Bus・一時キーリング、6.7 の検証、後片付け）を
 STEP 9-3b-2 で実装し、2026-12-10 に Muse 実機で検証した（7.10）。`login`・`login-wait`・`activate`・`verify`・`run` を STEP 9-3b-3 で実装し、2026-12-11 に Muse 実機で検証した（7.11・7.12）。
-`restore_environment.sh` を統一の入口とし、ライセンス無効時に `restore_unity_license.sh` を呼んで復旧・再開する統合（5.5 の `split`・`interactive`、終了コード 72・76〜79）を STEP 9-3b-4 で実装した（5.8）。**統合は Muse 実機では未検証**である。
+`restore_environment.sh` を統一の入口とし、ライセンス無効時に `restore_unity_license.sh` を呼んで復旧・再開する統合（5.5 の `split`・`interactive`、終了コード 72・76〜79）を STEP 9-3b-4 で実装し、2026-12-11 に Muse 実機で分割実行（77 → 78 → 0、`verified` に到達）を検証した（5.8・5.9）。`run` を使う対話型の統合実行などは未検証である（5.9）。
 隔離・継続追跡の事前検証（M0）は 2026-12-10 に Muse で成功した（13.4、[m0-isolation-check.md](m0-isolation-check.md) の 9 章）。M0 で解消した未検証事項と、引き続き未検証の事項は 3 章・15 章に示す。
 
 関連資料: [environment.md](environment.md)（Muse 実行環境情報）、[../CLAUDE.md](../CLAUDE.md)（開発ルール）、
@@ -369,8 +369,84 @@ restore_environment.sh
 verify の無効・判定不能）、VM 交換（boot_id の変化。以前の監視プロセスにシグナルを送らないこと）、ロックの競合と引き継ぎ（子の実行中に他の実行が待たずに失敗すること）、
 `--lock-held-by-parent` の検証、監視プロセスの消失（待機中・サインイン中）、後片付けの失敗（79）と再試行、中断（130）と再開、`restore_unity_license.sh` の単独実行の回帰を確認した（23 ケース）。
 
-**Muse での未検証事項**: 統合全体（`restore_environment.sh` からの `prepare`・`login --detach`・再開・完了）、Muse の端末での `interactive`（`run` の標準入力。U3）、
-実際の Ctrl-C での親子の中断、復旧の途中での実際の VM 交換、実際の apt 導入を含む `prepare` を親から呼んだ場合の所要時間。
+**Muse 実機検証**: 2026-12-11 に分割実行の正常系を検証した（5.9）。
+
+### 5.9 Muse 実機検証（STEP 9-3b-4、2026-12-11）
+
+対象コミット `26daf270215a26a1f51ff8c957248f67bc4d040e`。**STEP 9-3b-4 の主要な実機検証は完了した。**
+machine-id・boot_id の実値、サインイン URL、トークン、キーリングの内容は記載しない。
+
+**総合結果**: 統合スクリプト `restore_environment.sh` の分割実行が Muse 実機で正常に終了した。期待した終了コード 77 → 78 → 0 をすべて確認し、
+復旧セッションは `prepared` → `login_started` → `logged_in` → `activated` → `cleaned` → `verified` と遷移した。
+最終的な `environment-status.tsv` は `license_recovery=completed`、`license_recovery_phase=verified`。
+
+**第 1 段階**: `restore_environment.sh --license-mode split`（親の終了コード 77、174 秒）
+
+- 以前の復旧セッションの記録を、そのプロセスに操作せず履歴に移した
+- 親のライセンス確認で無効と判定（判定結果 74）し、復旧へ進んだ
+- 不足していたキーリング関連パッケージを自動で導入した
+- 親が restore・pipeline のロックを取得し、子（`restore_unity_license.sh`）へ引き継いだ。デッドロックは起きなかった
+- `prepare` は終了コード 0。隔離の検証 I1〜I9 はすべて PASS。状態は `prepared` で、監視プロセスは動き続けた
+- `environment-status.tsv` に `license_recovery=awaiting_user_ready` が記録された
+
+この検証の後に VM 交換が発生したため、別の boot で第 1 段階を再実施してから第 2 段階へ進んだ
+（このときの以前のセッションの扱いは、下記の「復旧処理の途中での VM 交換」の検証とはみなさない）。
+
+**第 2 段階**: `restore_environment.sh --license-mode split --user-ready`（親の終了コード 78）
+
+- 既存の `prepared` セッションから再開し、親のライセンス確認・プロセス確認を省略した
+- 親から子へロックを引き継いだ
+- Unity CLI がサインイン URL を発行した（URL は端末にだけ表示。ここには記載しない）。状態は `login_started`、`environment-status.tsv` は `awaiting_signin`
+- ユーザーがブラウザでサインインし、`login-wait` は終了コード 0、状態は `logged_in`（サインインの試行 2/3 で成功）
+
+**第 3 段階**: `restore_environment.sh --license-mode split`（親の終了コード 0、23 秒）
+
+既存の `logged_in` セッションから再開し、`activate` → `cleanup` → `verify` を続けて実行した。
+
+| フェーズ | 結果 |
+| --- | --- |
+| `activate` | 終了コード 0。license status は Unity Personal / Assigned。状態 `activated` |
+| 認証ブローカー | 実際のブローカーを `role=broker`、`owner=descendant`、`exe=unreadable`、`pidfd=held`、`stop=supervisor_only` として追跡し、保持していた pidfd で SIGTERM を送って正常に停止した |
+| `cleanup` | 終了コード 0。stop-result は complete。SIGKILL は使っていない。隔離ディレクトリを削除し、状態 `cleaned`（`cleanup_pending` にはならなかった） |
+| `verify` | 終了コード 0。Unity Editor の終了コード 0、ライセンス判定 valid、10 秒、ピークメモリ 552 MiB、最小 MemAvailable 435 MiB。状態 `verified` |
+| 統合スクリプト | 終了コード 0。`license_recovery=completed`、`license_recovery_phase=verified` |
+
+**最終確認**
+
+| 項目 | 結果 |
+| --- | --- |
+| 監視プロセス・D-Bus・キーリング・認証ブローカーの残留 | なし |
+| Unity Editor・Licensing Client の残留 | なし |
+| 隔離ディレクトリの残留 | なし |
+| 既存のキーリング | 変更なし |
+| Unity のライセンスファイル | 保持 |
+| Git 作業ツリー | クリーン |
+| 既存の WebGL ZIP | SHA256 一致 |
+| ログへの秘密情報の混入 | なし |
+| `ptrace_scope` | 1 のまま（変更なし） |
+
+**確認の範囲（実機と開発環境の区別）**
+
+| 範囲 | Muse 実機で確認（2026-12-11、`26daf27`） | 開発環境のスタブテストのみ（`test_restore_integration.sh`） |
+| --- | --- | --- |
+| 分割実行の正常系 | 77 → 78 → 0、`prepared` → `login_started` → `logged_in` → `activated` → `cleaned` → `verified` | 同左（スタブ） |
+| ロック | 親による restore・pipeline ロックの取得、子への引き継ぎ（`--lock-held-by-parent`）、デッドロックなし | 実行中の別の起動が待たずに 70・80 になること、`--lock-held-by-parent` の不正な fd の拒否 |
+| 再開 | 別の実行で `prepared`・`logged_in` から再開、再開時に親のライセンス確認・プロセス確認を省略 | `login_started`・`activated`・`cleanup_pending`・`cleaned`（verify から）からの再開、終了済みのセッションからの新規準備 |
+| 以前の記録 | 以前のセッションの記録を、プロセスに操作せず履歴に移した | boot_id 不一致のセッションの監視プロセス（停止状態）にシグナルを送らないこと |
+| パッケージ | 不足パッケージの自動導入（`prepare` を親から呼んだ場合） | apt の失敗（81 → 76） |
+| 認証ブローカー | 実際のブローカー（`exe=unreadable`、`pidfd=held`、`stop=supervisor_only`）を保持した pidfd の SIGTERM で停止、SIGKILL 不使用 | SIGTERM で終了しない場合の 88 → 79 と再試行 |
+| 異常系 | なし（すべて正常系） | 72（起動の失敗）、76（サインイン・activate・verify の失敗、監視プロセスの消失）、79、75、`--retry-activate`、自動再試行をしないこと、Ctrl-C（130）と再開、interactive（`run`） |
+
+**残る未検証事項**（今回の成功をもって合格とはしない）
+
+- `run` サブコマンドを使った対話型の統合実行（`interactive`）
+- 実際の Ctrl-C による中断
+- 実際に apt の競合が起きた場合の再試行の経路
+- 復旧処理の実行中の VM 交換
+- 既存の D-Bus・キーリングが存在する環境での非干渉
+- ライセンス有効化の上限に達した場合の挙動
+- ライセンスの長期利用・更新時の挙動
+- 異常系の終了コード（72・76・79・75）と `--retry-activate` の実機での経路（開発環境のテストのみ）
 
 ## 6. 一時キーリングと D-Bus の隔離
 
@@ -1299,7 +1375,7 @@ SIGINT・SIGTERM・ERR を受けた場合、各フェーズは次のとおり後
 | M3 | VM 交換直後の `--check-only` で、ライセンス無効（74）と machine-id の変化を記録できること（U13） | 次回の VM 交換 |
 | M4 | 分割モードでの復旧: `prepare` → `login --user-ready --detach` → ブラウザでサインイン → `login-wait` → `activate` → `cleanup` → `verify`。各フェーズの時間を記録。U5・U6・U7・U16 を確認 | M0 成立後、次回の VM 交換。**2026-12-11 に成功（`verified` に到達。7.12）** |
 | M5 | M4 の後に `restore_environment.sh`（終了コード 0）と `run_pipeline.sh` の正常系 | M4 の後 |
-| M11 | 統一の入口（5.8）: VM 交換直後に `restore_environment.sh`（77）→ `--user-ready`（78、URL）→ サインイン → `restore_environment.sh`（0）。別の実行セッションからの再開、各終了コードと状態ファイル・履歴の記録 | 次回の VM 交換 |
+| M11 | 統一の入口（5.8）: VM 交換直後に `restore_environment.sh`（77）→ `--user-ready`（78、URL）→ サインイン → `restore_environment.sh`（0）。別の実行セッションからの再開、各終了コードと状態ファイル・履歴の記録 | 次回の VM 交換。**2026-12-11 に成功（`verified` に到達。5.9）** |
 | M6 | 認証ブローカーの継続追跡と終了（U2）: M4 で起動されたブローカーが監視プロセスに追跡・記録され、`cleanup` で終了し、開始前から存在したブローカーが残ること | M4 と同時。**2026-12-11 に成功（exe を読めないブローカーを保持した pidfd で停止。開始前から存在するブローカーがある状態は未確認。7.12）** |
 | M7 | 対話モード（`run`）が Muse の標準入力で使えるか（U3） | 次々回の VM 交換など |
 | M8 | サインインのタイムアウト（URL を使わずに 330 秒経過）で 84 になり、再試行されないこと | M4 と別の機会 |
@@ -1315,10 +1391,12 @@ M0（2026-12-10）で次を確認した: 隔離ディレクトリへの保存先
 STEP 9-3b-2 の Muse 実機検証（2026-12-10、7.10）では、本番の `restore_unity_license.sh` で隔離・継続追跡・後片付けを確認し、監視プロセスが別の実行セッションの間で動き続けることも確認した（U16 のうち Unity CLI を含まない部分）。
 
 STEP 9-3b-3 の Muse 最終実機検証（2026-12-11、7.12）で、分割モードの全フェーズ（U5・U6・U16・U18）、実際の認証ブローカーの追跡と停止（U2・M6）、不足パッケージの自動導入を確認した。
+STEP 9-3b-4 の Muse 実機検証（2026-12-11、5.9）で、`restore_environment.sh` からの分割実行（77 → 78 → 0）、ロックの引き継ぎ、別の実行からの再開を確認した（M11）。
 **これらの成功をもって、以下の未検証事項が解消されたわけではない。**
 
-- **`run` による一括復旧の Muse 実機検証**（U3・M7）
-- **`restore_environment.sh` との統合の Muse 実機検証**（STEP 9-3b-4 で実装。M11。5.8 の「Muse での未検証事項」）
+- **`run` による一括復旧の Muse 実機検証**（U3・M7。`restore_environment.sh` の `interactive` を含む）
+- **実際の Ctrl-C による中断**（統合した親子の中断。開発環境のテストのみ）
+- **統合の異常系の実機での経路**（終了コード 72・76・79・75、`--retry-activate`。開発環境のテストのみ。5.9）
 - **ライセンスの更新・長期利用時の挙動**
 - **復旧処理の途中で VM 交換が起きた場合の制約**
 - **監視プロセスの消失後の exe を読めないプロセスの自動停止**（できない。制約。8.9）
