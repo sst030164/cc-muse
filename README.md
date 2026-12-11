@@ -781,6 +781,25 @@ ZIP の内容:
 | `end` | 終了処理（`on_exit`）。正常終了・失敗・SIGINT（130）・SIGTERM（143）のいずれも記録する |
 | `interrupted` | 次回の実行が、前回の実行の状態ファイルが残っていることを検知したとき（同じ `run_id` には 1 件だけ） |
 
+**履歴の検証**: 履歴を読み取る・追記する前に、ファイル全体を検証する。不正な点があれば 60 で停止し、行番号と理由を表示する
+（自動では修復・削除・上書きしない。追記の直前に不正になっていた場合、`end` は追記せず「end を記録できなかった」扱いにする）。
+
+| 対象 | 正しい条件 |
+| --- | --- |
+| ファイル全体 | 1 行目が見出し行と一致、最後が改行で終わる、タブ・改行以外の制御文字がない |
+| 列 | 各行がちょうど 16 列で、空の列がない（値がない列は `-`） |
+| `version`・`event` | `1`。`start` / `end` / `interrupted` のいずれか |
+| `run_id`・`recorded_at`・`boot_id` | `<8 桁>_<6 桁>_<数字>`・`YYYY-MM-DDThh:mm:ss±hhmm`・UUID（小文字の 16 進数） |
+| `git_sha`・`zip_sha256`・メモリの 3 列 | `-` または 40 桁の 16 進数・`-` または 64 桁の 16 進数・`-` または整数 |
+| `log_dir` | `-` ではない |
+| `start` | `result`・`exit_code`・`detail` が `-`、`elapsed_sec` が整数 |
+| `end` | `result` が `success`（`exit_code` 0）/ `failure`（0 以外）/ `interrupted`（0 以外、`detail` が `SIGINT` か `SIGTERM`）。`exit_code` は 0〜255、`elapsed_sec` は整数。`interrupted` 以外の `detail` は `-` |
+| `interrupted` | `result` が `vm_swap_or_reboot` / `abnormal_exit`、`exit_code`・`elapsed_sec` が `-`、`detail` が `detected_by=<別の run_id>` |
+| 同じ `run_id` の組み合わせ | `start`・`end`・`interrupted` はそれぞれ 1 件まで。`end`・`interrupted` は `start` より後の行で、`start` と同じ `boot_id`。`end` と `interrupted` の両方はない。今回の実行 ID の記録がまだない |
+
+`start` だけで `end`・`interrupted` のない実行は、状態ファイルを手動で別名に移した場合に残るため許容する（前回の実行の状態ファイルがある場合は、その実行についてだけ「`start` が 1 件、`end` が 0 件」を確認する）。
+無関係な `run_id` の行が壊れている場合も停止する。履歴は 1 実行あたり 2 行（数百バイト）のため、毎回全体を検証する。
+
 状態ファイルのキー:
 
 | キー | 内容 |
@@ -804,7 +823,7 @@ ZIP の内容:
 | 同じ boot_id で、前回の PID のプロセスがない、または別のプロセスに再利用されている（starttime が異なる） | 「前回実行の異常終了の可能性」として `interrupted`（`abnormal_exit`）を記録し、続ける。再利用されたプロセスには何もしない |
 | 同じ boot_id で、同じ PID・starttime のプロセスが存在する | 前回の実行が終了していない可能性があるため 60 で停止（シグナルは送らない） |
 | 既に `interrupted` を記録済み | 重複して記録せず、状態ファイルを片付けて続ける |
-| 状態ファイルが壊れている・形式が不明・シンボリックリンク・権限や所有者が不正、履歴と整合しない（`start` がない、`end` がある、`end` を書けなかった記録がある）、履歴の見出し行・権限が不正、現在の boot_id を読めない | 60 で停止し、手動での確認を案内する（自動では削除・上書きしない） |
+| 状態ファイルが壊れている・形式が不明・シンボリックリンク・権限や所有者が不正、履歴と整合しない（`start` がない、`end` がある、`end` を書けなかった記録がある）、履歴の見出し行・レコード・権限が不正（「履歴の検証」を参照）、現在の boot_id を読めない | 60 で停止し、手動での確認を案内する（自動では削除・上書きしない） |
 
 ロックを取得できたことや boot_id が同じことだけでは、前回の実行が終了したと断定しない（記録は「可能性」として残す）。
 
@@ -822,7 +841,7 @@ ps -o pid,lstart,args -p <状態ファイルの pid>
 mv /home/hatch/workspace/state/cc-muse/pipeline-current.state /home/hatch/workspace/state/cc-muse/pipeline-current.state.checked-$(date +%Y%m%d_%H%M%S)
 ```
 
-履歴の見出し行・権限が不正な場合も、内容を確認してから別名に移すか権限を 0600 に戻す（スクリプトは変更しない）。
+履歴の見出し行・レコード・権限が不正な場合も、表示された行番号と理由をもとに内容を確認し、別名に移すか（新しい履歴は次回の実行が作る）、権限を 0600 に戻す（スクリプトは変更しない）。
 
 **ログの権限**: 新しく作るログディレクトリ（実行ごと）は 0700、`pipeline.log`・`summary.txt`・各 `*.stdout.log` は 0600。
 Unity の `-logFile`・Blender のログは 0700 のディレクトリの中に置くことで保護する。親ディレクトリ（`logs/cc-muse/pipeline`）は、
@@ -967,7 +986,9 @@ bash scripts/tests/test_run_pipeline_history.sh        # 実行履歴・中断�
 
 `test_run_pipeline_history.sh` は、start・end（正常・失敗・198）、SIGINT・SIGTERM（テストが起動したパイプラインにだけ送る）、前回の boot_id の不一致、
 同じ boot での終了記録なし、PID の再利用、同じ識別情報のプロセスの存在、状態ファイルの破損・形式・権限・所有者・シンボリックリンク、
-履歴との不一致、`interrupted` の重複防止、ロックの競合、履歴の書き込み失敗、状態の原子的な更新、新規ログの権限、既存ログの非変更を確認する。
+履歴との不一致、`interrupted` の重複防止、ロックの競合、履歴の書き込み失敗、状態の原子的な更新、新規ログの権限、既存ログの非変更、
+履歴レコードの検証（列数の不足・超過、version・event・run_id・boot_id・exit_code の不正、必須の列の欠落、start・end・interrupted の重複、
+end と interrupted の併存、過去の正しい interrupted の許容、無関係な run_id の壊れた行、実行中に壊された履歴、不正時に履歴・状態ファイルを変更しないこと）を確認する。
 
 Unity（`unity-run`）と Blender をスタブに置き換え、テスト用の一時ディレクトリに偽の `/home/hatch` と boot_id を作って `run_pipeline.sh` を実際に実行する。
 ロックの取得順序と保持、競合（復旧のロック・パイプラインのロック・同時起動・実行中の `restore_environment.sh`）、子プロセスへの fd 8・9 の非継承、

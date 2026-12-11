@@ -1382,6 +1382,11 @@ STEP 10-3 の詳細設計の最初の PR。タイムアウト・メモリ制御�
 - ログの権限: 実行ごとのディレクトリを `mkdir -m 0700` で作り、親が setgid の場合に引き継ぐ setgid ビットも外す（`chmod 00700`。新規のディレクトリのみ）。
   `pipeline.log`・`summary.txt`・`*.stdout.log` は 0600 で作る。Unity・Blender が作るログはディレクトリの権限で保護する（umask を全体に設定すると成果物の権限も変わるため、設定しない）。
   既存の親ディレクトリ（Muse では 2770）は、利用中のグループ運用を壊さないよう変更しない。親がシンボリックリンク・所有者が実行ユーザーでない場合は 60。親に other の権限がある場合は変更せず警告のみ（実行ごとのディレクトリが 0700 のため）
+- 履歴の検証: 読み取り（前回の実行の確認）・追記（start・interrupted・end）の前に、見出し行と全レコードを検証する。
+  列数・version・event・run_id・boot_id・必須の列・exit_code などの形式、同じ run_id の start・end・interrupted の重複、
+  end と interrupted の併存、start のない end・interrupted、start と異なる boot_id を不正とし、60 で停止する（自動修復・削除・上書きはしない）。
+  end の追記の直前に不正になっていた場合は追記せず、end を書けなかった場合と同じく状態ファイルに finished を残す。
+  start だけの実行（状態ファイルを手動で移した場合）は許容する。正確さを優先して毎回全体を走査する（容量が小さいため）
 - 実行履歴の自動削除・ローテーションは行わない（1 実行あたり 2 行、数百バイト）
 - 検証: Claude Code の作業コンテナで、スタブによるテスト（`scripts/tests/test_run_pipeline_history.sh`）のみ。**Muse 実機では未検証**
 

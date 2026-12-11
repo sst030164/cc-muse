@@ -950,9 +950,88 @@ private_file_ok() {
     return 0
 }
 
-# 履歴ファイルを確認する（なければ 0600 で作成し、見出し行を書く）。不正なら停止する
+# 履歴ファイルの全体（見出し行と全レコード）を検証する（読み取りのみ）。
+#   問題があれば理由（行番号を含む）を表示して 1 を返す。ルールは README「実行履歴と中断の検知」を参照
+#   - 見出し行が HISTORY_HEADER と一致し、ファイルが改行で終わる。制御文字（タブ・改行以外）を含まない
+#   - 各レコード: 16 列、空の列がない、version=1、event・run_id・recorded_at・boot_id・git_sha・result・exit_code・
+#     elapsed_sec・メモリ・zip_sha256・detail の形式が event ごとに正しい
+#   - 同じ run_id: start・end・interrupted はそれぞれ 1 件まで。end・interrupted は start の後で、同じ boot_id。
+#     end と interrupted の両方はない。interrupted の detected_by は別の run_id
+validate_history() {
+    local f="${HISTORY_FILE}" first ctrl
+    IFS= read -r first <"${f}" 2>/dev/null || first=""
+    if [[ "${first}" != "${HISTORY_HEADER}" ]]; then
+        echo "見出し行（形式・バージョン）が想定と異なります"; return 1
+    fi
+    if [[ -n "$(tail -c 1 -- "${f}" 2>/dev/null)" ]]; then
+        echo "最後の行が改行で終わっていません（書き込みが途中で終わった可能性があります）"; return 1
+    fi
+    ctrl="$(LC_ALL=C tr -d '\t\n\040-\176\200-\377' <"${f}" 2>/dev/null | wc -c)"
+    if [[ "${ctrl}" != 0 ]]; then
+        echo "制御文字（タブ・改行以外）を含んでいます"; return 1
+    fi
+    LC_ALL=C awk -F'\t' '
+        function bad(msg) { printf "行 %d: %s\n", NR, msg; failed = 1; exit 1 }
+        function isnum(v) { return v ~ /^[0-9]+$/ }
+        function isrunid(v,  t) { t = v; gsub(/[0-9]/, "d", t); return t ~ /^dddddddd_dddddd_d+$/ }
+        function isuuid(v,  t) { t = v; gsub(/[0-9a-f]/, "x", t); return t == "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" }
+        function ishex(v, n) { return length(v) == n && v ~ /^[0-9a-f]+$/ }
+        function istime(v,  t) { t = v; gsub(/[0-9]/, "d", t); return t == "dddd-dd-ddTdd:dd:dd+dddd" || t == "dddd-dd-ddTdd:dd:dd-dddd" }
+        NR == 1 { next }
+        {
+            if (NF != 16) bad("列数が 16 ではありません（" NF " 列）")
+            for (i = 1; i <= 16; i++) if ($i == "") bad(i " 列目が空です（必須）")
+            if ($1 != "1") bad("version が 1 ではありません（" $1 "）")
+            ev = $2; id = $3
+            if (ev != "start" && ev != "end" && ev != "interrupted") bad("event が不正です（" ev "）")
+            if (!isrunid(id)) bad("run_id の形式が不正です")
+            if (!istime($4)) bad("recorded_at の形式が不正です")
+            if (!isuuid($5)) bad("boot_id の形式が不正です")
+            if ($6 != "-" && !ishex($6, 40)) bad("git_sha の形式が不正です")
+            for (i = 11; i <= 13; i++) if ($i != "-" && !isnum($i)) bad(i " 列目（メモリ）の形式が不正です")
+            if ($14 != "-" && !ishex($14, 64)) bad("zip_sha256 の形式が不正です")
+            if ($15 == "-") bad("log_dir がありません")
+            if (ev == "start") {
+                if ($7 != "-" || $8 != "-") bad("start の result・exit_code は - です")
+                if (!isnum($10)) bad("elapsed_sec の形式が不正です")
+                if ($16 != "-") bad("start の detail は - です")
+                if (id in st) bad("同じ run_id の start が重複しています（" id "）")
+                st[id] = NR; boot[id] = $5
+            } else if (ev == "end") {
+                if ($7 != "success" && $7 != "failure" && $7 != "interrupted") bad("end の result が不正です（" $7 "）")
+                if (!isnum($8) || length($8) > 3 || $8 + 0 > 255) bad("exit_code の形式が不正です（" $8 "）")
+                if ($7 == "success" && $8 + 0 != 0) bad("result success の exit_code が 0 ではありません")
+                if ($7 != "success" && $8 + 0 == 0) bad("result " $7 " の exit_code が 0 です")
+                if (!isnum($10)) bad("elapsed_sec の形式が不正です")
+                if ($7 == "interrupted" && $16 != "SIGINT" && $16 != "SIGTERM") bad("中断の end の detail がシグナル名ではありません")
+                if ($7 != "interrupted" && $16 != "-") bad("end の detail が不正です")
+                if (id in en) bad("同じ run_id の end が重複しています（" id "）")
+                if (id in it) bad("同じ run_id に interrupted と end の両方があります（" id "）")
+                if (!(id in st)) bad("start のない end があります（" id "）")
+                if (boot[id] != $5) bad("end の boot_id が start と異なります（" id "）")
+                en[id] = NR
+            } else {
+                if ($7 != "vm_swap_or_reboot" && $7 != "abnormal_exit") bad("interrupted の result が不正です（" $7 "）")
+                if ($8 != "-" || $10 != "-") bad("interrupted の exit_code・elapsed_sec は - です")
+                if ($16 !~ /^detected_by=/ || !isrunid(substr($16, 13)) || substr($16, 13) == id) bad("interrupted の detail（detected_by）が不正です")
+                if (id in it) bad("同じ run_id の interrupted が重複しています（" id "）")
+                if (id in en) bad("同じ run_id に end と interrupted の両方があります（" id "）")
+                if (!(id in st)) bad("start のない interrupted があります（" id "）")
+                if (boot[id] != $5) bad("interrupted の boot_id が start と異なります（" id "）")
+                it[id] = NR
+            }
+        }
+    ' "${f}" 2>/dev/null || {
+        local rc=$?
+        (( rc == 1 )) || echo "読み取れません"
+        return 1
+    }
+    return 0
+}
+
+# 履歴ファイルを確認する（なければ 0600 で作成し、見出し行を書く）。不正なら停止する（自動では修復・削除・上書きしない）
 ensure_history_file() {
-    local why first
+    local why
     if [[ ! -e "${HISTORY_FILE}" && ! -L "${HISTORY_FILE}" ]]; then
         if ! ( umask 077; set -o noclobber; printf '%s\n' "${HISTORY_HEADER}" >"${HISTORY_FILE}" ) 2>/dev/null; then
             fail_record "実行履歴を作成できません: ${HISTORY_FILE}"
@@ -961,10 +1040,7 @@ ensure_history_file() {
         return 0
     fi
     why="$(private_file_ok "${HISTORY_FILE}" 0)" || fail_record "実行履歴を使用できません（${why}）: ${HISTORY_FILE}"
-    IFS= read -r first <"${HISTORY_FILE}" || first=""
-    if [[ "${first}" != "${HISTORY_HEADER}" ]]; then
-        fail_record "実行履歴の見出し行（形式・バージョン）が想定と異なります: ${HISTORY_FILE}"
-    fi
+    why="$(validate_history)" || fail_record "実行履歴の内容が不正です（${why//$'\n'/ }）: ${HISTORY_FILE}"
 }
 
 # 履歴に 1 行を追記する（失敗したら 1 を返す）。列は HISTORY_HEADER の順
@@ -977,13 +1053,14 @@ append_history() {
     for (( i = 3; i <= 14; i++ )); do
         line+=$'\t'"$(tsv_value "${!i:-}")"
     done
-    # 追記の前に、置き換え・シンボリックリンク化されていないことを再確認する
+    # 追記の前に、置き換え・シンボリックリンク化されていないこと、内容が正しいことを再確認する
     private_file_ok "${HISTORY_FILE}" 0 >/dev/null || return 1
+    validate_history >/dev/null || return 1
     printf '%s\n' "${line}" >>"${HISTORY_FILE}" 2>/dev/null || return 1
     return 0
 }
 
-# 履歴に、指定した run_id・event の行がいくつあるか
+# 履歴に、指定した run_id・event の行がいくつあるか（validate_history で検証した後に使う）
 history_count() {
     awk -F'\t' -v id="$1" -v ev="$2" 'NR > 1 && $3 == id && $2 == ev { n++ } END { print n + 0 }' "${HISTORY_FILE}" 2>/dev/null || echo 0
 }
@@ -1130,6 +1207,9 @@ record_run_start() {
     SELF_STARTTIME="$(proc_starttime "$$" 2>/dev/null || true)"
     [[ "${SELF_STARTTIME}" =~ ^[0-9]+$ ]] || fail_record "このプロセスの識別情報（starttime）を取得できません"
     ensure_history_file
+    if (( $(history_count "${RUN_ID}" start) + $(history_count "${RUN_ID}" end) + $(history_count "${RUN_ID}" interrupted) > 0 )); then
+        fail_record "今回の実行 ID（${RUN_ID}）の記録が既に履歴にあります"
+    fi
     RUN_STARTED_AT="$(now_iso)"
     RUN_STATE_PHASE="running"
     write_run_state || fail_record "実行中の状態ファイルを作成できません: ${RUN_STATE_FILE}"

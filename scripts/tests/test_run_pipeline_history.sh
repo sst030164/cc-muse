@@ -419,6 +419,169 @@ mismatch_case mismatch_finished "履歴に end を記録できていません" m
 mismatch_case history_bad_header "見出し行（形式・バージョン）が想定と異なります" mm_bad_header
 mismatch_case history_perm_0644 "実行履歴を使用できません（権限が 0600 ではありません" mm_hist_0644
 
+# ----------------------------------------------------------------------------
+# 履歴レコードの検証（列数・形式・重複・矛盾）。不正な行があれば 60 で停止し、履歴・状態ファイルを変更しない
+# ----------------------------------------------------------------------------
+H1="20261209_080000_101"; H2="20261209_090000_102"; H3="20261209_100000_103"; H4="20261209_110000_104"; H5="20261209_120000_105"
+ZSHA="$(printf 'z' | sha256sum | cut -c1-64)"
+rec_start() { printf '1\tstart\t%s\t2026-12-09T08:00:00+0900\t%s\t-\t-\t-\t1. 事前確認\t0\t-\t-\t-\t-\t/x/logs/%s\t-\n' "$1" "$2" "$1"; }
+#   rec_end <run_id> <boot> <result> <exit> <detail>
+rec_end() { printf '1\tend\t%s\t2026-12-09T08:09:00+0900\t%s\t%s\t%s\t%s\t7. ZIP 作成\t540\t900\t150\t300\t%s\t/x/logs/%s\t%s\n' "$1" "$2" "${REPO_SHA}" "$3" "$4" "${ZSHA}" "$1" "$5"; }
+#   rec_int <run_id> <boot> <reason> <detected_by>
+rec_int() { printf '1\tinterrupted\t%s\t2026-12-09T09:30:00+0900\t%s\t%s\t%s\t-\t5. Unity（WebGL ビルド）\t-\t-\t-\t-\t-\t/x/logs/%s\tdetected_by=%s\n' "$1" "$2" "${REPO_SHA}" "$3" "$1" "$4"; }
+
+# 正しい履歴（成功・失敗・シグナルでの中断・過去の interrupted 2 種・状態ファイルを手動で移した start のみの実行）
+write_valid_history() {
+    mkdir -p "${SD}"; chmod 0700 "${SD}"
+    {
+        printf '%s\n' "${HEADER}"
+        rec_start "${H1}" "${BOOT_OLD}"; rec_end "${H1}" "${BOOT_OLD}" success 0 -
+        rec_start "${H2}" "${BOOT_OLD}"; rec_end "${H2}" "${BOOT_OLD}" failure 5 -
+        rec_start "${H3}" "${BOOT_OLD}"; rec_int "${H3}" "${BOOT_OLD}" vm_swap_or_reboot "${H4}"
+        rec_start "${H4}" "${BOOT_NOW}"; rec_end "${H4}" "${BOOT_NOW}" interrupted 143 SIGTERM
+        rec_start "${H5}" "${BOOT_NOW}"
+    } >"${HIST}"
+    chmod 0600 "${HIST}"
+}
+
+if selected history_valid; then
+    case_begin history_valid
+    write_valid_history
+    cp -p "${HIST}" "${R}/hist-orig"
+    run_pipeline
+    rc_is 0
+    out_lacks "実行履歴の内容が不正です"
+    n="$(wc -l <"${R}/hist-orig")"
+    head -n "${n}" "${HIST}" | cmp -s - "${R}/hist-orig" && ok "既存のレコードは変更されていない" || ng "既存のレコードが変更された"
+    id="$(last_run_id)"
+    [[ "$(hist_count "${id}" start)" == 1 && "$(hist_count "${id}" end)" == 1 ]] && ok "今回の start・end を追記" || ng "今回の記録がない"
+    [[ "$(( $(wc -l <"${HIST}") - n ))" == 2 ]] && ok "追記は 2 行だけ" || ng "追記の行数: $(( $(wc -l <"${HIST}") - n ))"
+    case_end
+fi
+
+# 過去に正しく記録された interrupted がある状態で、別の前回の実行の未完了を検知する → 許容して記録する
+if selected history_past_interrupted_ok; then
+    case_begin history_past_interrupted_ok
+    write_valid_history
+    make_prev "${PREV_ID}" "${BOOT_OLD}" "${UNUSED_PID}" 12345
+    echo license198 >"${R}/stub-unity-mode"
+    run_pipeline
+    rc_is 198
+    out_has "VM 交換・再起動による中断の可能性"
+    [[ "$(hist_count "${H3}" interrupted)" == 1 ]] && ok "過去の interrupted は 1 件のまま" || ng "過去の interrupted: $(hist_count "${H3}" interrupted)"
+    [[ "$(hist_count "${PREV_ID}" interrupted)" == 1 ]] && ok "今回検知した interrupted を記録" || ng "interrupted: $(hist_count "${PREV_ID}" interrupted)"
+    [[ ! -e "${STATE}" ]] && ok "状態ファイルを片付けた" || ng "状態ファイルが残っている"
+    case_end
+fi
+
+# 不正な履歴 → 60。履歴を変更しない（状態ファイルなしの場合）
+#   bad_hist_case <name> <期待するメッセージ> <追記する行（printf の結果）>
+bad_hist_case() {
+    local name="$1" msg="$2" line="$3"
+    selected "${name}" || return 0
+    case_begin "${name}"
+    write_valid_history
+    printf '%s\n' "${line}" >>"${HIST}"
+    before="$(fingerprint "${STATE}" "${HIST}")"
+    run_pipeline
+    expect_stop_unchanged "${before}" "${msg}"
+    out_has "実行履歴の内容が不正です"
+    case_end
+}
+G="20261209_130000_106"
+good_start="$(rec_start "${G}" "${BOOT_NOW}")"
+bad_hist_case history_too_few_columns "列数が 16 ではありません（15 列）" "${good_start%$'\t'-}"
+bad_hist_case history_extra_columns "列数が 16 ではありません（17 列）" "${good_start}"$'\textra'
+bad_hist_case history_bad_version "version が 1 ではありません（2）" "2${good_start#1}"
+bad_hist_case history_bad_event "event が不正です（finish）" "${good_start/$'\t'start$'\t'/$'\t'finish$'\t'}"
+bad_hist_case history_bad_run_id "run_id の形式が不正です" "${good_start/${G}/2026-12-09_1}"
+bad_hist_case history_bad_boot_id "boot_id の形式が不正です" "${good_start/${BOOT_NOW}/not-a-boot-id}"
+bad_hist_case history_missing_field "9 列目が空です（必須）" "${good_start/1. 事前確認/}"
+bad_hist_case history_bad_exit_code "exit_code の形式が不正です（abc）" "$(rec_end "${H5}" "${BOOT_NOW}" failure abc -)"
+bad_hist_case history_exit_code_range "exit_code の形式が不正です（256）" "$(rec_end "${H5}" "${BOOT_NOW}" failure 256 -)"
+bad_hist_case history_success_nonzero "result success の exit_code が 0 ではありません" "$(rec_end "${H5}" "${BOOT_NOW}" success 1 -)"
+bad_hist_case history_dup_start "同じ run_id の start が重複しています（${H1}）" "$(rec_start "${H1}" "${BOOT_OLD}")"
+bad_hist_case history_dup_end "同じ run_id の end が重複しています（${H2}）" "$(rec_end "${H2}" "${BOOT_OLD}" failure 5 -)"
+bad_hist_case history_dup_interrupted "同じ run_id の interrupted が重複しています（${H3}）" "$(rec_int "${H3}" "${BOOT_OLD}" abnormal_exit "${H5}")"
+bad_hist_case history_end_then_interrupted "同じ run_id に end と interrupted の両方があります（${H1}）" "$(rec_int "${H1}" "${BOOT_OLD}" abnormal_exit "${H5}")"
+bad_hist_case history_interrupted_then_end "同じ run_id に interrupted と end の両方があります（${H3}）" "$(rec_end "${H3}" "${BOOT_OLD}" failure 5 -)"
+bad_hist_case history_end_without_start "start のない end があります（${G}）" "$(rec_end "${G}" "${BOOT_NOW}" success 0 -)"
+bad_hist_case history_end_boot_mismatch "end の boot_id が start と異なります（${H5}）" "$(rec_end "${H5}" "${BOOT_OLD}" success 0 -)"
+bad_hist_case history_interrupted_self "interrupted の detail（detected_by）が不正です" "$(rec_int "${H5}" "${BOOT_NOW}" abnormal_exit "${H5}")"
+bad_hist_case history_signal_without_name "中断の end の detail がシグナル名ではありません" "$(rec_end "${H5}" "${BOOT_NOW}" interrupted 143 -)"
+bad_hist_case history_empty_line "列数が 16 ではありません（0 列）" ""
+bad_hist_case history_control_char "制御文字（タブ・改行以外）を含んでいます" "${good_start/1. 事前確認/$'1.\r'}"
+
+# 最後の行が改行で終わっていない（書き込みが途中で終わった）→ 60、変更しない（追記で行が連結されない）
+if selected history_no_trailing_newline; then
+    case_begin history_no_trailing_newline
+    write_valid_history
+    printf '1\tstart\t%s' "${G}" >>"${HIST}"
+    before="$(fingerprint "${STATE}" "${HIST}")"
+    run_pipeline
+    expect_stop_unchanged "${before}" "最後の行が改行で終わっていません"
+    case_end
+fi
+
+# 前回の実行の状態ファイルは正しいが、無関係な run_id の壊れたレコードがある → 60。状態ファイル・履歴とも変更しない
+mm_unrelated_broken() { printf '1\tend\t%s\t2026-12-09T08:09:00+0900\tbroken\n' "${H1}" >>"${HIST}"; }
+mismatch_case history_unrelated_broken "列数が 16 ではありません（5 列）" mm_unrelated_broken
+
+# 今回の実行 ID が既に履歴にある → 60（同じ run_id を重ねて記録しない）
+if selected history_run_id_reused; then
+    case_begin history_run_id_reused
+    write_valid_history
+    cp "${HIST}" "${R}/hist-base"
+    # 実行 ID は <日時>_<PID>。日時を固定できないため、date のスタブで固定する
+    mkdir -p "${R}/datebin"
+    cat >"${R}/datebin/date" <<'SH'
+#!/bin/bash
+if [[ "${1:-}" == "+%Y%m%d_%H%M%S" ]]; then echo 20261209_140000; exit 0; fi
+exec /bin/date "$@"
+SH
+    chmod +x "${R}/datebin/date"
+    : >"${R}/run-ids"
+    for pid_guess in $(seq "$(( $(cat /proc/sys/kernel/ns_last_pid) + 1 ))" "$(( $(cat /proc/sys/kernel/ns_last_pid) + 400 ))"); do
+        rec_start "20261209_140000_${pid_guess}" "${BOOT_NOW}" >>"${R}/run-ids"
+    done
+    cat "${R}/run-ids" >>"${HIST}"
+    before="$(fingerprint "${STATE}" "${HIST}")"
+    EXTRA_ENV=(PATH="${R}/datebin:${PATH}")
+    run_pipeline
+    EXTRA_ENV=()
+    if [[ "${RC}" == 60 ]]; then
+        expect_stop_unchanged "${before}" "の記録が既に履歴にあります"
+    else
+        ng "実行 ID の重複を検知しなかった（終了コード ${RC}。PID の推測が外れた可能性）"
+    fi
+    case_end
+fi
+
+# 実行中に履歴が壊された → end を追記しない（終了コードは変えず、状態ファイルに finished を残す）
+if selected history_corrupted_during_run; then
+    case_begin history_corrupted_during_run
+    echo pause >"${R}/stub-unity-mode"
+    run_pipeline_bg
+    if wait_file "${R}/unity.paused"; then
+        printf '1\tbroken\n' >>"${HIST}"
+        cp -p "${HIST}" "${R}/hist-corrupt"
+        : >"${R}/stub-unity-mode"
+        rm -f "${R}/unity.paused"
+        wait_bg
+        rc_is 0
+        out_has "実行履歴に end を記録できませんでした"
+        cmp -s "${HIST}" "${R}/hist-corrupt" && ok "壊れた履歴に追記・変更していない" || ng "履歴が変更された"
+        [[ -f "${STATE}" ]] && grep -q $'^phase\tfinished$' "${STATE}" && ok "状態ファイルに finished を残した" || ng "状態ファイルに finished がない"
+        before="$(fingerprint "${STATE}" "${HIST}")"
+        rm -f "${R}/unity-calls"
+        run_pipeline
+        expect_stop_unchanged "${before}" "実行履歴の内容が不正です"
+    else
+        ng "Unity の起動確認に到達しない"; wait_bg
+    fi
+    case_end
+fi
+
 # interrupted が既に記録済み（前回の検知の後に状態ファイルを片付ける前に止まった）→ 重複させない
 if selected no_duplicate_interrupted; then
     case_begin no_duplicate_interrupted
