@@ -868,26 +868,74 @@ WebGL ビルドでは MemAvailable が 198 MiB まで下がり、スワップも
 VM 交換後や、パイプラインが終了コード 198 で止まったときに、Muse の実行環境と Unity のライセンスの状態を確認する。
 詳細設計は [docs/environment-recovery-design.md](docs/environment-recovery-design.md) の 5・9〜11 章。
 
-**現時点で実装しているのは「確認と判定」だけである。ライセンスの復旧処理は `restore_unity_license.sh` に実装したが（STEP 9-3b-3）、このスクリプトからはまだ呼び出さない**（STEP 9-3b-4 で実装予定）。
-ライセンスが無効と判定した場合は復旧を行わずに終了コード 74 で停止する。その場合は下記「Unity ライセンス復旧」の手順（Unity CLI による正規の手順。ブラウザでのユーザー操作が必要）で再認証してから、
-もう一度このスクリプトで確認する。
-machine-id の変更やライセンス認証の回避は行わない。
+**このスクリプトが環境復旧の統一の入口である**（STEP 9-3b-4）。ライセンスが有効なら復旧を行わずに終了し、無効なら下記「Unity ライセンス復旧」の
+`scripts/restore_unity_license.sh` の各サブコマンド（Unity CLI による正規の手順。ブラウザでのサインインが必要）を呼んで復旧する。
+復旧の途中でユーザーの操作が必要になった時点で終了し、同じコマンドの再実行で続きから再開する（別のシェル・別の実行セッションからでよい）。
+完全な無人実行は目的としない。machine-id の変更やライセンス認証の回避は行わない。
+**統合（STEP 9-3b-4）は Muse 実機では未検証である**（開発環境のテストのみ）。
 
 ### 実行コマンド
 
 ```bash
 cd /home/hatch/workspace/repositories/cc-muse
-scripts/restore_environment.sh --check-only
+scripts/restore_environment.sh                 # 確認し、無効なら復旧を始める（または進行中の復旧を再開する）
+scripts/restore_environment.sh --check-only    # 確認だけ（従来どおり。復旧・再開はしない）
 ```
 
 | オプション | 内容 |
 | --- | --- |
-| `--check-only` | 確認だけを行う（パッケージの導入、D-Bus・キーリングの作成、認証、プロセスの終了、設定の変更をしない）。現時点では指定の有無で動作は変わらない（非 root の場合の扱いのみ異なる） |
+| `--check-only` | 確認だけを行う（パッケージの導入、D-Bus・キーリングの作成、認証、プロセスの終了、設定の変更、復旧・再開をしない）。ライセンスが無効なら 74 |
 | `--skip-network` | GitHub への接続確認（`git ls-remote`）を省略する。SSH・Git の設定ファイルの確認は行う |
-| `--skip-unity` | Unity Editor によるライセンス確認を省略する（ライセンスは「未確認」と記録し、終了コードは 0） |
+| `--skip-unity` | Unity Editor によるライセンス確認を省略する（ライセンスは「未確認」と記録し、終了コードは 0。復旧・再開もしない） |
+| `--license-mode M` | ライセンスが無効な場合の動作。`auto`（既定）: 標準入力・標準出力が端末なら `interactive`、そうでなければ `split`。`interactive`: `restore_unity_license.sh run`（対話モード）で復旧する。`split`: 段階的に復旧し、ユーザーの操作が必要な時点で終了する。`none`: 復旧しない（無効なら 74。従来の動作） |
+| `--user-ready` | ブラウザで Unity ID にサインインできる状態であることを示す。`split` ではこの指定があるときだけサインイン URL を発行する |
+| `--retry-activate` | 前回の `license activate` が失敗した復旧セッションで activate を再実行する（指定しなければ自動では再試行しない） |
 | `-h`, `--help` | 使い方を表示する |
 
-`--license-mode`・`--recreate-probe`（設計書 5.1・5.4）はライセンス復旧とあわせて後の STEP で実装する（現時点で指定すると終了コード 2）。
+`--recreate-probe`（設計書 5.4）は未実装。
+
+### ライセンス復旧の運用（統一の入口）
+
+Muse のように端末で対話できない場合（`split`）は、次のように再実行を繰り返す。各回の終了コードで次の操作が分かる。
+
+```bash
+scripts/restore_environment.sh                # 無効なら復旧セッションを準備して 77（ユーザーの準備待ち）
+# ブラウザで Unity ID にサインインできる状態にしてから:
+scripts/restore_environment.sh --user-ready   # サインイン URL を端末に表示して 78（サインイン待ち）
+# 表示された URL をブラウザで開いてサインインした後に（約 5 分以内。別のシェルからでよい）:
+scripts/restore_environment.sh                # サインインの完了を判定 → 有効化 → 後片付け → verify → 0
+```
+
+| 終了コード | 状態 | 次の操作 |
+| --- | --- | --- |
+| 0 | ライセンス有効（復旧不要、または復旧完了） | なし |
+| 77 | 復旧セッションを準備した（ユーザーの準備待ち） | ブラウザでサインインできる状態にしてから `--user-ready` を付けて再実行 |
+| 78 | サインイン URL を表示した（サインイン待ち） | URL でサインインした後に再実行（サインインの完了を待って判定する） |
+| 76 | 復旧の失敗 | 表示された次の手順に従う（下表） |
+| 79 | 後片付けが必要・未完了 | 表示された PID・ディレクトリを確認し、再実行（後片付けを再試行する） |
+| 72 | 隔離環境の起動・検証の失敗 | `restore_unity_license.sh` のログで原因を確認する（既存のキーリング・D-Bus へのフォールバックはしない） |
+| 75 | ライセンスを判定できない（復旧後の verify を含む） | Unity のログ・メモリを確認して再実行（verify から再開する） |
+
+**失敗時の復旧**（76 の場合。スクリプトが状況に応じて表示する）
+
+| 状況 | 対応 |
+| --- | --- |
+| サインインの失敗・タイムアウト | 準備ができたら `--user-ready` を付けて再実行（試行は 3 回まで）。中止する場合は `scripts/restore_unity_license.sh cleanup` |
+| `license activate` の失敗（有効化上限の可能性） | Unity ID のアカウントページで不要になった有効化を確認してから `--retry-activate` を付けて再実行。**再実行しても自動では activate しない**。このスクリプトはライセンスの返却を行わない |
+| activate の成否不明・license status の不一致 | そのまま再実行（license status で確認し直す。activate は再実行しない） |
+| verify でライセンス無効 | 再実行すると確認し直し、新しい復旧セッションを準備する（サインインが再び必要） |
+| 監視プロセスの消失・状態の不整合 | `scripts/restore_unity_license.sh status` で確認し、`scripts/restore_unity_license.sh cleanup` の後に再実行 |
+
+- 状態の確認（読み取りのみ）: `scripts/restore_unity_license.sh status`
+- 進行中の復旧セッションは `/home/hatch/workspace/state/cc-muse/license-restore/current.state` に記録され、再実行はその状態（phase）から再開する。
+  再開する場合は、実行中のプロセスの確認と最初のライセンス確認を省略し、各フェーズの確認は `restore_unity_license.sh` が行う
+- **VM 交換（boot_id の変化）の後は、以前の復旧セッションを再開しない**。記録された PID・監視プロセス・隔離ディレクトリには何もせず、ライセンスを確認し直して、
+  無効なら新しい復旧セッションを準備する（以前の記録は `license-restore/history/` に移る）
+- 中断（Ctrl-C）した場合も、再実行で続きから再開する
+- ロックは `restore_environment.sh` が取得し、`restore_unity_license.sh` に引き継ぐ（内部用の引数 `--lock-held-by-parent`）。実行中に別の
+  `restore_environment.sh`・`restore_unity_license.sh` を起動すると、待たずに 70・80 で終了する
+- 各サブコマンドを `scripts/restore_unity_license.sh` で直接実行することもできる（下記「Unity ライセンス復旧」）。その状態から `restore_environment.sh` で再開してもよい
+- サインイン URL は端末にだけ表示され、ログ・状態ファイルには記録されない
 
 ### 処理内容
 
@@ -896,9 +944,11 @@ scripts/restore_environment.sh --check-only
 | 1 | 前提確認 | 必要コマンド、ログ・状態ディレクトリ（0700）、多重起動の防止（`/home/hatch/workspace/state/cc-muse/.restore.lock`）、`run_pipeline.sh` のロックの取得（実行中なら停止） |
 | 2 | 実行環境 | OS（Ubuntu 24.04）、x86_64、machine-id（履歴と比較。**ライセンスの判定には使わない**）、boot_id、実行ユーザー、`/home/hatch`、ディスク、Blender 4.5.17（`--version`）、Unity Editor・WebGL Build Support、Unity CLI 1.3.0、`unity-run` の内容（期待値との一致だけを確認。不一致でも内容は出力せず、変更もしない）、メモリ、キーリング関連パッケージ、apt のロック（読み取りのみ） |
 | 3 | Git・SSH・GitHub | リポジトリ（main・クリーン）、`~/.ssh/config`・秘密鍵のモード（内容は読まない）・known_hosts、Git の global 設定の読み込み元（値は `user.*` 以外表示しない）、`core.sshCommand` の有無、`git ls-remote`（読み取りのみ、60 秒） |
-| 4 | 実行中のプロセス | `run_pipeline.sh` と同じ規則（「実行中のプロセスの確認」）。Blender・Unity Editor・判別できないプロセスがあれば停止（終了させない）。認証ブローカー・Licensing Client は許可 |
-| 5 | ライセンス確認 | 固定パス `/home/hatch/workspace/tests/cc-muse/license-probe` の最小プロジェクトで、`unity-run -batchmode -nographics -quit -projectPath … -logFile …` を起動（最大 600 秒）。起動の直前にプロセスを再確認する |
-| 6 | 記録 | `summary.txt`、状態ファイル `environment-status.tsv`、machine-id の履歴 `machine-id-history.tsv`（追記のみ） |
+| 4 | 復旧セッションの確認 | `license-restore/current.state` を読む（読み取りのみ）。同じ boot_id で進行中なら、5・6 を行わずに続きから再開する（7） |
+| 5 | 実行中のプロセス | `run_pipeline.sh` と同じ規則（「実行中のプロセスの確認」）。Blender・Unity Editor・判別できないプロセスがあれば停止（終了させない）。認証ブローカー・Licensing Client は許可 |
+| 6 | ライセンス確認 | 固定パス `/home/hatch/workspace/tests/cc-muse/license-probe` の最小プロジェクトで、`unity-run -batchmode -nographics -quit -projectPath … -logFile …` を起動（最大 600 秒）。起動の直前にプロセスを再確認する。有効なら復旧しない |
+| 7 | ライセンス復旧 | 無効なら（`--check-only`・`none` を除く）`restore_unity_license.sh` の `prepare` → `login --user-ready --detach`（URL の表示）→ `login-wait` → `activate` → `cleanup` → `verify`（`interactive` では `run`）。上記「ライセンス復旧の運用」 |
+| 8 | 記録 | `summary.txt`、状態ファイル `environment-status.tsv`（復旧の結果 `license_recovery`、復旧セッションの状態、子の終了コードを含む）、machine-id の履歴 `machine-id-history.tsv`（追記のみ。recovery 列に復旧の結果） |
 
 - 環境・Git の確認で `WARN` の項目があっても処理は続ける。GitHub に接続できない場合も `WARN` とし、ライセンス確認は続ける
 - 環境確認で `NG` があれば、ライセンス確認を行わずに 71 で停止する。プロセスが実行中なら 73 で停止する
@@ -912,7 +962,7 @@ scripts/restore_environment.sh --check-only
 | 判定 | 条件 | 終了コード |
 | --- | --- | --- |
 | 有効 | Unity の終了コードが 0、ログがあり、ライセンスエラーの記録がない | 0 |
-| 無効 | 終了コード 198、またはログにライセンスエラー（`run_pipeline.sh` と同じパターン） | 74 |
+| 無効 | 終了コード 198、またはログにライセンスエラー（`run_pipeline.sh` と同じパターン） | 復旧へ（`--check-only`・`none` は 74） |
 | 判定不能 | タイムアウト（600 秒）、198 以外の失敗、ログが作成されない、**起動したプロセスを停止・確認できなかった**（終了コードにかかわらず） | 75 |
 
 machine-id の変化だけでは無効と判定しない（変化はサマリーに表示する）。
@@ -941,10 +991,15 @@ machine-id の変化だけでは無効と判定しない（変化はサマリー
 | 2 | 引数が不正 |
 | 70 | 前提確認の失敗（ロック取得不可、`run_pipeline.sh` 実行中、ログ・状態ディレクトリを作れない、想定外のエラー） |
 | 71 | 環境確認の失敗（OS・ツール・バージョン・ディスク・永続領域・`unity-run` の内容・ライセンス確認用プロジェクト） |
+| 72 | ライセンス復旧の隔離環境（専用 D-Bus・一時キーリング・監視プロセス）の起動・検証の失敗 |
 | 73 | Blender・Unity Editor・判別できない Unity 関連プロセスが実行中 |
-| 74 | ライセンス無効（復旧は未実装。正規の手順で手動で再認証する） |
-| 75 | ライセンス判定不能 |
-| 130 / 143 | SIGINT / SIGTERM による中断（起動した Unity のプロセスグループと作成途中のものを片付けてから終了） |
+| 74 | ライセンス無効で、復旧を行わなかった（`--check-only`・`--license-mode none`） |
+| 75 | ライセンス判定不能（復旧後の verify で判定できない場合を含む） |
+| 76 | ライセンス復旧の失敗（次の手順を表示する） |
+| 77 | ライセンス復旧: ユーザーの準備待ち |
+| 78 | ライセンス復旧: ブラウザでのサインイン待ち |
+| 79 | ライセンス復旧: 後片付けが必要・未完了 |
+| 130 / 143 | SIGINT / SIGTERM による中断（起動した Unity のプロセスグループと作成途中のものを片付けてから終了。復旧の途中なら再実行で再開できる） |
 
 ### 出力先
 
@@ -961,7 +1016,11 @@ machine-id の変化だけでは無効と判定しない（変化はサマリー
 
 ```bash
 scripts/tests/test_restore_environment.sh
+scripts/tests/test_restore_integration.sh    # 統合（root、dbus-daemon・gnome-keyring-daemon が必要）
 ```
+
+`test_restore_integration.sh` は、実際の `dbus-daemon`・`gnome-keyring-daemon` と apt・Unity CLI・Unity Editor のスタブで、
+有効時のスキップ、復旧の開始・再開・完了、各フェーズの異常、VM 交換、ロックの競合・引き継ぎ、監視プロセスの消失、後片付けの失敗、中断を確認する。
 
 テスト用の一時ディレクトリに偽の `/home/hatch`・`/proc`・`/etc` を作り、`setpriv`（`unity-run` が呼ぶ）・`ssh`・`ssh-keygen` をスタブに置き換えて実行する。
 停止処理（`owned_group.py`）は実際のプロセスで、PID の再利用・グループ内の想定外のプロセス・PGID を確認できない場合にシグナルを送らないことも確認する。
@@ -982,7 +1041,8 @@ scripts/tests/test_restore_environment.sh
 - 状態履歴には 3 回分が `unchecked`・`unchecked`・`invalid` として記録された。machine-id の記録形式は、ログ（`summary.txt`・`restore.log`）では SHA-256 の先頭 12 文字、状態ファイル（`environment-status.tsv`・`machine-id-history.tsv`、0600）では生値である（設計書 10.5・10.6）
 - 既存環境への影響はなかった: 既存の Unity 検証用プロジェクトと WebGL 成果物のチェックサムは実行前後で一致し、Git 作業ツリーはクリーンのまま、Git・SSH 設定の変更・パッケージ導入・ライセンス再認証はいずれも行われなかった
 
-**未検証事項**: ライセンス有効時の実機判定（終了コード 0）、判定不能時（75）の実機動作、実際の Unity プロセスへの SIGTERM・SIGKILL による停止、root 以外のユーザーでの動作、ライセンス復旧処理（未実装）。
+**未検証事項**: ライセンス有効時の実機判定（終了コード 0）、判定不能時（75）の実機動作、実際の Unity プロセスへの SIGTERM・SIGKILL による停止、root 以外のユーザーでの動作、
+`restore_unity_license.sh` との統合（STEP 9-3b-4。実装済み・Muse 未検証）。
 
 ## Unity ライセンス復旧（scripts/restore_unity_license.sh）
 
@@ -990,9 +1050,10 @@ VM 交換後の Unity ライセンス再認証（設計書 [environment-recovery
 STEP 9-3b-2 で復旧セッションの準備（`prepare`）・状態確認（`status`）・後片付け（`cleanup`）を、
 STEP 9-3b-3 で Unity CLI によるサインイン（`login`・`login-wait`）、ライセンスの有効化（`activate`）、コールド状態での確認（`verify`）、対話モード（`run`）を実装した。
 **Unity CLI はすべてセッション監視プロセスの直接の子として起動する**（スクリプトから直接起動しない）。ライセンスの返却・`auth logout` は行わない。
-`restore_environment.sh` からはまだ呼び出されない（STEP 9-3b-4 で実装予定）。
+通常は統一の入口 `scripts/restore_environment.sh` から呼ばれる（STEP 9-3b-4。上記「ライセンス復旧の運用」）。各サブコマンドを直接実行することもできる。
 
-**STEP 9-3b-3 の Muse 実機検証は完了している**（2026-12-11、コミット `1975c96`。分割モードの `prepare`〜`verify` が全フェーズ 0 で `verified` に到達。下記「Muse 最終実機検証」を参照）。`run` による一括復旧は Muse で未検証。次の作業は STEP 9-3b-4（`restore_environment.sh` との統合）である。
+**STEP 9-3b-3 の Muse 実機検証は完了している**（2026-12-11、コミット `1975c96`。分割モードの `prepare`〜`verify` が全フェーズ 0 で `verified` に到達。下記「Muse 最終実機検証」を参照）。`run` による一括復旧は Muse で未検証。
+STEP 9-3b-4（`restore_environment.sh` との統合）は実装済みで、Muse 実機では未検証である。
 
 **STEP 9-3b-2 の実装と主要な Muse 実機検証は完了している**（2026-12-10、コミット `121810e`。prepare・別の実行セッションからの status・cleanup がすべて終了コード 0。下記「Muse 実機検証」を参照）。
 
@@ -1204,7 +1265,7 @@ Unity CLI（`/home/hatch/bin/unity-cli`）と `unity-run` はテスト用のル�
 #### 残る未検証事項・制約（今回の成功をもって合格とはしない）
 
 - `run` サブコマンドによる一括復旧の Muse 実機検証
-- `restore_environment.sh` との統合（STEP 9-3b-4）
+- `restore_environment.sh` との統合（STEP 9-3b-4。実装済み・Muse 未検証）
 - 実際に apt の競合が起きた場合の再試行の経路
 - 既存のキーリング・D-Bus が存在する環境での非干渉
 - ライセンス有効化の上限に達した場合の実機での挙動
@@ -1406,6 +1467,6 @@ Unity ライセンス運用などは [docs/environment.md](docs/environment.md) 
 | Unity プロジェクト（リポジトリ） | `unity/` に雛形・`SampleHouseBuilder.cs`・Unity が生成した設定ファイル（`ProjectSettings` 一式、`packages-lock.json`）を反映済み。Muse の検証用コピーでコンパイル・シーン生成（正常系・異常系）を検証済み。`WebGLBuilder.cs` による WebGL ビルドを Muse で検証済み（2026-12-09） |
 | 一括実行パイプライン | `scripts/run_pipeline.sh` を Muse で正常系の一気通貫実行に成功（2026-12-09、351 秒）。認証ブローカー判定の修正版での再実行と異常系は未検証 |
 | Unity テスト用プロジェクト（Muse） | `/home/hatch/workspace/tests/cc-muse/` で FBX 連携・WebGL ビルドを検証済み |
-| 環境確認・ライセンス判定 | `scripts/restore_environment.sh` を実装（STEP 9-3b-1）。Muse 実機で検証済み（2026-12-10、段階 A〜C。ライセンス無効時に終了コード 74 で正しく判定。有効時の判定は未検証） |
-| ライセンス復旧セッションの準備・後片付け | `scripts/restore_unity_license.sh` の `prepare`・`status`・`cleanup` を実装（STEP 9-3b-2）。Muse 実機で検証済み（2026-12-10、`121810e`。隔離・I1〜I9・別の実行セッション間の監視プロセスの継続・SIGTERM による停止・隔離ディレクトリの削除に成功）。`login`・`login-wait`・`activate`・`cleanup`・`verify`（STEP 9-3b-3）は Muse 実機で全フェーズ成功（2026-12-11、`1975c96`。`verified` に到達、認証ブローカーは保持した pidfd で停止）。`run` の実機検証と `restore_environment.sh` との統合（STEP 9-3b-4）は未実施 |
+| 環境確認・ライセンス判定 | `scripts/restore_environment.sh` を実装（STEP 9-3b-1）。Muse 実機で検証済み（2026-12-10、段階 A〜C。ライセンス無効時に終了コード 74 で正しく判定。有効時の判定は未検証）。STEP 9-3b-4 で環境復旧の統一の入口とし、ライセンス無効時に `restore_unity_license.sh` を呼んで復旧・再開するよう統合（開発環境のテストのみ。Muse 未検証） |
+| ライセンス復旧セッションの準備・後片付け | `scripts/restore_unity_license.sh` の `prepare`・`status`・`cleanup` を実装（STEP 9-3b-2）。Muse 実機で検証済み（2026-12-10、`121810e`。隔離・I1〜I9・別の実行セッション間の監視プロセスの継続・SIGTERM による停止・隔離ディレクトリの削除に成功）。`login`・`login-wait`・`activate`・`cleanup`・`verify`（STEP 9-3b-3）は Muse 実機で全フェーズ成功（2026-12-11、`1975c96`。`verified` に到達、認証ブローカーは保持した pidfd で停止）。`run` の実機検証は未実施。`restore_environment.sh` との統合（STEP 9-3b-4）は実装済み・Muse 未検証 |
 | Git LFS | 未設定 |

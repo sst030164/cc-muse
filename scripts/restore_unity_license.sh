@@ -17,6 +17,10 @@
 #   scripts/restore_unity_license.sh status         復旧セッションの状態を表示する（読み取りのみ。何も変更しない）
 #   scripts/restore_unity_license.sh -h | --help
 #
+#   通常は scripts/restore_environment.sh（統一の入口）から呼び出される。その場合、restore_environment.sh は
+#   自身が取得したロックを引き継ぐ内部用の引数 --lock-held-by-parent をサブコマンドの前に付ける（設計書 10.2）。
+#   各サブコマンドを直接実行してもよい（その場合はこのスクリプトがロックを取得する）。
+#
 # 安全上の制約:
 #   - Unity CLI（auth login・license activate・license status）はすべて監視プロセスの直接の子として起動する
 #   - サインイン URL は端末（標準出力）にだけ表示し、ログ・状態ファイル・結果ファイルに書かない。トークン・認証コード・パスワードを記録しない
@@ -216,6 +220,7 @@ readonly HISTORY_DIR="${LR_DIR}/history"
 # 実行時の状態
 # ============================================================================
 SUBCOMMAND=""
+LOCK_FROM_PARENT=no     # --lock-held-by-parent（restore_environment.sh の内部用）
 RUN_ID="$(date +%Y%m%d_%H%M%S)_$$"
 RUN_LOG_DIR=""
 MAIN_LOG=""
@@ -566,6 +571,15 @@ setup_run_log() {
     [[ -z "${TEST_ROOT}" ]] || warn "テスト用のルートで実行しています: ${TEST_ROOT}"
 }
 
+# 引き継いだ fd $1 がファイル $2 を指していること（デバイス・inode の一致。シンボリックリンク・通常ファイル以外は不可）
+inherited_lock_ok() {
+    local fd="$1" file="$2" a b
+    [[ -e "/proc/self/fd/${fd}" && -f "${file}" && ! -L "${file}" ]] || return 1
+    a="$(stat -L -c '%d:%i' -- "/proc/self/fd/${fd}" 2>/dev/null)" || return 1
+    b="$(stat -c '%d:%i' -- "${file}" 2>/dev/null)" || return 1
+    [[ -n "${a}" && "${a}" == "${b}" ]]
+}
+
 prerequisites() {
     CURRENT_STEP="前提確認"
     local cmd missing=()
@@ -586,13 +600,27 @@ prerequisites() {
     ensure_private_dir "${STATE_DIR}" || fail "${EXIT_PREREQ}" "状態ディレクトリを使用できません: ${STATE_DIR}"
     ensure_private_dir "${LR_DIR}" || fail "${EXIT_PREREQ}" "状態ディレクトリを使用できません: ${LR_DIR}"
     [[ ! -L "${RESTORE_LOCK}" ]] || fail "${EXIT_PREREQ}" "ロックファイルがシンボリックリンクです: ${RESTORE_LOCK}"
-    exec 8>>"${RESTORE_LOCK}"
-    flock -n 8 || fail "${EXIT_PREREQ}" "別の restore_environment.sh・restore_unity_license.sh が実行中です（${RESTORE_LOCK}）"
     mkdir -p -- "${LOG_ROOT}/pipeline" 2>/dev/null || fail "${EXIT_PREREQ}" "ディレクトリを作成できません: ${LOG_ROOT}/pipeline"
     [[ ! -L "${PIPELINE_LOCK}" ]] || fail "${EXIT_PREREQ}" "ロックファイルがシンボリックリンクです: ${PIPELINE_LOCK}"
-    exec 9>>"${PIPELINE_LOCK}"
-    flock -n 9 || fail "${EXIT_PREREQ}" "run_pipeline.sh が実行中です。終了してから実行してください"
-    log "ロックを取得しました（${RESTORE_LOCK}、run_pipeline.sh のロック）"
+    if [[ "${LOCK_FROM_PARENT}" == yes ]]; then
+        # restore_environment.sh から呼ばれた場合（設計書 10.2）: 親が取得したロックの fd 8・9 を引き継ぐ。
+        # ロックファイルを開き直すと別のオープンファイル記述になり、親のロックと競合して取得できない（デッドロックはしないが失敗する）。
+        # fd が同じファイルを指していることを確認し、同じ記述への flock -n（親が保持していれば成功する）で保持を確かめる。
+        # 解放（flock -u）はしない。この fd を閉じても、親が同じ記述を開いている間はロックは保持される
+        inherited_lock_ok 8 "${RESTORE_LOCK}" \
+            || fail "${EXIT_PREREQ}" "親プロセスから引き継いだ fd 8 が ${RESTORE_LOCK} ではありません（--lock-held-by-parent は restore_environment.sh の内部用です）"
+        flock -n 8 || fail "${EXIT_PREREQ}" "別の restore_environment.sh・restore_unity_license.sh が実行中です（${RESTORE_LOCK}）"
+        inherited_lock_ok 9 "${PIPELINE_LOCK}" \
+            || fail "${EXIT_PREREQ}" "親プロセスから引き継いだ fd 9 が run_pipeline.sh のロックではありません（--lock-held-by-parent は restore_environment.sh の内部用です）"
+        flock -n 9 || fail "${EXIT_PREREQ}" "run_pipeline.sh が実行中です。終了してから実行してください"
+        log "親プロセス（restore_environment.sh）が取得したロックを引き継ぎました（${RESTORE_LOCK}、run_pipeline.sh のロック）"
+    else
+        exec 8>>"${RESTORE_LOCK}"
+        flock -n 8 || fail "${EXIT_PREREQ}" "別の restore_environment.sh・restore_unity_license.sh が実行中です（${RESTORE_LOCK}）"
+        exec 9>>"${PIPELINE_LOCK}"
+        flock -n 9 || fail "${EXIT_PREREQ}" "run_pipeline.sh が実行中です。終了してから実行してください"
+        log "ロックを取得しました（${RESTORE_LOCK}、run_pipeline.sh のロック）"
+    fi
     read_boot_id || fail "${EXIT_PREREQ}" "boot_id を読み取れません: ${BOOT_ID_FILE}"
     log "boot_id: ${BOOT_ID}"
     [[ -x "${PYTHON}" ]] || fail "${EXIT_START}" "python3 がありません: ${PYTHON}"
@@ -2343,6 +2371,18 @@ cmd_status() {
 LOGIN_USER_READY=no
 LOGIN_DETACH=no
 main() {
+    # 内部用: restore_environment.sh が、自身の取得したロック（fd 8・9）を引き継いで呼び出す場合だけ先頭に付ける（設計書 10.2）。
+    # 環境変数ではなく引数で渡す。status は読み取りのみでロックを使わないため対象外
+    if [[ "${1:-}" == --lock-held-by-parent ]]; then
+        LOCK_FROM_PARENT=yes
+        shift
+        case "${1:-}" in
+            prepare|login|login-wait|activate|cleanup|verify|run) ;;
+            *)
+                printf '%s\n' "[restore_unity_license] ERROR: --lock-held-by-parent の後には prepare・login・login-wait・activate・cleanup・verify・run のいずれかを指定してください" >&2
+                FINISHED=1; exit "${EXIT_ARGS}" ;;
+        esac
+    fi
     if (( $# == 0 )); then
         usage >&2
         FINISHED=1; exit "${EXIT_ARGS}"
