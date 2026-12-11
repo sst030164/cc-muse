@@ -609,14 +609,14 @@ prerequisites() {
         # 解放（flock -u）はしない。この fd を閉じても、親が同じ記述を開いている間はロックは保持される
         inherited_lock_ok 8 "${RESTORE_LOCK}" \
             || fail "${EXIT_PREREQ}" "親プロセスから引き継いだ fd 8 が ${RESTORE_LOCK} ではありません（--lock-held-by-parent は restore_environment.sh の内部用です）"
-        flock -n 8 || fail "${EXIT_PREREQ}" "別の restore_environment.sh・restore_unity_license.sh が実行中です（${RESTORE_LOCK}）"
+        flock -n 8 || fail "${EXIT_PREREQ}" "別の restore_environment.sh・restore_unity_license.sh、または run_pipeline.sh が実行中です（${RESTORE_LOCK}）"
         inherited_lock_ok 9 "${PIPELINE_LOCK}" \
             || fail "${EXIT_PREREQ}" "親プロセスから引き継いだ fd 9 が run_pipeline.sh のロックではありません（--lock-held-by-parent は restore_environment.sh の内部用です）"
         flock -n 9 || fail "${EXIT_PREREQ}" "run_pipeline.sh が実行中です。終了してから実行してください"
         log "親プロセス（restore_environment.sh）が取得したロックを引き継ぎました（${RESTORE_LOCK}、run_pipeline.sh のロック）"
     else
         exec 8>>"${RESTORE_LOCK}"
-        flock -n 8 || fail "${EXIT_PREREQ}" "別の restore_environment.sh・restore_unity_license.sh が実行中です（${RESTORE_LOCK}）"
+        flock -n 8 || fail "${EXIT_PREREQ}" "別の restore_environment.sh・restore_unity_license.sh、または run_pipeline.sh が実行中です（${RESTORE_LOCK}）"
         exec 9>>"${PIPELINE_LOCK}"
         flock -n 9 || fail "${EXIT_PREREQ}" "run_pipeline.sh が実行中です。終了してから実行してください"
         log "ロックを取得しました（${RESTORE_LOCK}、run_pipeline.sh のロック）"

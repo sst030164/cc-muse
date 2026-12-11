@@ -554,7 +554,7 @@ step_prerequisites() {
     ensure_private_dir "${STATE_DIR}" || prereq_fail "状態ディレクトリを使用できません: ${STATE_DIR}"
     [[ ! -L "${RESTORE_LOCK}" ]] || prereq_fail "ロックファイルがシンボリックリンクです: ${RESTORE_LOCK}"
     exec 8>>"${RESTORE_LOCK}"
-    flock -n 8 || prereq_fail "別の restore_environment.sh（または復旧処理）が実行中です（${RESTORE_LOCK}）"
+    flock -n 8 || prereq_fail "別の restore_environment.sh（または復旧処理・run_pipeline.sh）が実行中です（${RESTORE_LOCK}）"
     STATE_LOCKED=1
     log "ロックを取得しました: ${RESTORE_LOCK}"
 
