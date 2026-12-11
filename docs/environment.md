@@ -220,10 +220,14 @@ FBX は Y-up、-Z forward で出力します。
 | VM 交換時 | machine-id が変わり、ライセンスが無効化される（実測済み） |
 | ライセンス無効時 | Editor の終了コードが `198` になる |
 | ライセンス判定 | `scripts/restore_environment.sh --check-only` で判定できる。Muse 実機で検証済み（2026-12-10、STEP 9-3b-1）: 無効時に Editor の 198 を検出して終了コード 74 で停止した。有効時の判定は未検証 |
-| 再有効化の実績 | 2026-12-09、VM 交換後に一時キーリング方式で再有効化に成功 |
-| ライセンス復旧セッションの準備・後片付け | `scripts/restore_unity_license.sh` の `prepare`・`status`・`cleanup`。Muse 実機で検証済み（2026-12-10、STEP 9-3b-2）: 専用 D-Bus・一時キーリングの隔離（I1〜I9）、別の実行セッション間での監視プロセスの継続、SIGTERM による停止、隔離ディレクトリの削除に成功し、既存のキーリングに影響はなかった。Unity CLI による認証・有効化は未実装 |
+| 再有効化の実績 | 2026-12-09、VM 交換後に一時キーリング方式で再有効化に成功。2026-12-11、`scripts/restore_unity_license.sh` の分割モードで再有効化に成功（下記） |
+| ライセンス復旧セッションの準備・後片付け | `scripts/restore_unity_license.sh` の `prepare`・`status`・`cleanup`。Muse 実機で検証済み（2026-12-10、STEP 9-3b-2）: 専用 D-Bus・一時キーリングの隔離（I1〜I9）、別の実行セッション間での監視プロセスの継続、SIGTERM による停止、隔離ディレクトリの削除に成功し、既存のキーリングに影響はなかった |
+| ライセンスの復旧（サインイン・有効化・確認） | `scripts/restore_unity_license.sh` の `login`・`login-wait`・`activate`・`verify`・`run`（STEP 9-3b-3）。Unity CLI は監視プロセスの直接の子として起動する。**Muse 実機で全フェーズ成功（2026-12-11、コミット `1975c96`）**: `prepare` 81 秒、`login` 2 秒、`login-wait` 0 秒、`activate` 8 秒、`cleanup` 2 秒、`verify` 10 秒（計測できた合計 111 秒。ブラウザでのサインイン時間を除く）。`verified` に到達し、残留プロセス・隔離ディレクトリなし、既存キーリングは変更なし。`run` による一括復旧は未検証。`restore_environment.sh` との統合は STEP 9-3b-4 |
+| verify（コールド状態での Editor 起動） | 専用の D-Bus・キーリング・認証ブローカーを削除した状態で、Unity Editor の終了コード 0、ライセンスエラーなし、判定 valid。10 秒、ピークメモリ 576 MiB、最小 MemAvailable 469 MiB（2026-12-11） |
+| キーリング関連パッケージの自動導入 | `gnome-keyring`・`libsecret-1-0`・`libsecret-tools` が不足している場合、`prepare` が apt のロック・プロセスを確認し（30 秒間隔で連続解放を確認）、`apt-get update`・`apt-get install` を実行する。複数回の実機検証で成功し、`apt-get update` に約 9 分半かかったケースも正常に終了した。実際に apt の競合が起きた場合の再試行の経路は Muse で未検証 |
 | プロセス情報の読み取り | `ptrace_scope=1`。別の実行セッションから、実行環境自身のプロセス（`hatch`・`hatch-execd` など）の `/proc/PID/cwd`・`fd` などを読み取れないことがある（正確な原因は未確認）。`restore_unity_license.sh cleanup` は開始前の記録と照合して扱う（README「後片付けの判定」） |
-| 認証ブローカー | 認証後、Unity CLI の認証ブローカー（`/home/hatch/tools/unity-cli/bin/unity`、コマンドライン `unity --internal-auth-broker-serve`、RSS 約 23 MiB）が実行中のまま残ることがある |
+| 認証ブローカー | 認証後、Unity CLI の認証ブローカー（`/home/hatch/tools/unity-cli/bin/unity`、コマンドライン `unity --internal-auth-broker-serve`、RSS 約 23 MiB）が実行中のまま残ることがある。`license activate` の途中でも起動する。監視プロセス（root、CAP_SYS_PTRACE なし）からは `/proc/PID/exe`・cwd・root・environ が EACCES になり、stat・status・comm・cmdline は読め、pidfd は取得できる（2026-12-11 実測。dumpable でないことが原因と推測しているが未確認）。`restore_unity_license.sh` は所有関係・同一性・pidfd を確認して、監視プロセスが保持する pidfd で停止する |
+| 検証用コードの取得 | Muse で検証用のコードを取得するときは、個別のファイルではなく、必要なディレクトリ単位（`scripts/` 全体など）で取得する。2026-12-11 以前に、`scripts/lib/owned_group.py` の展開漏れで `verify` が 90 になったことがある（実装の不具合ではない） |
 
 - VM 交換後は、正規の手順で再認証してください。
 - 終了コード `198` で終了した場合は、まずライセンスの無効化を疑ってください。

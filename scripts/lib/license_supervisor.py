@@ -20,6 +20,9 @@ M0 検証プログラム（scripts/tests/m0_isolation_check.py）とは独立し
   - シグナルは pidfd_send_signal でだけ送る（pidfd を使えない場合は送らない。os.kill 等へのフォールバックなし）
   - 送るシグナルは SIGTERM（と、監視プロセスへの依頼の通知の SIGUSR1）だけ。SIGKILL は送らない
   - 送信の直前に、pidfd を取得した後で starttime・uid・exe・boot_id を再確認する
+  - exe を読めない（dumpable でない）子孫は、所有関係（自身の子孫であること）・同一性・pidfd を確認できた場合だけ、
+    監視プロセスが記録時から保持している pidfd で停止する（設計書 8.9）。監視プロセスの消失後は停止しない。
+    名前・引数・SID・PGID の一致だけでは停止しない
   - 開始前から存在したプロセス、他のセッションのプロセスにはシグナルを送らない
   - キーリングのパスワードは os.urandom から生成してメモリ上にだけ置き、gnome-keyring-daemon の標準入力で渡す。
     引数・環境変数・ログ・状態ファイルに書かない
@@ -62,6 +65,37 @@ TIMEOUT_TERM_WAIT = 15.0
 MAX_LIFETIME = 3 * 3600
 HEARTBEAT_INTERVAL = 5.0
 SCAN_INTERVAL = 0.2
+# 追跡記録の件数（終了済みの記録も cleanup の確認に使うため、自動では削除しない）
+TRACKED_JOB_LIMIT = 1000    # この件数に達したら、新しい Unity CLI ジョブを受け付けない
+TRACKED_HARD_LIMIT = 2000   # この件数に達したら、実行中の Unity CLI ジョブを停止する（記録はやめない）
+TRACKED_COUNT_MAX = 5000    # 読む側（inspect・stop-tracked）が受け付ける件数の上限（超えた記録は不正として扱う）
+TRACKED_FILE_MAX = 4 << 20  # 読む側が受け付ける追跡記録ファイルの大きさの上限（バイト）
+STOP_RESCAN_ROUNDS = 10     # 停止中に前の段の役割のプロセスが現れた場合に戻る回数の上限
+TIMEOUT_URL = 30.0          # auth login の URL の出現（起動から）
+TIMEOUT_LOGIN = 330.0       # auth login（URL の出現から）
+TIMEOUT_ACTIVATE = 120.0    # license activate
+TIMEOUT_STATUS = 60.0       # license status
+
+# Unity CLI のジョブ（7.4・7.5）。CLI はすべて監視プロセスの直接の子として起動する
+JOB_ARGS = {
+    "login": ("auth", "login"),
+    "activate": ("license", "activate", "--personal", "--accept-eula"),
+    "status": ("license", "status"),
+}
+JOB_RESULT = {"login": "login-result", "activate": "activate-result", "status": "status-result"}
+JOB_FINAL_STATES = ("exited", "timed_out", "cancelled")
+BROKER_FLAG = b"--internal-auth-broker-serve"
+JOBS_CAPABILITY = "v1"
+# CLI の出力の扱い: URL は login/url にだけ書く。それ以外は、次の条件をすべて満たす定型文だけを messages に残し、残りは破棄する
+URL_RE = re.compile(r"https://[^\s\"'<>\x00-\x1f\x7f]+")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+TOKENISH_RE = re.compile(r"[A-Za-z0-9_+/=.~-]{24,}")
+MSG_ALLOW_RE = re.compile(r"(?i)(success|succeeded|logged in|signed in|log ?in|sign ?in|fail|error|timed? ?out|expired|"
+                          r"cancel|denied|invalid|unauthori[sz]ed|licen[cs]e|personal|assigned|activat|limit|maximum|"
+                          r"seat|eula|terms|entitlement|status)")
+MSG_MAX_LEN = 200
+MSG_MAX_LINES = 40
+LINE_MAX = 8192
 
 # 開始前から存在するかを記録するプロセス名（/proc/PID/comm。15 文字で切られる）
 WATCH_COMMS = (
@@ -314,31 +348,89 @@ def read_uid(pid):
     raise Unreadable("status: no Uid")
 
 
-def read_exe(pid):
-    """実行ファイルの実体パス。取得できなければ None（識別情報が揃わない）。"""
+def read_exe_state(pid):
+    """実行ファイルの実体パスと取得状態 (exe, state)。
+
+    state: ok / unreadable（EACCES・EPERM。dumpable でないプロセスを CAP_SYS_PTRACE なしで読んだ場合など）/
+           gone（存在しない・ゾンビ）/ invalid（形式が想定外）/ error（その他の失敗・テスト用の読み取り不能）。
+    exe を読めないことは、プロセスの同一性（PID・starttime・uid・boot_id）や所有関係を否定しない。
+    ただし exe による識別ができないため、監視プロセスの消失後に追跡記録だけで停止する根拠にはしない（8.9）。"""
     if pid in Opts.unreadable_pids:
-        return None
+        return None, "error"
     try:
         exe = os.readlink("/proc/%d/exe" % pid)
-    except OSError:
-        return None
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EPERM):
+            return None, "unreadable"
+        if e.errno in (errno.ENOENT, errno.ESRCH):
+            return None, "gone"
+        return None, "error"
     if not exe.startswith("/") or "\t" in exe or "\n" in exe:
-        return None
-    return exe
+        return None, "invalid"
+    return exe, "ok"
+
+
+def read_exe(pid):
+    """実行ファイルの実体パス。取得できなければ None（識別情報が揃わない）。"""
+    return read_exe_state(pid)[0]
 
 
 def identity(pid, boot_id):
-    """識別情報。存在しない（またはゾンビ）なら None、読めなければ Unreadable を送出する。"""
+    """識別情報。存在しない（またはゾンビ）なら None、読めなければ Unreadable を送出する。
+
+    中核の項目（PID・starttime・uid・boot_id・ppid・sid・pgid）は exe と独立に取得する。exe は exe_state とともに返し、
+    exe を読めないことでは Unreadable を送出しない（判断は呼び出し側が exe_state で行う）。"""
     st = read_stat(pid)
     if st is None:
         return None
     uids = read_uid(pid)
     if uids is None:
         return None
+    exe, exe_state = read_exe_state(pid)
     return {"pid": pid, "starttime": st["starttime"], "boot_id": boot_id,
-            "uid": uids[0], "euid": uids[1], "exe": read_exe(pid),
+            "uid": uids[0], "euid": uids[1], "exe": exe, "exe_state": exe_state,
             "ppid": st["ppid"], "sid": st["sid"], "pgid": st["pgid"],
             "comm": st["comm"], "state": st["state"]}
+
+
+OWNER_CHAIN_MAX = 64
+
+
+def owner_of(pid, st, sup_pid, sup_start, spawned=()):
+    """所有関係の確認（読み取りのみ）。(owner, reason)。owner: child / adopted / descendant / None（確認できない）。
+
+    st は対象の /proc/PID/stat（pidfd の取得後に読んだもの）。次をすべて満たす場合だけ所有を認める:
+      - 対象の starttime が監視プロセスの starttime 以上（監視プロセスの開始後に作成された）
+      - 親（ppid）が監視プロセス自身: child（監視プロセスが起動した直接の子。spawned に PID がある）または
+        adopted（subreaper として引き取った子。subreaper へ付け替えられるのは自身の子孫だけ）
+      - それ以外: 親をたどって監視プロセスに到達する。途中の各祖先は、starttime が監視プロセス以上、かつ
+        その子（一つ前にたどったプロセス）の starttime 以下（子より後に作られたプロセスが親であることはない。
+        PID の再利用で別のプロセスに置き換わった祖先をここで除外する）。たどる深さは OWNER_CHAIN_MAX まで
+    祖先の読み取りは一度ずつで原子的ではないため、呼び出し側は、この確認の後に対象の pidfd が終了していないこと
+    （= 読んだ stat が pidfd のプロセスのものであること）を確認する。"""
+    child_start = st["starttime"]
+    if child_start < sup_start:
+        return None, "starts before supervisor"
+    if st["ppid"] == sup_pid:
+        return ("child" if pid in spawned else "adopted"), "ok"
+    cur_pid, cur_start = st["ppid"], child_start
+    for _ in range(OWNER_CHAIN_MAX):
+        if cur_pid <= 1:
+            return None, "parent chain does not reach supervisor"
+        try:
+            a = read_stat(cur_pid)
+        except Unreadable:
+            return None, "ancestor stat unreadable"
+        if a is None or a["state"] in ("Z", "X"):
+            return None, "ancestor gone"
+        if a["starttime"] > cur_start:
+            return None, "ancestor newer than child (pid reuse)"
+        if a["starttime"] < sup_start:
+            return None, "ancestor starts before supervisor"
+        if a["ppid"] == sup_pid:
+            return "descendant", "ok"
+        cur_pid, cur_start = a["ppid"], a["starttime"]
+    return None, "parent chain too deep"
 
 
 def all_pids():
@@ -711,8 +803,8 @@ def close_fd(fd):
             pass
 
 
-def verify_against(rec, now, current_boot_id):
-    """記録と現在の識別情報を比べる。一致すれば None、そうでなければ理由。"""
+def verify_core(rec, now, current_boot_id):
+    """exe 以外の同一性（PID の存在・starttime・boot_id・uid）を比べる。一致すれば None、そうでなければ理由。"""
     if now is None:
         return "gone"
     if now["starttime"] != rec["starttime"]:
@@ -721,6 +813,14 @@ def verify_against(rec, now, current_boot_id):
         return "boot_id mismatch"
     if now["uid"] != rec["uid"]:
         return "uid mismatch"
+    return None
+
+
+def verify_against(rec, now, current_boot_id):
+    """記録と現在の識別情報を比べる（exe を含む）。一致すれば None、そうでなければ理由。"""
+    why = verify_core(rec, now, current_boot_id)
+    if why is not None:
+        return why
     if not rec.get("exe") or now["exe"] is None:
         return "exe unavailable"
     if now["exe"] != rec["exe"]:
@@ -729,45 +829,105 @@ def verify_against(rec, now, current_boot_id):
 
 
 def open_verified(rec, boot_id_file):
-    """pidfd を取得し、取得後に識別情報を再確認する（8.5 の 2〜3）。
+    """pidfd を取得し、取得後に識別情報（exe を含む）を再確認する（8.5 の 2〜3）。
 
     戻り値 (fd, status, reason)。status: ok / gone / unidentified / error。
       gone: 存在しない・ゾンビ・starttime が異なる（記録したプロセスは終了している）
       unidentified: 識別情報が読めない・uid や exe が一致しない（シグナルを送らない）
-      error: pidfd を使えない（シグナルを送らない）"""
+      error: pidfd を使えない（シグナルを送らない）
+    exe を読めないプロセスは unidentified になる（監視プロセスの消失後の stop-tracked はこれだけを使う）。"""
+    fd, status, reason, _now = open_checked(rec, boot_id_file, exe_unreadable=False)
+    return fd, status, reason
+
+
+def open_checked(rec, boot_id_file, exe_unreadable=False):
+    """pidfd を取得し、取得後に識別情報を再確認する。(fd, status, reason, now)。
+
+    exe_unreadable=False: exe を含めて記録と一致することを確認する（open_verified）。
+    exe_unreadable=True: 記録時に exe を読めなかった（EACCES・EPERM）プロセス用。PID・starttime・uid・boot_id が
+      記録と一致し、かつ取得後も exe が同じ理由で読めないことを確認する（読めるようになっていれば、exec の途中
+      として "exe state changed" を返し、呼び出し側が読み直す）。所有関係の確認は呼び出し側（監視プロセス）が行う。"""
     pid = rec["pid"]
     try:
         fd = pidfd_open(pid)
     except ProcessLookupError:
-        return None, "gone", "no such process"
+        return None, "gone", "no such process", None
     except OSError as e:
         if e.errno == errno.ESRCH:
-            return None, "gone", "no such process"
+            return None, "gone", "no such process", None
         if e.errno == errno.EPERM:
-            return None, "unidentified", "pidfd_open: EPERM"
-        return None, "error", "pidfd_open: %s" % errname(e)
+            return None, "unidentified", "pidfd_open: EPERM", None
+        return None, "error", "pidfd_open: %s" % errname(e), None
     try:
         cur_boot = read_boot_id(boot_id_file)
         now = identity(pid, cur_boot)
     except (Unreadable, OSError, ValueError) as e:
         close_fd(fd)
-        return None, "unidentified", "identity unreadable (%s)" % (e if isinstance(e, Unreadable) else errname(e))
+        return None, "unidentified", "identity unreadable (%s)" % (e if isinstance(e, Unreadable) else errname(e)), None
     if now is not None and now["state"] in ("Z", "X"):
         close_fd(fd)
-        return None, "gone", "zombie"
-    why = verify_against(rec, now, cur_boot)
+        return None, "gone", "zombie", None
+    if exe_unreadable:
+        why = verify_core(rec, now, cur_boot)
+        if why is None and now["exe_state"] != "unreadable":
+            why = "exe state changed" if now["exe_state"] == "ok" else "exe %s" % now["exe_state"]
+    else:
+        why = verify_against(rec, now, cur_boot)
     if why in ("gone", "reused"):
         close_fd(fd)
-        return None, "gone", why
+        return None, "gone", why, None
     if why is not None:
         close_fd(fd)
-        return None, "unidentified", why
-    return fd, "ok", "ok"
+        return None, "unidentified", why, None
+    return fd, "ok", "ok", now
 
 
 # ---------------------------------------------------------------------------
 # 追跡記録（supervisor/tracked）
 # ---------------------------------------------------------------------------
+
+# 追跡記録の分類（8.9）。それぞれ独立に記録する
+OWNER_VALUES = ("child", "adopted", "descendant", "unconfirmed")
+IDENT_VALUES = ("ok", "partial", "unreadable")
+EXE_STATE_VALUES = ("ok", "unreadable", "gone", "invalid", "error", "unknown")
+PIDFD_VALUES = ("held", "released", "none")
+STOP_VALUES = ("supervisor_and_tracked", "supervisor_only", "none")
+CLASS_KEYS = ("owner", "ident", "exe_state", "pidfd", "stop")
+OWNED = ("child", "adopted", "descendant")
+
+
+def entry_class(e):
+    """記録の分類（所有・同一性・exe・pidfd・停止の許可）を返す（監視プロセスのメモリ上の記録から求める）。
+
+    停止の許可:
+      supervisor_and_tracked  監視プロセスが停止できる。監視プロセスの消失後も、追跡記録の exe・starttime・uid・
+                              boot_id の再確認で stop-tracked が停止できる（terminable=yes）
+      supervisor_only         exe を読めない。監視プロセスだけが、記録時から保持している pidfd で、停止の直前に
+                              同一性と所有関係を再確認して停止できる。監視プロセスの消失後は停止しない
+      none                    停止しない（所有・同一性・pidfd のいずれかを確認できない）"""
+    identified = e.get("identified", True)
+    owner = e.get("owner") or "unconfirmed"
+    if identified:
+        ident = "ok"
+    elif e.get("starttime", -1) >= 0 and e.get("uid", -1) >= 0:
+        ident = "partial"
+    else:
+        ident = "unreadable"
+    exe_state = e.get("exe_state") or ("ok" if e.get("exe") else "unknown")
+    if e.get("pidfd") is not None:
+        pidfd = "held"
+    elif e.get("pidfd_obtained"):
+        pidfd = "released"
+    else:
+        pidfd = "none"
+    stop = "none"
+    if identified and owner in OWNED and e.get("pidfd_obtained"):
+        if exe_state == "ok" and e.get("exe"):
+            stop = "supervisor_and_tracked"
+        elif exe_state == "unreadable":
+            stop = "supervisor_only"
+    return {"owner": owner, "ident": ident, "exe_state": exe_state, "pidfd": pidfd, "stop": stop}
+
 
 def tracked_pairs(session_id, boot_id, sup, entries):
     pairs = [("session_id", session_id), ("boot_id", boot_id),
@@ -775,11 +935,15 @@ def tracked_pairs(session_id, boot_id, sup, entries):
              ("updated_at", iso_time()), ("count", len(entries))]
     for i, e in enumerate(entries, 1):
         p = "proc.%d." % i
+        c = entry_class(e)
         pairs += [(p + "pid", e["pid"]), (p + "role", e["role"]), (p + "starttime", e["starttime"]),
                   (p + "boot_id", e["boot_id"]), (p + "uid", e["uid"]), (p + "exe", e.get("exe") or ""),
                   (p + "ppid", e["ppid"]), (p + "sid", e["sid"]), (p + "pgid", e["pgid"]),
                   (p + "identified", "yes" if e.get("identified", True) else "no"),
-                  (p + "terminable", "yes" if (e.get("exe") and e.get("identified", True)) else "no"),
+                  # 監視プロセスの消失後に stop-tracked が停止してよいか。exe を読めないプロセスは常に no
+                  (p + "terminable", "yes" if c["stop"] == "supervisor_and_tracked" else "no"),
+                  (p + "owner", c["owner"]), (p + "ident", c["ident"]), (p + "exe_state", c["exe_state"]),
+                  (p + "pidfd", c["pidfd"]), (p + "stop", c["stop"]),
                   (p + "note", e.get("note", "")),
                   (p + "recorded_at", e["recorded_at"]), (p + "state", e["state"]),
                   (p + "result", e.get("result", ""))]
@@ -787,16 +951,19 @@ def tracked_pairs(session_id, boot_id, sup, entries):
 
 
 def load_tracked(path, session_id, boot_id):
-    """追跡記録を読む。セッション ID・boot_id が一致しなければ InvalidFile。"""
-    d = read_kv(path)
+    """追跡記録を読む。セッション ID・boot_id が一致しなければ InvalidFile。
+
+    ファイルの大きさ（TRACKED_FILE_MAX）・件数（TRACKED_COUNT_MAX）を超える記録は、安全に読めないため不正とする
+    （一部だけを読んで停止対象がないと判断しない）。"""
+    d = read_kv(path, limit=TRACKED_FILE_MAX)
     if d.get("session_id") != session_id or d.get("boot_id") != boot_id:
         raise InvalidFile("session_id/boot_id mismatch")
     try:
         n = int(d.get("count", ""))
     except ValueError:
         raise InvalidFile("count")
-    if n < 0 or n > 10000:
-        raise InvalidFile("count")
+    if n < 0 or n > TRACKED_COUNT_MAX:
+        raise InvalidFile("count exceeds %d" % TRACKED_COUNT_MAX)
     for k in ("supervisor_pid", "supervisor_starttime"):
         if not re.match(r"^[0-9]{1,20}$", d.get(k, "")):
             raise InvalidFile(k)
@@ -825,6 +992,22 @@ def load_tracked(path, session_id, boot_id):
             raise InvalidFile("entry %d state" % i)
         if not e["identified"]:
             e["terminable"] = False
+        # 分類（owner・ident・exe_state・pidfd・stop）。旧形式の記録（分類のキーがない）は legacy として読み、
+        # 停止の判断は従来どおり terminable だけで行う（記録にない許可を後から与えない）
+        present = [k for k in CLASS_KEYS if (p + k) in d]
+        if present and len(present) != len(CLASS_KEYS):
+            raise InvalidFile("entry %d classification incomplete" % i)
+        if present:
+            for k, allowed in (("owner", OWNER_VALUES), ("ident", IDENT_VALUES), ("exe_state", EXE_STATE_VALUES),
+                               ("pidfd", PIDFD_VALUES), ("stop", STOP_VALUES)):
+                if d[p + k] not in allowed:
+                    raise InvalidFile("entry %d %s" % (i, k))
+                e[k] = d[p + k]
+            if e["stop"] != "supervisor_and_tracked" or e["exe_state"] != "ok" or e["owner"] not in OWNED:
+                e["terminable"] = False
+        else:
+            for k in CLASS_KEYS:
+                e[k] = "legacy"
         out.append(e)
     return d, out
 
@@ -1093,6 +1276,70 @@ def load_baseline(path):
 # 監視プロセス（serve）
 # ---------------------------------------------------------------------------
 
+def read_cmdline_has(pid, flag):
+    """/proc/PID/cmdline の引数に flag があるか（判定にだけ使い、引数は記録・出力しない）。読めなければ False。"""
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as fp:
+            data = fp.read(1 << 16)
+    except OSError:
+        return False
+    return flag in data.split(b"\0")
+
+
+def filter_cli_line(text):
+    """CLI の出力 1 行を、記録してよい定型文にして返す（許可しない行は None）。
+
+    URL（"://"）・メールアドレス（"@"）・トークンのような長い英数字の並びを含む行、長すぎる行、
+    許可リストの語を含まない行は記録しない。"""
+    t = ANSI_RE.sub("", text).replace("\r", "").strip()
+    if not t or len(t) > MSG_MAX_LEN:
+        return None
+    if "://" in t or "@" in t or TOKENISH_RE.search(t):
+        return None
+    if any(ord(c) < 0x20 for c in t):
+        return None
+    if not MSG_ALLOW_RE.search(t):
+        return None
+    return t
+
+
+class CliJob:
+    """監視プロセスが直接の子として起動した Unity CLI（login・activate・status）の 1 回分。"""
+
+    def __init__(self, kind, attempt, request_id):
+        self.kind = kind
+        self.attempt = attempt
+        self.request_id = request_id
+        self.proc = None
+        self.pid = None
+        self.starttime = None
+        self.key = None
+        self.state = "running"      # running / terminating / exited / timed_out / cancelled
+        self.reason = ""
+        self.exit_code = None
+        self.cli_exited = False
+        self.started_mono = time.monotonic()
+        self.started_at = now_epoch()
+        self.url_mono = None
+        self.url_at = None
+        self.deadline_mono = None
+        self.deadline_at = None
+        self.term_mono = None
+        self.final_reason = ""
+        self.bufs = {}
+        self.fds = []
+        self.messages = []
+        self.personal = False
+        self.assigned = False
+        self.not_assigned = False
+        self.last_write = 0.0
+        self.finished_at = None
+
+    @property
+    def final(self):
+        return self.state in JOB_FINAL_STATES
+
+
 class Supervisor:
     def __init__(self, a):
         self.a = a
@@ -1105,8 +1352,19 @@ class Supervisor:
         self.my_start = None
         self.my_exe = None
         self.tools = {t: os.path.join(a.tools_dir, t) for t in ("dbus-daemon", "dbus-send", "gnome-keyring-daemon")}
-        self.tracked = {}          # pid -> entry（ident と pidfd、state）
-        self.order = []
+        self.tracked = {}          # 記録番号 -> entry（ident と pidfd、state）。PID が再利用されても別の記録にする
+        self.order = []            # 記録番号（記録順）
+        self.cur = {}              # pid -> その PID の最新の記録番号
+        self.spawned = set()       # 監視プロセスが起動した直接の子（Unity CLI）の PID（回収するまで）
+        self.next_key = 1
+        self.unity_cli = getattr(a, "unity_cli", "") or ""
+        self.job = None            # 実行中・直近の Unity CLI ジョブ（CliJob）
+        self.drain_fds = []        # 終了したジョブの出力パイプ（子孫が保持している間は読み捨てる）
+        self.pipe_files = {}       # fd -> Popen のファイルオブジェクト（閉じるときはこちらを閉じる。二重 close を防ぐ）
+        self.job_limits = {"url": getattr(a, "url_timeout", TIMEOUT_URL),
+                           "login": getattr(a, "login_timeout", TIMEOUT_LOGIN),
+                           "activate": getattr(a, "activate_timeout", TIMEOUT_ACTIVATE),
+                           "status": getattr(a, "status_timeout", TIMEOUT_STATUS)}
         self.context = None        # "dbus" / "keyring" / None（役割の決定に使う）
         self.term_wait = a.term_wait
         self.max_lifetime = a.max_lifetime
@@ -1121,6 +1379,10 @@ class Supervisor:
         self.last_heartbeat = 0.0
         self.handled_requests = set()
         self.runner = CommandRunner(self.log)
+        self.tracked_job_limit = int(getattr(a, "tracked_limit", TRACKED_JOB_LIMIT))
+        self.tracked_hard_limit = int(getattr(a, "tracked_hard_limit", TRACKED_HARD_LIMIT))
+        self.limit_state = ""      # "" / job_limit / hard_limit（supervisor/self の tracked_limit に記録する）
+        self.unreadable_logged = False
 
     # --- ログ・記録 ----------------------------------------------------------
 
@@ -1154,9 +1416,43 @@ class Supervisor:
         self.last_heartbeat = time.monotonic()
 
     def write_tracked(self):
-        entries = [self.tracked[p] for p in self.order]
+        # 終了済みの記録も削除しない（cleanup の整合性の確認・停止結果との照合に使う）
+        entries = [self.tracked[k] for k in self.order]
         write_kv(self.path("tracked"), tracked_pairs(self.session_id, self.boot_id,
                                                      {"pid": self.me, "starttime": self.my_start}, entries))
+        size = -1
+        try:
+            size = os.path.getsize(self.path("tracked"))
+        except OSError:
+            pass
+        if (len(entries) > TRACKED_COUNT_MAX or size > TRACKED_FILE_MAX) and not self.unreadable_logged:
+            # 記録は続ける。読む側は不正として扱い、cleanup は 88（手動確認）になる。隠さずに記録する
+            self.unreadable_logged = True
+            self.info["tracked_limit"] = "unreadable:count=%d,size=%d" % (len(entries), size)
+            self.log("TRACKED RECORD TOO LARGE: count=%d size=%d (readers accept count<=%d size<=%d); "
+                     "records are kept, cleanup will require manual confirmation" % (
+                         len(entries), size, TRACKED_COUNT_MAX, TRACKED_FILE_MAX))
+            self.write_self()
+
+    def check_tracked_limit(self):
+        """追跡記録の件数の上限（新しいジョブの拒否・実行中のジョブの停止）。記録は削除しない。"""
+        n = len(self.order)
+        if n >= self.tracked_hard_limit and self.limit_state != "hard_limit":
+            self.limit_state = "hard_limit"
+            if not self.info.get("tracked_limit", "").startswith("unreadable"):
+                self.info["tracked_limit"] = "hard_limit_reached:%d" % n
+            self.log("tracked record limit: count=%d reached the hard limit %d; new Unity CLI jobs are refused and "
+                     "a running job is stopped (records are kept)" % (n, self.tracked_hard_limit))
+            self.write_self()
+        elif n >= self.tracked_job_limit and self.limit_state == "":
+            self.limit_state = "job_limit"
+            self.info["tracked_limit"] = "job_limit_reached:%d" % n
+            self.log("tracked record limit: count=%d reached %d; new Unity CLI jobs are refused (records are kept, "
+                     "cleanup is still possible)" % (n, self.tracked_job_limit))
+            self.write_self()
+        if self.limit_state == "hard_limit" and self.job is not None and not self.job.final \
+                and self.job.state != "terminating":
+            self.terminate_job("tracked_limit")
 
     # --- 追跡（8.3） ---------------------------------------------------------
 
@@ -1169,7 +1465,9 @@ class Supervisor:
                 break
             if pid == 0:
                 break
-            e = self.tracked.get(pid)
+            self.spawned.discard(pid)
+            k = self.cur.get(pid)
+            e = self.tracked.get(k) if k is not None else None
             if e is not None and e["state"] == "running":
                 e["state"] = "exited"
                 e["exit_status"] = status
@@ -1205,69 +1503,220 @@ class Supervisor:
                     changed = True
         return changed
 
-    def role_for(self, exe):
+    def role_for(self, exe, pid):
         base = os.path.basename(exe) if exe else ""
         if self.context == "dbus" and base == "dbus-daemon":
             return "dbus-daemon"
         if self.context == "keyring" and base == "gnome-keyring-daemon":
             return "gnome-keyring-daemon"
+        if self.job is not None and pid == self.job.pid and not self.job.cli_exited:
+            return "unity-cli"
+        # 認証ブローカー: 引数に --internal-auth-broker-serve を持つ子孫（引数は判定にだけ使い、記録しない）。
+        # 役割は停止の順序と報告に使う。所有の根拠は起動時からの追跡であり、役割ではない
+        if read_cmdline_has(pid, BROKER_FLAG):
+            return "broker"
         return "other"
+
+    def add_entry(self, entry):
+        key = self.next_key
+        self.next_key += 1
+        self.tracked[key] = entry
+        self.order.append(key)
+        self.cur[entry["pid"]] = key
+        return key
 
     def scan(self):
         """自身の子孫で未記録のものを記録する（起動時から追跡。親子関係が自身につながっていることを確認済み）。
 
         識別情報・pidfd を取得できなかった子孫も、取得できた範囲（PID・starttime など）で「追跡不能」（role untrackable、
-        identified=no）として記録する。追跡不能なプロセスにはシグナルを送らず、終了を確認できるまで後片付けを完了としない。"""
+        identified=no）として記録する。追跡不能なプロセスにはシグナルを送らず、終了を確認できるまで後片付けを完了としない。
+        記録済みの PID でも、その記録が終了済み、または starttime が異なる（PID の再利用）場合は、新しいプロセスとして記録する。"""
         changed = False
         for pid in sorted(descendants(self.me)):
-            if pid in self.tracked or pid in self.runner.active:
+            if pid in self.runner.active:
                 continue
-            comm = read_comm(pid)
-            ident, why = None, None
-            try:
-                if comm is not None and comm in Opts.untrackable_comms:
-                    raise Unreadable("test: identity unreadable")
-                ident = identity(pid, self.boot_id)
-            except Unreadable as e:
-                why = "identity unreadable (%s)" % e
-            if ident is None and why is None:
-                continue  # 既に存在しない
-            if ident is not None and ident["state"] in ("Z", "X"):
-                continue  # 終了済み（回収は reap）
-            fd = None
-            if ident is not None and why is None:
-                if ident["starttime"] < self.my_start:
-                    why = "starts before supervisor"
-                elif not ident["exe"]:
-                    why = "exe unreadable"
-                else:
-                    if comm is not None and comm in Opts.pidfd_fail_comms:
-                        fd, status, reason = None, "error", "test: pidfd_open error"
-                    else:
-                        fd, status, reason = open_verified(ident, self.boot_id_file)
-                    if status == "gone":
+            k = self.cur.get(pid)
+            if k is not None:
+                e = self.tracked[k]
+                if e["state"] == "running":
+                    if e["starttime"] < 0:
+                        continue   # starttime を記録できなかった追跡不能な記録（PID が存在する限り同じものとみなす。安全側）
+                    try:
+                        st = read_stat(pid)
+                    except Unreadable:
                         continue
-                    if fd is None:
-                        why = "pidfd not obtained (%s)" % reason
-            if why is not None:
-                entry = self.partial_identity(pid, ident)
-                if entry is None:
-                    continue
-                entry.update({"role": "untrackable", "identified": False, "note": why, "state": "running",
-                              "recorded_at": iso_time(), "pidfd": None})
-                self.tracked[pid] = entry
-                self.order.append(pid)
-                changed = True
-                self.log("UNTRACKABLE descendant pid=%d starttime=%s comm=%s: %s (recorded; no signal will be sent)" % (
-                    pid, entry["starttime"], clean_value(comm or "?"), why))
+                    if st is None or st["starttime"] == e["starttime"]:
+                        continue
+                    # 記録したプロセスは終了し、同じ PID が新しい子孫に再利用された
+                    e["state"] = "exited"
+                    close_fd(e.pop("pidfd", None))
+                    self.log("tracked pid=%d starttime=%d exited; pid reused by a new descendant" % (pid, e["starttime"]))
+                    changed = True
+            changed = self.record_pid(pid) or changed
+        return changed
+
+    def record_pid(self, pid, spawned=False):
+        """子孫 1 つを記録する。記録した場合 True。
+
+        記録の手順（8.9）:
+          1. 識別情報（PID・starttime・uid・boot_id・ppid・sid・pgid）を読む。exe は独立に読み、状態を exe_state とする
+          2. 監視プロセスの開始前に作られたもの・exe の状態が ok/unreadable 以外のものは、追跡不能として記録する
+             （シグナルを送らない）。exe を読めない（EACCES・EPERM）ものは、さらに uid・euid が監視プロセスと同じ
+             ことを必須とする
+          3. pidfd を取得し、取得後に識別情報を読み直して 1 と一致することを確認する（exe を読めたものは exe も一致）
+          4. 取得後に読んだ親子関係で所有関係を確認する（owner_of: 直接の子・subreaper として引き取った子・
+             監視プロセスまで親をたどれる子孫）
+          5. 最後に pidfd が終了していないことを確認する（3〜4 で読んだ /proc が pidfd のプロセスのものであること）
+          3〜5 のいずれかを確認できなければ、PID・starttime の変化がない範囲で短い間隔で数回やり直し、それでも
+          確認できなければ追跡不能として記録する。exe を読めないことは、停止の許可を緩める理由にしない:
+          exe を読めないプロセスの停止は、監視プロセスが記録時から保持している pidfd でだけ行う（supervisor_only）。"""
+        comm = read_comm(pid)
+        ident, why = None, None
+        try:
+            if comm is not None and comm in Opts.untrackable_comms:
+                raise Unreadable("test: identity unreadable")
+            ident = identity(pid, self.boot_id)
+        except Unreadable as e:
+            why = "identity unreadable (%s)" % e
+        if ident is None and why is None:
+            return False  # 既に存在しない
+        if ident is not None and ident["state"] in ("Z", "X"):
+            return False  # 終了済み（回収は reap）
+        fd, owner = None, None
+        if ident is not None and why is None:
+            if ident["starttime"] < self.my_start:
+                why = "starts before supervisor"
+            elif ident["exe_state"] not in ("ok", "unreadable"):
+                why = "exe %s" % ident["exe_state"]
+            elif ident["exe_state"] == "unreadable" and (ident["uid"], ident["euid"]) != (os.getuid(), os.geteuid()):
+                why = "exe unreadable and uid/euid differ from supervisor"
+            else:
+                fd, status, why2, ident, owner = self.open_owned(pid, comm, ident, spawned)
+                if status == "gone":
+                    return False
+                if fd is None:
+                    why = why2
+        if why is not None:
+            entry = self.partial_identity(pid, ident)
+            if entry is None:
+                return False
+            entry.update({"role": "untrackable", "identified": False, "note": why, "state": "running",
+                          "recorded_at": iso_time(), "pidfd": None, "owner": "unconfirmed"})
+            self.add_entry(entry)
+            self.log("UNTRACKABLE descendant pid=%d starttime=%s comm=%s exe=%s: %s (recorded; no signal will be sent)" % (
+                pid, entry["starttime"], clean_value(comm or "?"), entry.get("exe_state", "unknown"), why))
+            return True
+        ident.update({"role": self.role_for(ident["exe"], pid), "identified": True, "note": "", "state": "running",
+                      "recorded_at": iso_time(), "pidfd": fd, "pidfd_obtained": True, "owner": owner})
+        if ident["exe_state"] == "unreadable":
+            ident["note"] = "exe unreadable; ownership, identity and pidfd verified (stop by supervisor only)"
+        self.add_entry(ident)
+        if ident["exe_state"] == "unreadable":
+            self.log("tracked pid=%d role=%s exe=unreadable owner=%s ppid=%d sid=%d pgid=%d starttime=%d uid=%d pidfd=held "
+                     "stop=supervisor_only (exe unreadable; ownership, identity and pidfd verified)" % (
+                         pid, ident["role"], owner, ident["ppid"], ident["sid"], ident["pgid"], ident["starttime"],
+                         ident["uid"]))
+        else:
+            self.log("tracked pid=%d role=%s exe=%s owner=%s ppid=%d sid=%d pgid=%d starttime=%d pidfd=held" % (
+                pid, ident["role"], ident["exe"], owner, ident["ppid"], ident["sid"], ident["pgid"], ident["starttime"]))
+        return True
+
+    def open_owned(self, pid, comm, ident, spawned):
+        """pidfd を取得し、同一性と所有関係を確認する。(fd, status, why, ident, owner)。
+
+        status: ok / gone / failed。失敗した場合 fd は None で、why に理由を返す。"""
+        why = "pidfd not obtained"
+        for _attempt in range(6):
+            if comm is not None and comm in Opts.pidfd_fail_comms:
+                return None, "failed", "pidfd not obtained (test: pidfd_open error)", ident, None
+            unreadable = ident["exe_state"] == "unreadable"
+            fd, status, reason, now = open_checked(ident, self.boot_id_file, exe_unreadable=unreadable)
+            if status == "gone":
+                return None, "gone", reason, ident, None
+            retry = False
+            if fd is None:
+                why = "pidfd not obtained (%s)" % reason
+                # 識別情報の読み取りと pidfd の取得の間に exec した（実行ファイル・読み取り可否が変わった）
+                retry = reason in ("exe mismatch", "exe state changed", "exe unavailable")
+            else:
+                if (now["uid"], now["euid"]) != (ident["uid"], ident["euid"]):
+                    owner, oreason = None, "uid/euid changed"
+                else:
+                    owner, oreason = owner_of(pid, now, self.me, self.my_start, self.spawned if spawned else ())
+                alive = not pidfd_exited(fd, 0)
+                if owner is not None and alive:
+                    if unreadable or now["exe"] == ident["exe"]:
+                        return fd, "ok", "ok", ident, owner
+                    oreason = "exe changed"
+                close_fd(fd)
+                if not alive:
+                    return None, "gone", "exited during verification", ident, None
+                why = "ownership not confirmed (%s)" % oreason
+                # 親の終了・付け替えの途中（祖先の読み取りの間に変化した）などはやり直す
+                retry = oreason in ("ancestor gone", "ancestor newer than child (pid reuse)", "exe changed")
+            if not retry:
+                break
+            time.sleep(0.02)
+            try:
+                again = identity(pid, self.boot_id)
+            except Unreadable:
+                break
+            if again is None or again["state"] in ("Z", "X"):
+                return None, "gone", "exited", ident, None
+            if again["starttime"] != ident["starttime"] or again["exe_state"] not in ("ok", "unreadable"):
+                break
+            if again["exe_state"] == "unreadable" and (again["uid"], again["euid"]) != (os.getuid(), os.geteuid()):
+                break
+            ident = again
+        return None, "failed", why, ident, None
+
+    def refresh_exec(self):
+        """記録後に exec したプロセス（ラッパーから実体への exec など）の実行ファイル・役割を更新する。
+
+        保持している pidfd が終了を示さず、starttime が記録と一致する場合だけ更新する（同じプロセスであることが確定している）。
+        記録後に exe を読めなくなった（dumpable でなくなった）場合は exe_state を unreadable にする（停止の許可は
+        supervisor_only になり、監視プロセスの消失後の stop-tracked では停止しない）。最後に読めた exe は記録に残す。"""
+        changed = False
+        for k in self.order:
+            e = self.tracked[k]
+            fd = e.get("pidfd")
+            if e["state"] != "running" or fd is None or not e.get("identified", True):
                 continue
-            ident.update({"role": self.role_for(ident["exe"]), "identified": True, "note": "", "state": "running",
-                          "recorded_at": iso_time(), "pidfd": fd})
-            self.tracked[pid] = ident
-            self.order.append(pid)
+            exe, xs = read_exe_state(e["pid"])
+            if xs not in ("ok", "unreadable"):
+                continue
+            if xs == "ok" and exe == e.get("exe") and e.get("exe_state", "ok") == "ok":
+                continue
+            if xs == "unreadable" and e.get("exe_state") == "unreadable":
+                if e["role"] == "other" and read_cmdline_has(e["pid"], BROKER_FLAG):
+                    e["role"] = "broker"
+                    self.log("tracked pid=%d (exe unreadable) role=broker" % e["pid"])
+                    changed = True
+                continue
+            try:
+                st = read_stat(e["pid"])
+            except Unreadable:
+                continue
+            if st is None or st["starttime"] != e["starttime"] or pidfd_exited(fd, 0):
+                continue
+            old_role = e["role"]
+            if xs == "unreadable":
+                e["exe_state"] = "unreadable"
+                e["note"] = "exe became unreadable after recording; pidfd held (stop by supervisor only)"
+                if old_role == "other" and read_cmdline_has(e["pid"], BROKER_FLAG):
+                    e["role"] = "broker"
+                self.log("tracked pid=%d exe became unreadable (last known exe=%s) role=%s pidfd=held stop=supervisor_only" % (
+                    e["pid"], e.get("exe") or "-", e["role"]))
+                changed = True
+                continue
+            e["exe"] = exe
+            e["exe_state"] = "ok"
+            if e.get("note", "").startswith("exe "):
+                e["note"] = ""
+            if old_role == "other" and read_cmdline_has(e["pid"], BROKER_FLAG):
+                e["role"] = "broker"
+            self.log("tracked pid=%d exec: exe=%s role=%s" % (e["pid"], exe, e["role"]))
             changed = True
-            self.log("tracked pid=%d role=%s exe=%s ppid=%d sid=%d pgid=%d starttime=%d pidfd=yes" % (
-                pid, ident["role"], ident["exe"], ident["ppid"], ident["sid"], ident["pgid"], ident["starttime"]))
         return changed
 
     def partial_identity(self, pid, ident):
@@ -1291,20 +1740,28 @@ class Supervisor:
         except Unreadable:
             pass
         return {"pid": pid, "starttime": st["starttime"] if st else -1, "boot_id": self.boot_id,
-                "uid": uid, "euid": uid, "exe": None,
+                "uid": uid, "euid": uid, "exe": None, "exe_state": "unknown",
                 "ppid": st["ppid"] if st else -1, "sid": st["sid"] if st else -1, "pgid": st["pgid"] if st else -1,
                 "comm": st["comm"] if st else "", "state": st["state"] if st else "?"}
 
     def tick(self):
         changed = self.reap()
         changed = self.scan() or changed
+        changed = self.refresh_exec() or changed
         if changed:
             self.write_tracked()
+            self.check_tracked_limit()
+        self.poll_job()
+        self.drain()
         if time.monotonic() - self.last_heartbeat >= HEARTBEAT_INTERVAL:
             self.write_heartbeat()
 
     def running(self, role):
-        return [p for p in self.order if self.tracked[p]["role"] == role and self.tracked[p]["state"] == "running"]
+        return [self.tracked[k]["pid"] for k in self.order
+                if self.tracked[k]["role"] == role and self.tracked[k]["state"] == "running"]
+
+    def entry_of(self, pid):
+        return self.tracked[self.cur[pid]]
 
     # --- デーモンの起動 ------------------------------------------------------
 
@@ -1395,7 +1852,7 @@ class Supervisor:
         if len(tracked) != 1 or printed_pid != tracked[0]:
             raise StartFailure("dbus_tracking_failed", "tracked=%s printed_pid=%s" % (tracked, printed_pid))
         dpid = tracked[0]
-        e = self.tracked[dpid]
+        e = self.entry_of(dpid)
         if e["ppid"] != self.me or e.get("pidfd") is None:
             raise StartFailure("dbus_tracking_failed", "dbus-daemon not adopted by supervisor or no pidfd")
         # 起動確認（GetId。10 秒）
@@ -1432,7 +1889,7 @@ class Supervisor:
         if len(tracked) != 1:
             raise StartFailure("keyring_tracking_failed", "tracked=%s" % tracked)
         kpid = tracked[0]
-        e = self.tracked[kpid]
+        e = self.entry_of(kpid)
         if e["ppid"] != self.me or e.get("pidfd") is None:
             raise StartFailure("keyring_tracking_failed", "keyring not adopted by supervisor or no pidfd")
         if printed not in ([], [ctl]):
@@ -1496,54 +1953,82 @@ class Supervisor:
         self.write_self()
         self.write_heartbeat()
         self.log("stop: start (reason=%s)" % reason)
+        if self.job is not None and not self.job.final:
+            self.job.final_reason = "stop"
+            self.log("stop: Unity CLI job %s attempt=%s is running; it is stopped first" % (self.job.kind, self.job.attempt))
         results = {"stopped": [], "not_exited": [], "unidentified": [], "already_exited": []}
-        for _round in range(3):
+        # 停止の順序（7.7）: Unity CLI → 認証ブローカー → その他 → キーリング → D-Bus。
+        #   ブローカーを起動・再起動し得るのは実行中の Unity CLI のため、先に CLI を止めて終了を待ち、その後に子孫を
+        #   走査し直してから（CLI の終了処理の間に起動・再生成されたブローカーも記録してから）ブローカーを止める。
+        #   各段の後に走査し直し、前の段の役割のプロセスが新たに現れた場合はその段に戻る（戻る回数には上限を設ける）。
+        levels = [("unity-cli",), ("broker",), ("other",), ("gnome-keyring-daemon",), ("dbus-daemon",)]
+        attempted = set()     # SIGTERM を送った・識別できなかった・既に終了していた記録（再送しない）
+        back_rounds = 0
+        passes = 0
+        capped = False
+        i = 0
+        while i < len(levels):
             self.reap()
             self.scan()
-            groups = [("other",), ("gnome-keyring-daemon",), ("dbus-daemon",)]
-            any_signalled = False
-            for roles in groups:
-                pids = [p for p in self.order if self.tracked[p]["role"] in roles and self.tracked[p]["state"] == "running"]
-                signalled = []
-                for pid in pids:
-                    r = self.term_one(pid)
-                    if r == "signalled":
-                        signalled.append(pid)
-                    elif r == "gone":
-                        results["already_exited"].append(pid)
-                    elif r == "unidentified" and pid not in results["unidentified"]:
-                        results["unidentified"].append(pid)
-                if signalled:
-                    any_signalled = True
-                    self.wait_exit(signalled)
-                    for pid in signalled:
-                        e = self.tracked[pid]
-                        if e["state"] == "running":
-                            if pid not in results["not_exited"]:
-                                results["not_exited"].append(pid)
-                            e["result"] = "not_exited_after_sigterm"
-                        else:
-                            results["stopped"].append(pid)
-                            e["result"] = "stopped"
-            self.reap()
-            self.scan()
-            new = [p for p in self.order if self.tracked[p]["state"] == "running"
-                   and self.tracked[p]["role"] != "untrackable"
-                   and p not in results["not_exited"] and p not in results["unidentified"]]
-            if not new or not any_signalled:
-                break
+            self.refresh_exec()
+            self.write_tracked()
+            pending = [k for k in self.order if self.tracked[k]["state"] == "running" and k not in attempted]
+            earlier = [j for j in range(i) if any(self.tracked[k]["role"] in levels[j] for k in pending)]
+            if earlier and not capped:
+                back_rounds += 1
+                self.log("stop: new %s process(es) appeared after stopping later stages; going back (round %d)" % (
+                    levels[earlier[0]][0], back_rounds))
+                i = earlier[0]
+            keys = [k for k in pending if self.tracked[k]["role"] in levels[i]]
+            if not keys:
+                i += 1
+                continue
+            signalled = []
+            for k in keys:
+                attempted.add(k)
+                r = self.term_one(k)
+                if r == "signalled":
+                    signalled.append(k)
+                elif r == "gone":
+                    results["already_exited"].append(k)
+                elif r == "unidentified" and k not in results["unidentified"]:
+                    results["unidentified"].append(k)
+            if signalled:
+                self.wait_exit(signalled)
+                for k in signalled:
+                    e = self.tracked[k]
+                    if e["state"] == "running":
+                        results["not_exited"].append(k)
+                        e["result"] = "not_exited_after_sigterm"
+                    else:
+                        results["stopped"].append(k)
+                        e["result"] = "stopped"
+            self.poll_job()
+            passes += 1
+            if not capped and (back_rounds >= STOP_RESCAN_ROUNDS or passes >= STOP_RESCAN_ROUNDS * len(levels)):
+                capped = True
+                self.log("stop: processes keep appearing (rescan limit reached); the remaining stages are signalled once "
+                         "and anything still running is reported")
+            if capped:
+                i += 1
+            # capped でなければ同じ段をもう一度確認する（同じ役割のプロセスが新たに現れていれば、それも止める）
+        self.reap()
+        self.scan()
         # 追跡不能なプロセスにはシグナルを送らない。他のプロセスの停止に伴って終了するかを猶予の間だけ待つ
-        untrackable = [p for p in self.order if self.tracked[p]["role"] == "untrackable"]
+        untrackable = [k for k in self.order if self.tracked[k]["role"] == "untrackable"]
         deadline = time.monotonic() + self.term_wait
-        while any(self.tracked[p]["state"] == "running" for p in untrackable) and time.monotonic() < deadline:
+        while any(self.tracked[k]["state"] == "running" for k in untrackable) and time.monotonic() < deadline:
             time.sleep(0.1)
             self.reap()
-        for p in untrackable:
-            self.tracked[p]["result"] = "exited" if self.tracked[p]["state"] != "running" else "untrackable_still_running"
+        for k in untrackable:
+            self.tracked[k]["result"] = "exited" if self.tracked[k]["state"] != "running" else "untrackable_still_running"
+        self.poll_job()
+        self.finish_job_on_stop()
+        self.close_job_fds()
         for e in self.tracked.values():
             close_fd(e.pop("pidfd", None))
-        live = [p for p in self.order if self.tracked[p]["state"] == "running"]
-        untrackable_live = [p for p in untrackable if self.tracked[p]["state"] == "running"]
+        live = [k for k in self.order if self.tracked[k]["state"] == "running"]
+        untrackable_live = [k for k in untrackable if self.tracked[k]["state"] == "running"]
         complete = not live and not self.runner.unfinished
         file_hits = self.scan_secret_in_files([self.iso, self.a.log_dir])
         if file_hits:
@@ -1551,8 +2036,8 @@ class Supervisor:
         self.forget_password()
         self.write_tracked()
 
-        def fmt(pids):
-            return ",".join("%d:%s" % (p, self.tracked[p]["role"]) for p in pids) or "-"
+        def fmt(keys):
+            return ",".join("%d:%s" % (self.tracked[k]["pid"], self.tracked[k]["role"]) for k in keys) or "-"
         pairs = [("session_id", self.session_id), ("boot_id", self.boot_id),
                  ("request_id", request_id or ""), ("reason", reason),
                  ("result", "complete" if complete else "incomplete"),
@@ -1568,21 +2053,30 @@ class Supervisor:
         self.state = "stopped" if complete else "stop_incomplete"
         self.write_self()
         self.write_heartbeat()
-        for p in results["not_exited"]:
+        for k in results["not_exited"]:
             self.log("stop: pid=%d (%s) did not exit within %.0fs after SIGTERM; SIGKILL is not sent" % (
-                p, self.tracked[p]["role"], self.term_wait))
-        for p in results["unidentified"]:
-            self.log("stop: pid=%d (%s) could not be identified; no signal sent" % (p, self.tracked[p]["role"]))
-        for p in untrackable_live:
-            self.log("stop: untrackable pid=%d is still running; no signal sent" % p)
+                self.tracked[k]["pid"], self.tracked[k]["role"], self.term_wait))
+        for k in results["unidentified"]:
+            self.log("stop: pid=%d (%s) could not be identified; no signal sent" % (self.tracked[k]["pid"], self.tracked[k]["role"]))
+        for k in untrackable_live:
+            self.log("stop: untrackable pid=%d is still running; no signal sent" % self.tracked[k]["pid"])
         self.log("stop: end result=%s" % ("complete" if complete else "incomplete"))
         return complete
 
-    def term_one(self, pid):
-        """識別情報を再確認してから、保持している pidfd で SIGTERM を送る。"""
-        e = self.tracked[pid]
+    def term_one(self, key):
+        """識別情報を再確認してから、保持している pidfd で SIGTERM を送る。
+
+        exe を読めたプロセス: 記録時から保持している pidfd で、starttime・uid・boot_id・exe が記録と一致することを
+          確認する（従来どおり）。
+        exe を読めないプロセス（記録時、または記録後に読めなくなった）: 停止の許可が supervisor_only の記録だけを
+          対象とし、記録時から保持している同じ pidfd で、starttime・uid・boot_id が記録と一致し、所有関係（自身の子孫）
+          を改めて確認できた場合だけ送る。確認の後に pidfd が終了していないことを確かめ、読んだ /proc が pidfd の
+          プロセスのものであることを保証する。名前・引数・SID・PGID の一致だけでは送らない。"""
+        e = self.tracked[key]
+        pid = e["pid"]
         fd = e.get("pidfd")
-        if fd is None or not e.get("exe"):
+        cls = entry_class(e)
+        if fd is None or cls["stop"] == "none":
             e["result"] = "unidentified"
             return "unidentified"
         if pidfd_exited(fd, 0):
@@ -1600,7 +2094,31 @@ class Supervisor:
             self.reap()
             e["result"] = "exited"
             return "gone"
-        why = verify_against(e, now, cur_boot)
+        why = verify_core(e, now, cur_boot)
+        exe_unreadable = False
+        if why is None:
+            if now["exe_state"] == "ok" and e.get("exe") and cls["exe_state"] == "ok":
+                if now["exe"] != e["exe"]:
+                    why = "exe mismatch"
+            elif now["exe_state"] == "unreadable" and (now["uid"], now["euid"]) == (os.getuid(), os.geteuid()):
+                # 記録時、または記録後に exe を読めなくなった。所有関係を改めて確認する
+                exe_unreadable = True
+                owner, oreason = owner_of(pid, now, self.me, self.my_start, self.spawned)
+                if owner is None:
+                    why = "ownership not confirmed (%s)" % oreason
+                elif cls["exe_state"] != "unreadable":
+                    e["exe_state"] = "unreadable"
+            elif now["exe_state"] == "ok" and cls["exe_state"] == "unreadable":
+                # exe を読めなかった記録のプロセスが exec した（同じ pidfd・starttime）。所有関係を改めて確認する
+                owner, oreason = owner_of(pid, now, self.me, self.my_start, self.spawned)
+                if owner is None:
+                    why = "ownership not confirmed (%s)" % oreason
+            else:
+                why = "exe unavailable (%s)" % now["exe_state"]
+        if why is None and pidfd_exited(fd, 0):
+            self.reap()
+            e["result"] = "exited"
+            return "gone"
         if why is not None:
             # 保持している pidfd は記録したプロセスを指す。識別情報が一致しない場合は送らない
             if pidfd_exited(fd, 0):
@@ -1618,15 +2136,20 @@ class Supervisor:
         except OSError as ex:
             e["result"] = "signal failed (%s)" % errname(ex)
             return "unidentified"
-        self.log("stop: SIGTERM -> pid=%d role=%s" % (pid, e["role"]))
+        if exe_unreadable:
+            self.log("SIGTERM -> pid=%d role=%s (exe unreadable; identity and ownership re-verified; held pidfd)" % (
+                pid, e["role"]))
+        else:
+            self.log("SIGTERM -> pid=%d role=%s" % (pid, e["role"]))
         return "signalled"
 
-    def wait_exit(self, pids):
+    def wait_exit(self, keys):
         deadline = time.monotonic() + self.term_wait
         while True:
             self.reap()
-            for pid in pids:
-                e = self.tracked[pid]
+            for k in keys:
+                e = self.tracked[k]
+                pid = e["pid"]
                 fd = e.get("pidfd")
                 if e["state"] == "running" and fd is not None and pidfd_exited(fd, 0):
                     try:
@@ -1639,11 +2162,326 @@ class Supervisor:
                         if e["state"] == "running":
                             e["state"] = "exited"
                             close_fd(e.pop("pidfd", None))
-            if all(self.tracked[p]["state"] != "running" for p in pids):
+            if all(self.tracked[k]["state"] != "running" for k in keys):
                 return
             if time.monotonic() >= deadline:
                 return
             time.sleep(0.1)
+
+    # --- Unity CLI のジョブ（7.4・7.5） ----------------------------------------
+    #   CLI は監視プロセスの直接の子として起動し、起動直後に pidfd と識別情報を記録する（role unity-cli）。
+    #   終了コードは reap()（waitpid）で受け取る。出力はパイプで受け取り、主ループの中でノンブロッキングに読む
+    #   （CLI の完了を待つ間も、子孫の走査・heartbeat・依頼の確認は止まらない）。
+    #   タイムアウト・中止では、識別情報を再確認してから pidfd で SIGTERM だけを送る（SIGKILL は送らない）。
+
+    def job_busy(self):
+        """新しいジョブを受け付けられない理由（なければ None）。"""
+        if self.job is not None and not self.job.final:
+            return "job_running"
+        if self.running("unity-cli"):
+            return "previous_cli_still_running"
+        if len(self.order) >= self.tracked_job_limit or self.limit_state:
+            return "tracked_limit"
+        return None
+
+    def start_job(self, kind, attempt, request_id):
+        """ジョブを開始する。(accepted, reason)。"""
+        if self.state != "ready":
+            return False, "supervisor_not_ready"
+        busy = self.job_busy()
+        if busy:
+            return False, busy
+        cli = self.unity_cli
+        if not cli or not os.path.isabs(cli) or not os.path.isfile(cli) or not os.access(cli, os.X_OK):
+            return False, "unity_cli_missing"
+        if not self.info.get("bus_address"):
+            return False, "no_private_bus"
+        job = CliJob(kind, attempt, request_id)
+        if kind == "login":
+            for name in ("url", "messages"):
+                try:
+                    os.unlink(os.path.join(self.iso, "login", name))
+                except FileNotFoundError:
+                    pass
+        else:
+            try:
+                os.unlink(os.path.join(self.iso, "login", "messages"))
+            except FileNotFoundError:
+                pass
+        # 専用 D-Bus のアドレスだけを変更する。HOME・XDG_* は変更しない（6.3）
+        env = client_env(self.info["bus_address"])
+        self.job = job
+        self.context = "cli"
+        try:
+            proc = subprocess.Popen([cli] + list(JOB_ARGS[kind]), env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True)
+        except OSError as e:
+            self.context = None
+            job.state = "exited"
+            job.exit_code = 127
+            job.cli_exited = True
+            job.reason = "spawn_failed"
+            job.finished_at = now_epoch()
+            self.write_job_result()
+            self.log("job %s attempt=%s: spawn failed (%s)" % (kind, attempt, errname(e)))
+            return True, "spawn_failed"
+        job.proc = proc
+        job.pid = proc.pid
+        # Popen は exec の成功を確認してから戻る。未回収の直接の子のため、PID の再利用はない
+        self.spawned.add(proc.pid)
+        recorded = self.record_pid(proc.pid, spawned=True)
+        self.context = None
+        k = self.cur.get(proc.pid)
+        if recorded and k is not None:
+            e = self.tracked[k]
+            job.key = k
+            job.starttime = e["starttime"]
+            if e["role"] != "unity-cli" and e.get("identified", True):
+                e["role"] = "unity-cli"
+        self.write_tracked()
+        for f in (proc.stdout, proc.stderr):
+            fd = f.fileno()
+            self.pipe_files[fd] = f
+            os.set_blocking(fd, False)
+            job.fds.append(fd)
+            job.bufs[fd] = bytearray()
+        self.log("job %s attempt=%s: started unity-cli pid=%d starttime=%s tracked=%s" % (
+            kind, attempt, proc.pid, job.starttime, "yes" if job.key is not None else "no"))
+        if job.key is None or not self.tracked[job.key].get("identified", True):
+            # 識別情報を記録できない CLI は停止できないため、結果を確定させずに報告する（シグナルは送らない）
+            job.reason = "cli_untrackable"
+        self.write_job_result()
+        return True, "started"
+
+    def write_job_result(self, force=True):
+        job = self.job
+        if job is None:
+            return
+        pairs = [("session_id", self.session_id), ("boot_id", self.boot_id), ("job", job.kind),
+                 ("attempt", job.attempt), ("request_id", job.request_id),
+                 ("supervisor_pid", self.me), ("supervisor_starttime", self.my_start),
+                 ("cli_pid", job.pid or ""), ("cli_starttime", job.starttime if job.starttime is not None else ""),
+                 ("state", job.state), ("reason", job.reason),
+                 ("exit_code", job.exit_code if job.state == "exited" and job.exit_code is not None else ""),
+                 ("cli_exited", "yes" if job.cli_exited else "no"),
+                 ("started_at", job.started_at), ("url_issued", "yes" if job.url_at else "no"),
+                 ("url_at", job.url_at or ""), ("deadline", job.deadline_at or ""),
+                 ("finished_at", job.finished_at or ""), ("heartbeat_at", now_epoch()),
+                 ("messages", len(job.messages))]
+        if job.kind == "status":
+            pairs += [("personal", "yes" if job.personal else "no"),
+                      ("assigned", "yes" if (job.assigned and not job.not_assigned) else "no")]
+        write_kv(self.path(JOB_RESULT[job.kind]), pairs)
+        job.last_write = time.monotonic()
+
+    def write_login_file(self, name, text):
+        write_private(os.path.join(self.iso, "login", name), text)
+
+    def job_line(self, raw):
+        job = self.job
+        text = raw.decode("utf-8", "replace")
+        if job.kind == "login" and job.url_at is None:
+            m = URL_RE.search(ANSI_RE.sub("", text))
+            if m:
+                job.url_mono = time.monotonic()
+                job.url_at = now_epoch()
+                job.deadline_mono = job.url_mono + self.job_limits["login"]
+                job.deadline_at = job.url_at + int(round(self.job_limits["login"]))
+                # 発行時刻・期限を結果ファイルに書いてから、URL だけを login/url（0600、原子的な置き換え）に書く。
+                # URL はログ・結果ファイルには書かない
+                self.write_job_result()
+                self.write_login_file("url", m.group(0) + "\n")
+                self.log("job login attempt=%s: sign-in URL issued (not logged); deadline in %.0fs" % (
+                    job.attempt, self.job_limits["login"]))
+                return
+        if job.kind == "status":
+            t = ANSI_RE.sub("", text)
+            if "Unity Personal" in t:
+                job.personal = True
+            if re.search(r"(?i)\b(not|un)[ -]?assigned\b", t):
+                job.not_assigned = True
+            elif re.search(r"\bAssigned\b", t):
+                job.assigned = True
+        msg = filter_cli_line(text)
+        if msg is not None and len(job.messages) < MSG_MAX_LINES:
+            job.messages.append(msg)
+            self.write_login_file("messages", "".join(m + "\n" for m in job.messages))
+
+    def read_job_output(self, final=False):
+        job = self.job
+        if job is None or not job.fds:
+            return
+        for _ in range(16):
+            try:
+                ready, _, _ = select.select(job.fds, [], [], 0)
+            except (OSError, ValueError):
+                ready = []
+            if not ready:
+                break
+            for fd in ready:
+                try:
+                    data = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    data = b""
+                buf = job.bufs[fd]
+                if not data:
+                    if buf:
+                        self.job_line(bytes(buf))
+                        del buf[:]
+                    job.fds.remove(fd)
+                    self.close_pipe(fd)
+                    continue
+                buf.extend(data)
+                while True:
+                    i = buf.find(b"\n")
+                    if i < 0:
+                        break
+                    line = bytes(buf[:i])
+                    del buf[:i + 1]
+                    self.job_line(line)
+                if len(buf) > LINE_MAX:
+                    self.job_line(bytes(buf))
+                    del buf[:]
+            if not job.fds:
+                break
+        if final:
+            for fd, buf in job.bufs.items():
+                if buf:
+                    self.job_line(bytes(buf))
+                    del buf[:]
+
+    def terminate_job(self, reason):
+        job = self.job
+        if job is None or job.final or job.state == "terminating":
+            return
+        job.final_reason = job.final_reason or reason
+        job.reason = reason
+        job.state = "terminating"
+        job.term_mono = time.monotonic()
+        if job.key is None or not self.tracked[job.key].get("identified", True):
+            self.log("job %s attempt=%s: %s, but the CLI could not be identified; no signal sent" % (job.kind, job.attempt, reason))
+        else:
+            r = self.term_one(job.key)
+            self.log("job %s attempt=%s: %s -> SIGTERM %s" % (job.kind, job.attempt, reason, r))
+        self.write_job_result()
+
+    def poll_job(self):
+        job = self.job
+        if job is None:
+            return
+        if job.final:
+            if time.monotonic() - job.last_write >= HEARTBEAT_INTERVAL and not job.cli_exited:
+                # 期限切れの後も CLI が終了しない場合、終了を確認できたら記録を更新する
+                if job.key is not None and self.tracked[job.key]["state"] != "running":
+                    job.cli_exited = True
+                    self.log("job %s attempt=%s: CLI exited after the result was finalized" % (job.kind, job.attempt))
+                    self.write_job_result()
+                else:
+                    job.last_write = time.monotonic()
+            return
+        self.read_job_output()
+        now = time.monotonic()
+        e = self.tracked.get(job.key) if job.key is not None else None
+        if e is not None and e["state"] != "running":
+            job.cli_exited = True
+            status = e.get("exit_status")
+            code = os.waitstatus_to_exitcode(status) if status is not None else None
+            if job.proc is not None:
+                job.proc.returncode = code if code is not None else -1   # Popen に回収させない（PID 再利用の誤回収防止）
+            self.read_job_output(final=True)
+            self.move_fds_to_drain()
+            job.finished_at = now_epoch()
+            if job.state == "terminating":
+                job.state = "cancelled" if job.final_reason in ("cancel_request", "stop") else "timed_out"
+                job.reason = job.final_reason
+            else:
+                job.state = "exited"
+                job.exit_code = code
+                if code is None:
+                    job.reason = "exit_status_unknown"
+            self.log("job %s attempt=%s: finished state=%s exit_code=%s" % (
+                job.kind, job.attempt, job.state, job.exit_code if job.exit_code is not None else "-"))
+            self.write_job_result()
+            return
+        if job.state == "terminating":
+            if now - job.term_mono >= self.term_wait:
+                job.state = "cancelled" if job.final_reason in ("cancel_request", "stop") else "timed_out"
+                job.reason = job.final_reason + ";not_exited_after_sigterm"
+                job.finished_at = now_epoch()
+                self.log("job %s attempt=%s: CLI pid=%s did not exit within %.0fs after SIGTERM; SIGKILL is not sent" % (
+                    job.kind, job.attempt, job.pid, self.term_wait))
+                self.write_job_result()
+                return
+        elif job.kind == "login" and job.url_mono is None:
+            if now - job.started_mono >= self.job_limits["url"]:
+                self.terminate_job("url_timeout")
+                return
+        elif job.kind == "login":
+            if now >= job.deadline_mono:
+                self.terminate_job("login_timeout")
+                return
+        elif now - job.started_mono >= self.job_limits[job.kind]:
+            self.terminate_job("timeout")
+            return
+        if now - job.last_write >= HEARTBEAT_INTERVAL:
+            self.write_job_result()
+
+    def move_fds_to_drain(self):
+        job = self.job
+        for fd in list(job.fds):
+            self.drain_fds.append(fd)
+        job.fds = []
+
+    def drain(self):
+        """終了したジョブの出力パイプを読み捨てる（子孫のブローカーが保持していても、書き込みで止まらないように）。"""
+        if not self.drain_fds:
+            return
+        try:
+            ready, _, _ = select.select(self.drain_fds, [], [], 0)
+        except (OSError, ValueError):
+            return
+        for fd in ready:
+            try:
+                data = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                data = b""
+            if not data:
+                self.drain_fds.remove(fd)
+                self.close_pipe(fd)
+
+    def close_pipe(self, fd):
+        f = self.pipe_files.pop(fd, None)
+        if f is not None:
+            try:
+                f.close()
+            except OSError:
+                pass
+
+    def close_job_fds(self):
+        if self.job is not None:
+            for fd in self.job.fds:
+                self.close_pipe(fd)
+            self.job.fds = []
+        for fd in self.drain_fds:
+            self.close_pipe(fd)
+        self.drain_fds = []
+
+    def finish_job_on_stop(self):
+        job = self.job
+        if job is None or job.final:
+            return
+        e = self.tracked.get(job.key) if job.key is not None else None
+        job.cli_exited = e is None or e["state"] != "running"
+        job.state = "cancelled"
+        job.reason = "stop" if job.cli_exited else "stop;not_exited_after_sigterm"
+        job.finished_at = now_epoch()
+        if job.proc is not None and job.cli_exited and job.proc.returncode is None:
+            job.proc.returncode = -1
+        self.write_job_result()
 
     def forget_password(self):
         if self.password is not None:
@@ -1668,10 +2506,45 @@ class Supervisor:
         if req.get("session_id") != self.session_id or req.get("boot_id") != self.boot_id or not REQUEST_ID_RE.match(rid):
             self.log("request ignored: session_id/boot_id/request_id mismatch")
             return None
-        if req.get("action") != "stop":
+        action = req.get("action")
+        if action == "stop":
+            return req
+        if action not in ("login", "activate", "status", "cancel"):
             self.log("request ignored: unsupported action")
             return None
-        return rid
+        if not re.match(r"^[1-9][0-9]{0,2}$", req.get("attempt", "")):
+            self.respond(req, False, "invalid_attempt")
+            return None
+        if action == "cancel" and req.get("job") not in JOB_ARGS:
+            self.respond(req, False, "invalid_job")
+            return None
+        return req
+
+    def respond(self, req, accepted, reason):
+        write_kv(self.path("response"), [("session_id", self.session_id), ("boot_id", self.boot_id),
+                                         ("request_id", req.get("request_id", "")), ("action", req.get("action", "")),
+                                         ("job", req.get("job", req.get("action", ""))),
+                                         ("attempt", req.get("attempt", "")),
+                                         ("accepted", "yes" if accepted else "no"), ("reason", reason),
+                                         ("responded_at", iso_time())])
+        self.log("request %s %s attempt=%s: %s (%s)" % (req.get("request_id", ""), req.get("action", ""),
+                                                        req.get("attempt", ""), "accepted" if accepted else "refused", reason))
+
+    def handle_job_request(self, req):
+        action = req["action"]
+        attempt = int(req["attempt"])
+        if action == "cancel":
+            job = self.job
+            if job is None or job.kind != req.get("job") or job.attempt != attempt:
+                self.respond(req, False, "no_such_job")
+            elif job.final:
+                self.respond(req, True, "already_finished")
+            else:
+                self.terminate_job("cancel_request")
+                self.respond(req, True, "terminating")
+            return
+        accepted, why = self.start_job(action, attempt, req["request_id"])
+        self.respond(req, accepted, why)
 
     # --- 全体 ----------------------------------------------------------------
 
@@ -1740,6 +2613,8 @@ class Supervisor:
             self.stop_all("start_failed", None)
             return EXIT_FAILED
         self.state = "ready"
+        self.info["jobs"] = JOBS_CAPABILITY
+        self.info["unity_cli"] = self.unity_cli or "-"
         self.write_tracked()
         self.write_self()
         self.write_heartbeat()
@@ -1748,9 +2623,12 @@ class Supervisor:
             self.tick()
             if self.pending_term:
                 return EXIT_OK if self.stop_all("sigterm", None) else EXIT_FAILED
-            rid = self.check_request()
-            if rid:
-                return EXIT_OK if self.stop_all("request", rid) else EXIT_FAILED
+            req = self.check_request()
+            if req is not None:
+                if req["action"] == "stop":
+                    return EXIT_OK if self.stop_all("request", req["request_id"]) else EXIT_FAILED
+                self.handle_job_request(req)
+                continue
             if time.monotonic() - self.started > self.max_lifetime:
                 self.log("lifetime limit (%ds) exceeded" % self.max_lifetime)
                 return EXIT_OK if self.stop_all("expired", None) else EXIT_FAILED
@@ -2097,7 +2975,14 @@ def proc_state_readonly(e, boot_id):
         return "unidentified"
     if now is None or now["state"] in ("Z", "X"):
         return "exited"
-    why = verify_against(e, now, boot_id)
+    if e.get("exe_state") == "unreadable":
+        # exe を読めない記録（新形式の記録だけ）: PID・starttime・uid・boot_id で同じプロセスかを判断する。
+        # 状態の報告にだけ使い、停止の許可は与えない（terminable=no）。exe を読めて記録と異なれば unidentified
+        why = verify_core(e, now, boot_id)
+        if why is None and now["exe_state"] == "ok" and e.get("exe") and now["exe"] != e["exe"]:
+            why = "exe mismatch"
+    else:
+        why = verify_against(e, now, boot_id)
     if why in ("gone", "reused"):
         return "exited"
     return "running" if why is None else "unidentified"
@@ -2115,6 +3000,7 @@ def cmd_inspect(a):
         out.append(("supervisor", "unknown"))
     iso = a.iso
     iso_state = "absent"
+    entries = None
     if iso and os.path.lexists(iso):
         try:
             check_private_dir(iso)
@@ -2158,10 +3044,28 @@ def cmd_inspect(a):
             out.append(("tracked", "ok"))
             for e in entries:
                 out.append(("proc", "%d\t%s\t%s" % (e["pid"], e["role"], proc_state_readonly(e, boot_id))))
+                # 分類は別の行で出す（proc 行の形式は変えない）
+                out.append(("procinfo", "%d\t%d\towner=%s\tident=%s\texe=%s\tpidfd=%s\tstop=%s\tterminable=%s" % (
+                    e["pid"], e["starttime"], e["owner"], e["ident"], e["exe_state"], e["pidfd"], e["stop"],
+                    "yes" if e["terminable"] else "no")))
         except FileNotFoundError:
             out.append(("tracked", "absent"))
         except (OSError, InvalidFile) as e:
             out.append(("tracked", "invalid"))
+        for kind, name in sorted(JOB_RESULT.items()):
+            try:
+                d = read_kv(os.path.join(sup_dir, name))
+            except FileNotFoundError:
+                continue
+            except (OSError, InvalidFile):
+                out.append(("job_" + kind, "invalid"))
+                continue
+            if d.get("session_id") != a.session_id or d.get("boot_id") != boot_id:
+                out.append(("job_" + kind, "session_mismatch"))
+                continue
+            out.append(("job_" + kind, "%s\t%s\t%s\t%s" % (clean_value(d.get("state", "")), clean_value(d.get("attempt", "")),
+                                                          clean_value(d.get("exit_code", "")) or "-",
+                                                          clean_value(d.get("reason", "")) or "-")))
         socks = unix_socket_paths_under(iso + "/")
         holders = socket_holders({i for i, _ in socks})
         out.append(("socket_holders", ",".join(str(p) for p in sorted(holders)) or "-"))
@@ -2184,6 +3088,26 @@ def cmd_inspect(a):
                     st = None
                 alive = st is not None and st["starttime"] == p["starttime"] and st["state"] not in ("Z", "X")
                 out.append(("preexisting", "%d\t%s\t%s" % (p["pid"], clean_value(p["comm"]), "alive" if alive else "gone")))
+    # 追跡外の認証ブローカー（8.8。報告のみ。シグナルは送らない。コマンドライン引数は出力しない）
+    tracked_ids = set()
+    if iso_state == "ok" and entries:
+        tracked_ids = {(e["pid"], e["starttime"]) for e in entries}
+    for pid in all_pids():
+        if pid == os.getpid() or not read_cmdline_has(pid, BROKER_FLAG):
+            continue
+        try:
+            st = read_stat(pid)
+        except Unreadable:
+            st = None
+        if st is None or st["state"] in ("Z", "X") or (pid, st["starttime"]) in tracked_ids:
+            continue
+        u = None
+        try:
+            u = read_uid(pid)
+        except Unreadable:
+            pass
+        out.append(("untracked_broker", "%d\t%s\tuid=%s\tstarttime=%d\tsid=%d\texe=%s" % (
+            pid, clean_value(st["comm"]), u[0] if u else "?", st["starttime"], st["sid"], read_exe(pid) or "?")))
     for k, v in out:
         print("%s\t%s" % (k, v))
     return EXIT_OK
@@ -2225,6 +3149,27 @@ def stop_result_consistency(path, session_id, boot_id, entries):
             if not m or int(m.group(1)) not in pids:
                 return "mismatch", "stop-result %s lists a process not in tracked" % k, res
     return "ok", "", res
+
+
+def wait_pidfds(pending, results, term_wait):
+    """SIGTERM を送った pidfd の終了を待つ。終了しなかったものは not_exited とする（SIGKILL は送らない）。"""
+    deadline = time.monotonic() + term_wait
+    while pending:
+        rest = []
+        for i, fd in pending:
+            if pidfd_exited(fd, 0):
+                results[i] = "stopped"
+                close_fd(fd)
+            else:
+                rest.append((i, fd))
+        pending = rest
+        if not pending or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    for i, fd in pending:
+        results[i] = "not_exited"
+        close_fd(fd)
+    return []
 
 
 def cmd_stop_tracked(a):
@@ -2283,70 +3228,66 @@ def cmd_stop_tracked(a):
     if not a.check_only and not pidfd_supported():
         print("result\tpidfd_unavailable")
         return EXIT_PRECONDITION
-    order = {"other": 0, "untrackable": 0, "gnome-keyring-daemon": 1, "dbus-daemon": 2}
-    entries.sort(key=lambda e: order.get(e["role"], 0))
+    # 停止の順序（7.7）: 認証ブローカー → Unity CLI → その他 → キーリング → D-Bus
+    # 停止の順序は stop_all と同じ（Unity CLI → ブローカー → その他 → キーリング → D-Bus）。監視プロセスの消失後は
+    # 新しい子孫を引き取れないため走査し直しはできない。追跡外のブローカーは inspect が報告する
+    order = {"unity-cli": 0, "broker": 1, "other": 2, "untrackable": 2, "gnome-keyring-daemon": 3, "dbus-daemon": 4}
+    idx = sorted(range(len(entries)), key=lambda i: order.get(entries[i]["role"], 2))
     results = {}
-    pending = []
-    for e in entries:
-        st = proc_state_readonly(e, boot_id)
-        if st == "exited":
-            results[e["pid"]] = "exited"
-            continue
-        if st == "untrackable":
-            results[e["pid"]] = "untrackable_running"   # シグナルは送らない
-            continue
-        if st == "unidentified" or not e["terminable"]:
-            results[e["pid"]] = "unidentified"
-            continue
-        if a.check_only:
-            results[e["pid"]] = "running"
-            continue
-        fd, status, why = open_verified(e, a.boot_id_file)
-        if status == "gone":
-            results[e["pid"]] = "exited"
-            continue
-        if status != "ok":
-            results[e["pid"]] = "unidentified" if status == "unidentified" else "pidfd_error"
-            continue
-        try:
-            signal.pidfd_send_signal(fd, signal.SIGTERM)
-            pending.append((e, fd))
-        except ProcessLookupError:
-            results[e["pid"]] = "exited"
-            close_fd(fd)
-        except OSError:
-            results[e["pid"]] = "signal_failed"
-            close_fd(fd)
-    deadline = time.monotonic() + a.term_wait
-    while pending:
-        rest = []
-        for e, fd in pending:
-            if pidfd_exited(fd, 0):
-                results[e["pid"]] = "stopped"
+    for level in sorted(set(order.get(entries[i]["role"], 2) for i in idx)):
+        pending = []
+        for i in [j for j in idx if order.get(entries[j]["role"], 2) == level]:
+            e = entries[i]
+            st = proc_state_readonly(e, boot_id)
+            if st == "exited":
+                results[i] = "exited"
+                continue
+            if st == "untrackable":
+                results[i] = "untrackable_running"   # シグナルは送らない
+                continue
+            if st == "running" and e["stop"] == "supervisor_only":
+                # exe を読めないプロセスは、監視プロセスが保持していた pidfd でだけ停止できる。監視プロセスの消失後は
+                # 停止しない（exe による識別ができず、所有関係を記録時と同じ強さで確認できないため）
+                results[i] = "exe_unreadable_no_signal"
+                continue
+            if st == "unidentified" or not e["terminable"]:
+                results[i] = "unidentified"
+                continue
+            if a.check_only:
+                results[i] = "running"
+                continue
+            fd, status, why = open_verified(e, a.boot_id_file)
+            if status == "gone":
+                results[i] = "exited"
+                continue
+            if status != "ok":
+                results[i] = "unidentified" if status == "unidentified" else "pidfd_error"
+                continue
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+                pending.append((i, fd))
+            except ProcessLookupError:
+                results[i] = "exited"
                 close_fd(fd)
-            else:
-                rest.append((e, fd))
-        pending = rest
-        if not pending or time.monotonic() >= deadline:
-            break
-        time.sleep(0.1)
-    for e, fd in pending:
-        results[e["pid"]] = "not_exited"
-        close_fd(fd)
+            except OSError:
+                results[i] = "signal_failed"
+                close_fd(fd)
+        # 次の役割に進む前に、この役割の終了を待つ（ブローカー・CLI を先に終了させる）
+        wait_pidfds(pending, results, a.term_wait)
     # 追跡不能なプロセスは、他の停止に伴って終了するかを（停止を行った場合だけ）猶予の間待って再確認する
     if not a.check_only and any(v == "stopped" for v in results.values()):
         deadline = time.monotonic() + a.term_wait
         while time.monotonic() < deadline:
-            left = [e for e in entries if results[e["pid"]] == "untrackable_running"
-                    and proc_state_readonly(e, boot_id) == "untrackable"]
-            for e in entries:
-                if results[e["pid"]] == "untrackable_running" and e not in left:
-                    results[e["pid"]] = "exited"
+            left = [i for i in idx if results[i] == "untrackable_running"
+                    and proc_state_readonly(entries[i], boot_id) == "untrackable"]
+            for i in idx:
+                if results[i] == "untrackable_running" and i not in left:
+                    results[i] = "exited"
             if not left:
                 break
             time.sleep(0.1)
-    for e in entries:
-        print("proc\t%d\t%s\t%s" % (e["pid"], e["role"], results[e["pid"]]))
+    for i, e in enumerate(entries):
+        print("proc\t%d\t%s\t%s" % (e["pid"], e["role"], results[i]))
     complete = all(v in ("exited", "stopped") for v in results.values())
     print("result\t%s" % ("complete" if complete else "incomplete"))
     return EXIT_OK if complete else EXIT_FAILED
@@ -2384,6 +3325,13 @@ def parse_args(argv):
     s.add_argument("--log-dir", default="")
     s.add_argument("--term-wait", type=positive_float, default=TIMEOUT_TERM_WAIT)
     s.add_argument("--max-lifetime", type=positive_float, default=MAX_LIFETIME)
+    s.add_argument("--unity-cli", default="")
+    s.add_argument("--url-timeout", type=positive_float, default=TIMEOUT_URL)
+    s.add_argument("--login-timeout", type=positive_float, default=TIMEOUT_LOGIN)
+    s.add_argument("--activate-timeout", type=positive_float, default=TIMEOUT_ACTIVATE)
+    s.add_argument("--status-timeout", type=positive_float, default=TIMEOUT_STATUS)
+    s.add_argument("--tracked-limit", type=int, default=TRACKED_JOB_LIMIT)
+    s.add_argument("--tracked-hard-limit", type=int, default=TRACKED_HARD_LIMIT)
 
     s = sub.add_parser("baseline")
     common(s)

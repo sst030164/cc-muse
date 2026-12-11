@@ -85,6 +85,167 @@ case "$action" in
 esac
 EOF
     chmod +x "${R}/usr/bin/dpkg-query" "${R}/usr/bin/apt-get"
+    make_unity_stubs
+}
+
+# Unity CLI・unity-run のスタブ（実際の Unity アカウント・ライセンスには接続しない）。
+#   R/stub/mode.<コマンド>（auth-login・license-activate・license-status）の先頭行で動作を決める（呼び出しごとに 1 行消費）
+#   R/stub/approve があれば、auth login はユーザーのサインインが完了したものとして終了する
+TEST_URL_SECRET="TESTSECRETcodechallenge0123456789abcdefABCDEF"
+TEST_TOKEN_SECRET="TESTTOKENeyJhbGciOiJIUzI1NiJ9xyzxyzxyz0123456789"
+make_unity_stubs() {
+    mkdir -p "${R}/home/hatch/bin"
+    {
+        printf '#!/bin/bash\n'
+        printf 'URL="https://login.example.invalid/authorize?client_id=cc&code_challenge=%s&state=st4te"\n' "${TEST_URL_SECRET}"
+        printf 'TOKEN="%s"\n' "${TEST_TOKEN_SECRET}"
+        cat <<'STUB'
+R="$(cd "$(dirname "$0")/../../.." && pwd)"
+S="$R/stub"
+# 待機に sleep を使わない（待機のたびに子プロセスを作ると、監視プロセスの追跡記録が増え続けるため）
+exec {SNZ}<> <(:)
+snooze() { read -r -t "$1" -u "${SNZ}" _ || true; }
+spawn_broker() {
+    # broker-nondumpable があれば、dumpable でない（PR_SET_DUMPABLE=0）ブローカーを起動する（nd_broker.py）
+    if [[ -e "$S/broker-nondumpable" ]]; then
+        ( setsid python3 -I "$(dirname "$0")/nd_broker.py" --internal-auth-broker-serve "$S" </dev/null >/dev/null 2>&1 & )
+    else
+        ( setsid "$0" --internal-auth-broker-serve </dev/null >/dev/null 2>&1 & )
+    fi
+}
+if [[ "${1:-}" == --internal-auth-broker-serve ]]; then
+    echo "$$" >>"$S/broker-pids"
+    broker_term() {
+        echo "broker-term $$" >>"$S/cli-term"
+        # 終了の直前に代わりのブローカーを 1 回だけ起動する（ブローカーの再生成）
+        if [[ -e "$S/broker-respawn-once" ]]; then rm -f "$S/broker-respawn-once"; spawn_broker; echo "broker-respawn $$" >>"$S/cli-term"; fi
+        exit 0
+    }
+    if [[ -e "$S/broker-ignore-term" ]]; then trap '' TERM; else trap broker_term TERM; fi
+    [[ -e "$S/broker-pipe" ]] && echo "broker started"
+    while :; do snooze 0.2; [[ -e "$S/broker-pipe" ]] && echo "broker heartbeat $RANDOM"; done
+fi
+if [[ "${1:-}" == --helper ]]; then
+    echo "$$" >>"$S/helper-pids"
+    trap 'exit 0' TERM
+    while :; do snooze 0.2; done
+fi
+key="${1:-}-${2:-}"
+printf '%s\n' "$*" >>"$S/cli-calls"
+{ echo "call $*"; echo "HOME=${HOME:-}"; echo "DBUS=${DBUS_SESSION_BUS_ADDRESS:-}"; echo "XDG_DATA_HOME=${XDG_DATA_HOME:-}"; echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-}"; echo "ppid=$PPID"; } >>"$S/cli-env"
+echo "$key $$" >>"$S/cli-pids"
+mode=ok
+if [[ -s "$S/mode.$key" ]]; then mode="$(head -n 1 "$S/mode.$key")"; sed -i '1d' "$S/mode.$key"; fi
+on_term() {
+    echo "term $key $$" >>"$S/cli-term"
+    # CLI の終了処理の中でブローカーを起動する（CLI の停止後にブローカーが再生成される場合）
+    if [[ -e "$S/cli-spawn-broker-on-term" ]]; then spawn_broker; echo "cli-respawn $$" >>"$S/cli-term"; fi
+    exit 143
+}
+trap on_term TERM
+forever() { while :; do snooze 0.1; done; }
+wait_approve() { while [[ ! -e "$S/approve" ]]; do snooze 0.1; done; }
+case "$key" in
+auth-login)
+    case "$mode" in
+        ignore-term) trap '' TERM; echo "Open: $URL"; forever ;;
+        nourl-fail) echo "Error: network unreachable"; exit 2 ;;
+        nourl-hang) echo "Starting sign-in"; forever ;;
+        nourl-ignore-term) trap '' TERM; echo "Starting sign-in"; forever ;;
+        hang) echo "Visit $URL"; forever ;;
+        hang-broker) echo "Visit $URL"; spawn_broker; forever ;;
+        hang-broker-ignore-term) echo "Visit $URL"; spawn_broker; trap '' TERM; forever ;;   # 無視の設定をブローカーに引き継がない
+    esac
+    echo "Opening the browser for sign-in"
+    echo "If the browser does not open, visit: $URL"
+    echo "debug access_token=$TOKEN"
+    # ログイン中に子孫を起動する（二重 fork + setsid。監視プロセスが引き取って追跡する）
+    ( setsid "$0" --helper </dev/null >/dev/null 2>&1 & )
+    wait_approve
+    case "$mode" in
+        fail) echo "Error: authentication failed"; exit 3 ;;
+        ok-broker) spawn_broker ;;
+        ok-broker-pipe) touch "$S/broker-pipe"; ( setsid "$0" --internal-auth-broker-serve </dev/null 2>/dev/null & ) ;;
+    esac
+    echo "Logged in successfully as tester@example.invalid"
+    echo "Login succeeded"
+    exit 0 ;;
+license-activate)
+    case "$mode" in
+        ok-broker) spawn_broker; snooze 0.5 ;;   # 有効化の途中で認証ブローカーを起動する（Muse の実測と同じ）
+        fail) echo "Error: Maximum number of activations reached for this license"; exit 1 ;;
+        hang) echo "Activating license"; forever ;;
+    esac
+    echo "License activated successfully"
+    exit 0 ;;
+license-status)
+    case "$mode" in
+        mismatch) echo "No valid license found"; exit 0 ;;
+        notassigned) echo "License: Unity Personal"; echo "Status: Not Assigned"; exit 0 ;;
+        fail) echo "Error: could not reach licensing server"; exit 1 ;;
+        hang) forever ;;
+    esac
+    echo "License: Unity Personal"
+    echo "Status: Assigned"
+    exit 0 ;;
+*) echo "unexpected command"; exit 64 ;;
+esac
+STUB
+    } >"${R}/home/hatch/bin/unity-cli"
+    cat >"${R}/home/hatch/bin/unity-run" <<'STUB'
+#!/bin/bash
+R="$(cd "$(dirname "$0")/../../.." && pwd)"
+S="$R/stub"
+{ echo "args $*"; echo "DBUS=${DBUS_SESSION_BUS_ADDRESS:-}"; echo "KEYRING=${GNOME_KEYRING_CONTROL:-}"; } >>"$S/unity-calls"
+log=""; prev=""
+for a in "$@"; do [[ "$prev" == -logFile ]] && log="$a"; prev="$a"; done
+mode=valid; [[ -s "$S/unity-mode" ]] && mode="$(cat "$S/unity-mode")"
+case "$mode" in
+    valid) echo "Unity Editor batch mode; exiting" >"$log"; exit 0 ;;
+    invalid) echo "No valid Unity Editor license found" >"$log"; exit 198 ;;
+    undeterminable) echo "Crash in something" >"$log"; exit 1 ;;
+esac
+STUB
+    chmod +x "${R}/home/hatch/bin/unity-cli" "${R}/home/hatch/bin/unity-run"
+    # dumpable でない認証ブローカーのスタブ（Muse の実測: exe・cwd・root・environ が EACCES、stat・status・comm・
+    # cmdline は読める）。python3 -I nd_broker.py --internal-auth-broker-serve STUBDIR
+    #   既定: PR_SET_DUMPABLE=0 にしてから fork し、子（生まれた時点から dumpable でない。fork は dumpable を引き継ぐ）が
+    #         ブローカーとして動く。親は直ちに終了する（二重 fork。子は監視プロセスが subreaper として引き取る）
+    #   STUBDIR/broker-nd-late があれば fork せず、1 秒後に PR_SET_DUMPABLE=0 にする（記録の後に読めなくなる）
+    #   STUBDIR/broker-ignore-term があれば SIGTERM を無視する。broker-respawn-once があれば終了の直前に代わりを起動する
+    cat >"${R}/home/hatch/bin/nd_broker.py" <<'STUB'
+import ctypes, os, signal, subprocess, sys, time
+flag, S = sys.argv[1], sys.argv[2]
+late = os.path.exists(os.path.join(S, "broker-nd-late"))
+libc = ctypes.CDLL(None, use_errno=True)
+def nondumpable():
+    if libc.prctl(4, 0, 0, 0, 0) != 0:          # PR_SET_DUMPABLE
+        sys.exit(70)
+def note(name, text):
+    with open(os.path.join(S, name), "a") as fp:
+        fp.write(text + "\n")
+if not late:
+    nondumpable()
+    if os.fork() != 0:
+        os._exit(0)
+me = os.getpid()
+note("broker-pids", str(me)); note("nd-broker-pids", str(me))
+def on_term(_s, _f):
+    note("cli-term", "broker-term %d" % me)
+    if os.path.exists(os.path.join(S, "broker-respawn-once")):
+        os.unlink(os.path.join(S, "broker-respawn-once"))
+        subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), flag, S], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        note("cli-term", "broker-respawn %d" % me)
+    os._exit(0)
+signal.signal(signal.SIGTERM, signal.SIG_IGN if os.path.exists(os.path.join(S, "broker-ignore-term")) else on_term)
+if late:
+    time.sleep(1.0)
+    nondumpable()
+    note("nd-late-done", str(me))
+while True:
+    time.sleep(0.2)
+STUB
 }
 
 STATE_FILE_REL="home/hatch/workspace/state/cc-muse/license-restore/current.state"
@@ -164,6 +325,16 @@ tracked_pid() {
         END { if (want != "") print v["proc." want ".pid"] }' "${iso}/supervisor/tracked" 2>/dev/null
 }
 
+# 追跡記録に ROLE の記録として PID があるか（同じ役割の記録が複数ある場合も見る。ブローカーのスタブの
+# プロセス置換 <(:) のように、引数を引き継いだ短命な子も broker として記録され得るため）
+tracked_has() {
+    local iso; iso="$(state_val iso_dir)"
+    awk -F'\t' -v role="$1" -v pid="$2" '
+        { v[$1] = $2 }
+        END { for (k in v) if (k ~ /^proc\.[0-9]+\.role$/ && v[k] == role) { split(k, a, "."); if (v["proc." a[2] ".pid"] == pid) found = 1 }
+              exit !found }' "${iso}/supervisor/tracked" 2>/dev/null
+}
+
 # 生存している dbus-daemon・gnome-keyring-daemon（このケースのもの）
 case_daemons() {
     local p cmd
@@ -217,11 +388,12 @@ prepare_ok() {
 # ============================================================================
 t_help_and_args() {
     begin help_and_args || return 0
-    run --help; expect_rc 0; expect_out 'prepare'; expect_out 'cleanup'
+    run --help; expect_rc 0; expect_out 'prepare'; expect_out 'cleanup'; expect_out 'login --user-ready'
     local s
-    for s in login login-wait activate verify run; do
-        run "${s}"; expect_rc 2; expect_out '未実装'
+    for s in login-wait activate verify; do
+        run "${s}" extra; expect_rc 2
     done
+    run login --bogus; expect_rc 2
     run bogus; expect_rc 2
     run prepare extra; expect_rc 2
     run; expect_rc 2
@@ -863,7 +1035,12 @@ t_static() {
     grep -n 'owned_group' "${SCRIPT}" "${LIB}" && ng "uses probe stopper" || ok "probe stopper (owned_group.py) not used"
     grep -nE 'flock|fcntl\.(lockf|flock)' "${LIB}" && ng "lock probing in supervisor" || ok "no lock probing in supervisor"
     grep -n 'configure -a' "${SCRIPT}" | grep -v '自動では\|自動で実行しません' && ng "dpkg --configure invoked" || ok "dpkg --configure not invoked"
-    grep -nE 'UNITY_CLI_BIN\}?"? |unity-cli"? (auth|license)|auth login|license activate' "${SCRIPT}" "${LIB}" | grep -v ':[0-9]*: *#' && ng "unity cli invoked" || ok "Unity CLI not invoked"
+    # Unity CLI はスクリプトから直接起動しない（監視プロセスの直接の子としてだけ起動する）
+    #   （監視プロセスへの引数 --unity-cli と、存在確認の -x は除く）
+    grep -nE '"\$\{UNITY_CLI(_BIN)?\}"? ' "${SCRIPT}" | grep -v ':[0-9]*: *#' \
+        | grep -vE -- '(--unity-cli|-x) "\$\{UNITY_CLI\}"' && ng "unity cli invoked by script" || ok "Unity CLI not invoked by the script"
+    grep -nE 'logout|license return|"return"' "${SCRIPT}" "${LIB}" | grep -v ':[0-9]*: *#' | grep -v 'auth logout・license return を実行しない' && ng "logout/return used" || ok "no auth logout / license return"
+    grep -qE 'subprocess\.Popen\(\[cli\]' "${LIB}" && ok "Unity CLI started by supervisor" || ng "Unity CLI start not found in supervisor"
     end_case
 }
 
@@ -1346,6 +1523,1399 @@ EOF
     end_case
 }
 
+# ============================================================================
+# STEP 9-3b-3: login・login-wait・activate・cleanup・verify・run（Unity CLI のスタブ）
+# ============================================================================
+iso_now() { state_val iso_dir; }
+sup_log_file() { printf '%s/supervisor.log' "$(state_val log_dir)"; }
+cli_pid_of() { awk -v k="$1" '$1 == k { p = $2 } END { print p }' "${R}/stub/cli-pids" 2>/dev/null; }
+cli_calls() { grep -c -- "$1" "${R}/stub/cli-calls" 2>/dev/null || true; }
+result_val() { awk -F'\t' -v k="$2" '$1 == k { print $2; exit }' "$(iso_now)/supervisor/$1" 2>/dev/null; }
+wait_cli() { local i; for (( i = 0; i < ${2:-100}; i++ )); do [[ -n "$(cli_pid_of "$1")" ]] && return 0; sleep 0.1; done; return 1; }
+fast_env() {
+    EXTRA_ENV+=(CC_MUSE_RESTORE_TEST_FAST_POLL=1 CC_MUSE_RESTORE_TEST_JOB_RESPONSE=10 "$@")
+}
+# サインイン済み（logged_in）まで進める
+login_ok() {
+    touch "${R}/stub/approve"
+    run login --user-ready
+    [[ "${RC}" == 0 ]] || { ng "login failed (${RC})"; sed 's/^/      | /' "${OUT}" | tail -20; return 1; }
+    return 0
+}
+# activated まで進める
+activate_ok() {
+    run activate
+    [[ "${RC}" == 0 ]] || { ng "activate failed (${RC})"; sed 's/^/      | /' "${OUT}" | tail -20; return 1; }
+    return 0
+}
+# URL・トークン（テスト用の値）がファイル・プロセスの引数・環境変数に現れないこと（端末への出力だけは除く）
+check_no_secret() {
+    local where="$1" hit=0 p pat="${CASE_DIR}/secret.pat"
+    printf '%s\n%s\n' "${TEST_URL_SECRET}" "${TEST_TOKEN_SECRET}" >"${pat}"
+    if grep -rlF -f "${pat}" "${R}" 2>/dev/null | grep -v "/stub/\|/home/hatch/bin/unity-cli$"; then hit=1; fi
+    for p in /proc/[0-9]*; do
+        [[ "${p#/proc/}" == "${BASHPID}" ]] && continue
+        { tr '\0' '\n' <"${p}/cmdline"; } 2>/dev/null | grep -qF -f "${pat}" && { hit=1; echo "    hit cmdline ${p}"; }
+        { tr '\0' '\n' <"${p}/environ"; } 2>/dev/null | grep -qF -f "${pat}" && { hit=1; echo "    hit environ ${p}"; }
+    done
+    (( hit == 0 )) && ok "no URL/token in files, args, environ (${where})" || ng "URL/token leaked (${where})"
+}
+
+t_login_preconditions() {
+    begin login_preconditions || return 0
+    run login --user-ready; expect_rc 80; expect_out 'prepare を実行してください'
+    run login-wait; expect_rc 80
+    run activate; expect_rc 80
+    run verify; expect_rc 80
+    prepare_ok || { end_case; return; }
+    run login; expect_rc 84; expect_out '--user-ready が必要'
+    expect_phase prepared
+    [[ ! -e "${R}/stub/cli-calls" ]] && ok "Unity CLI not started without --user-ready" || ng "CLI started"
+    run login-wait; expect_rc 80; expect_out '完了待ちではありません'
+    run activate; expect_rc 80; expect_out 'サインインの完了が必要'
+    run verify; expect_rc 80
+    [[ "$(state_val login_attempts)" == 0 ]] && ok "attempts unchanged" || ng "attempts changed"
+    # 監視プロセスが Unity CLI の実行に対応していない（以前の版で prepare したセッション）
+    local self; self="$(iso_now)/supervisor/self"
+    kill -STOP "$(state_val supervisor_pid)"
+    edit_kv "${self}" jobs ""
+    run login --user-ready; expect_rc 80; expect_out 'Unity CLI の実行に対応していません'
+    kill -CONT "$(state_val supervisor_pid)"
+    run cleanup; expect_rc 0; expect_phase aborted
+    end_case
+}
+
+t_login_detach_wait() {
+    begin login_detach_wait || return 0
+    fast_env
+    mkdir -p "${CASE_DIR}/home"
+    EXTRA_ENV+=(HOME="${CASE_DIR}/home" DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/existing-bus XDG_DATA_HOME=/nonexistent/xdg)
+    prepare_ok || { end_case; return; }
+    local sup iso; sup="$(state_val supervisor_pid)"; iso="$(iso_now)"
+    run login --user-ready --detach; expect_rc 0
+    expect_out "https://login.example.invalid/authorize"
+    expect_phase login_started
+    [[ "$(state_val login_attempts)" == 1 ]] && ok "attempt 1 recorded" || ng "attempts=$(state_val login_attempts)"
+    [[ ! -e "${iso}/login/url" ]] && ok "URL file removed after display" || ng "URL file remains"
+    local cli; cli="$(cli_pid_of auth-login)"
+    expect_alive "${cli}" "Unity CLI keeps running after --detach"
+    expect_alive "${sup}" "supervisor keeps running after --detach"
+    [[ "$(awk '{print $4}' "/proc/${cli}/stat")" == "${sup}" ]] && ok "CLI is a direct child of the supervisor" || ng "CLI parent $(awk '{print $4}' "/proc/${cli}/stat")"
+    grep -q "^DBUS=unix:path=${iso}/runtime/bus$" "${R}/stub/cli-env" && ok "CLI uses the private bus" || ng "CLI bus: $(grep ^DBUS "${R}/stub/cli-env")"
+    grep -q "^HOME=${CASE_DIR}/home$" "${R}/stub/cli-env" && ok "CLI HOME unchanged" || ng "CLI HOME changed"
+    grep -q '^XDG_DATA_HOME=$' "${R}/stub/cli-env" && grep -q '^XDG_RUNTIME_DIR=$' "${R}/stub/cli-env" && ok "CLI gets no XDG_* of the session" || ng "XDG passed to CLI"
+    [[ "$(tracked_pid unity-cli)" == "${cli}" ]] && ok "tracked unity-cli pid matches" || ng "tracked unity-cli pid $(tracked_pid unity-cli) != ${cli}"
+    # CLI の実行中も、子孫の追跡（二重 fork + setsid した子孫）と結果ファイルの heartbeat が続く
+    local hp; wait_file "${R}/stub/helper-pids" 50; hp="$(head -n 1 "${R}/stub/helper-pids")"
+    sleep 0.6
+    grep -qE "^proc\.[0-9]+\.pid	${hp}$" "${iso}/supervisor/tracked" && ok "descendant (double fork + setsid) tracked during CLI run" || ng "helper ${hp} not tracked"
+    [[ "$(awk '{print $4}' "/proc/${hp}/stat")" == "${sup}" ]] && ok "orphaned descendant re-parented to supervisor" || ng "helper parent $(awk '{print $4}' "/proc/${hp}/stat")"
+    local h1 h2; h1="$(result_val login-result heartbeat_at)"; sleep 6; h2="$(result_val login-result heartbeat_at)"
+    (( h2 > h1 )) && ok "login-result heartbeat updated during CLI run" || ng "login-result heartbeat not updated (${h1} ${h2})"
+    [[ "$(result_val login-result state)" == running && "$(result_val login-result url_issued)" == yes ]] && ok "result running, url issued" || ng "result state $(result_val login-result state)"
+    [[ "$(stat -c '%a' "${iso}/supervisor/login-result")" == 600 ]] && ok "result file mode 600" || ng "result mode"
+    check_no_secret "after login --detach"
+    # 別のセッション（setsid）から login-wait。ユーザーのサインインが完了したことを模擬する
+    ( sleep 1; touch "${R}/stub/approve" ) &
+    CASE_PIDS+=("$!")
+    RUN_N=$((RUN_N + 1)); OUT="${CASE_DIR}/out.${RUN_N}.login-wait-setsid"
+    setsid -w env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" bash "${SCRIPT}" login-wait >"${OUT}" 2>&1; RC=$?
+    expect_rc 0; expect_phase logged_in; expect_out 'サインインに成功しました'
+    expect_out 'Unity CLI: Login succeeded'
+    grep -q 'tester@example' "${OUT}" && ng "e-mail address logged" || ok "e-mail line not logged"
+    [[ ! -e "${iso}/login/messages" ]] && ok "messages removed after judgement" || ng "messages remain"
+    expect_dead "${cli}" "CLI exited"
+    # 確定後の再実行は同じ判定（冪等）
+    run login-wait; expect_rc 0; expect_out 'サインインは完了しています'
+    run login --user-ready; expect_rc 0; expect_out 'サインイン済み'
+    [[ "$(cli_calls 'auth login')" == 1 ]] && ok "auth login called once" || ng "auth login calls $(cli_calls 'auth login')"
+    check_no_secret "after login-wait"
+    run status; expect_rc 0; expect_out 'サインイン試行 : 1/3'; expect_out 'Unity CLI（login）: exited 1 0'
+    run cleanup; expect_rc 0; expect_phase aborted
+    expect_dead "${hp}" "descendant stopped by cleanup"
+    expect_dead "${sup}" supervisor; expect_no_iso; expect_no_daemons
+    check_no_secret "after cleanup"
+    end_case
+}
+
+t_login_nodetach() {
+    begin login_nodetach || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    touch "${R}/stub/approve"
+    run login --user-ready; expect_rc 0; expect_phase logged_in
+    expect_out 'https://login.example.invalid/'; expect_out 'サインインに成功しました'
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso
+    end_case
+}
+
+t_login_fail() {
+    begin login_fail || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    echo fail >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach; expect_rc 0
+    touch "${R}/stub/approve"
+    run login-wait; expect_rc 84; expect_phase prepared; expect_out '終了コード 3'
+    expect_out 'Unity CLI: Error: authentication failed'
+    local st1; st1="$(cat "$(state_file)")"
+    run login-wait; expect_rc 84; expect_out '失敗と判定済み'
+    [[ "$(cat "$(state_file)")" == "${st1}" ]] && ok "re-run of login-wait does not change state" || ng "state changed"
+    [[ "$(cli_calls 'auth login')" == 1 ]] && ok "no automatic retry" || ng "auth login calls $(cli_calls 'auth login')"
+    run cleanup; expect_rc 0; expect_phase aborted
+    end_case
+}
+
+t_login_no_url() {
+    begin login_no_url || return 0
+    fast_env CC_MUSE_RESTORE_TEST_URL_TIMEOUT=2
+    prepare_ok || { end_case; return; }
+    printf '%s\n' nourl-fail nourl-hang >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach; expect_rc 84; expect_phase prepared; expect_out 'URL を出力せずに終了'
+    expect_out 'Unity CLI: Error: network unreachable'
+    run login --user-ready --detach; expect_rc 84; expect_phase prepared; expect_out '2 秒以内に URL を出力しませんでした'
+    local cli; cli="$(cli_pid_of auth-login)"
+    expect_dead "${cli}" "CLI stopped after URL timeout"
+    grep -q "term auth-login ${cli}" "${R}/stub/cli-term" && ok "SIGTERM sent to CLI on URL timeout" || ng "no SIGTERM on URL timeout"
+    [[ "$(state_val login_attempts)" == 2 ]] && ok "attempts=2" || ng "attempts=$(state_val login_attempts)"
+    grep -q 'reason	url_timeout' "$(iso_now)/supervisor/login-result" && ok "result reason url_timeout" || ng "result reason $(result_val login-result reason)"
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso
+    end_case
+}
+
+t_login_timeout_limit() {
+    begin login_timeout_limit || return 0
+    fast_env CC_MUSE_RESTORE_TEST_LOGIN_TIMEOUT=3 CC_MUSE_RESTORE_TEST_LOGIN_GRACE=5
+    prepare_ok || { end_case; return; }
+    echo hang >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach; expect_rc 0
+    local cli; cli="$(cli_pid_of auth-login)"
+    run login-wait; expect_rc 84; expect_phase prepared; expect_out 'timed_out'
+    grep -q "term auth-login ${cli}" "${R}/stub/cli-term" && ok "supervisor sent SIGTERM at the deadline" || ng "no SIGTERM at deadline"
+    expect_dead "${cli}" "CLI stopped at deadline"
+    [[ "$(result_val login-result reason)" == login_timeout ]] && ok "reason login_timeout" || ng "reason $(result_val login-result reason)"
+    # 試行回数の上限（3 回）
+    edit_kv "$(state_file)" login_attempts 3
+    run login --user-ready; expect_rc 84; expect_out '上限（3 回）'
+    [[ "$(cli_calls 'auth login')" == 1 ]] && ok "CLI not started beyond the limit" || ng "auth login calls $(cli_calls 'auth login')"
+    run cleanup; expect_rc 0; expect_phase aborted
+    end_case
+}
+
+t_login_term_ignored() {
+    begin login_term_ignored || return 0
+    fast_env CC_MUSE_RESTORE_TEST_LOGIN_TIMEOUT=2 CC_MUSE_RESTORE_TEST_LOGIN_GRACE=8
+    prepare_ok || { end_case; return; }
+    echo ignore-term >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach; expect_rc 0
+    local cli2; cli2="$(cli_pid_of auth-login)"
+    # SIGTERM を送っただけ（CLI が終了していない）では prepared に戻さない: 結果不明（89）、login_started のまま
+    run login-wait; expect_rc 89; expect_phase login_started; expect_out 'SIGTERM の後も終了していません'
+    expect_out '結果不明として扱います'
+    [[ "$(state_val reason)" == login_timed_out_cli_not_exited ]] && ok "reason recorded" || ng "reason $(state_val reason)"
+    expect_alive "${cli2}" "CLI ignoring SIGTERM is not killed (no SIGKILL)"
+    # 結果不明の間は追加の login を受け付けない（CLI も起動しない）
+    local calls; calls="$(cli_calls "auth login")"
+    run login --user-ready --detach; expect_rc 80; expect_out '追加の login は受け付けません'
+    [[ "$(cli_calls "auth login")" == "${calls}" ]] && ok "no additional CLI started" || ng "additional CLI started"
+    run login-wait; expect_rc 89; expect_phase login_started
+    # （テストの外部操作で）CLI が終了すると、監視プロセスが終了を記録し、login-wait の再実行で試行の完了を確認できる
+    kill -KILL "${cli2}"
+    local i; for (( i = 0; i < 80; i++ )); do [[ "$(result_val login-result cli_exited)" == yes ]] && break; sleep 0.1; done
+    [[ "$(result_val login-result cli_exited)" == yes ]] && ok "supervisor recorded CLI exit later" || ng "cli_exited not updated"
+    run login-wait; expect_rc 84; expect_phase prepared
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    end_case
+}
+
+# 結果不明（SIGTERM で終了しない CLI）のまま cleanup: CLI を止められなければ 88、SIGKILL は送らない
+t_login_unknown_cleanup() {
+    begin login_unknown_cleanup || return 0
+    fast_env CC_MUSE_RESTORE_TEST_LOGIN_TIMEOUT=2 CC_MUSE_RESTORE_TEST_LOGIN_GRACE=8
+    prepare_ok || { end_case; return; }
+    echo ignore-term >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach; expect_rc 0
+    local cli2; cli2="$(cli_pid_of auth-login)"
+    run login-wait; expect_rc 89; expect_phase login_started
+    run cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso
+    expect_alive "${cli2}" "CLI still alive after cleanup (no SIGKILL)"
+    run login --user-ready --detach; expect_rc 80
+    kill -KILL "${cli2}"; sleep 0.3
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    end_case
+}
+
+t_login_wait_interrupt() {
+    begin login_wait_interrupt || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    run login --user-ready --detach; expect_rc 0
+    local cli sup; cli="$(cli_pid_of auth-login)"; sup="$(state_val supervisor_pid)"
+    python3 -I -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+        env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" bash "${SCRIPT}" login-wait >"${CASE_DIR}/out.bg" 2>&1 &
+    local job=$!
+    sleep 1.5
+    kill -INT "${job}"; wait "${job}"; RC=$?; OUT="${CASE_DIR}/out.bg"
+    expect_rc 130; expect_phase login_started
+    expect_alive "${cli}" "CLI keeps running after login-wait interrupt"
+    expect_alive "${sup}" "supervisor keeps running after login-wait interrupt"
+    [[ ! -e "${R}/stub/cli-term" ]] && ok "no signal sent to CLI" || ng "CLI signalled"
+    touch "${R}/stub/approve"
+    run login-wait; expect_rc 0; expect_phase logged_in
+    run cleanup; expect_rc 0
+    end_case
+}
+
+t_login_interrupt_before_url() {
+    begin login_interrupt_before_url || return 0
+    fast_env CC_MUSE_RESTORE_TEST_URL_TIMEOUT=60
+    prepare_ok || { end_case; return; }
+    echo nourl-hang >"${R}/stub/mode.auth-login"
+    python3 -I -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+        env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" bash "${SCRIPT}" login --user-ready >"${CASE_DIR}/out.bg2" 2>&1 &
+    local job2=$!
+    wait_cli auth-login 100 || ng "CLI not started"
+    local cli2; cli2="$(cli_pid_of auth-login)"
+    kill -INT "${job2}"; wait "${job2}"; RC=$?; OUT="${CASE_DIR}/out.bg2"
+    expect_rc 130; expect_phase prepared
+    [[ "$(state_val reason)" == login_interrupted ]] && ok "reason login_interrupted" || ng "reason $(state_val reason)"
+    expect_dead "${cli2}" "CLI stopped on interrupt before URL"
+    grep -q "term auth-login ${cli2}" "${R}/stub/cli-term" && ok "CLI received SIGTERM via supervisor" || ng "no SIGTERM"
+    expect_alive "$(state_val supervisor_pid)" "supervisor alive"
+    run cleanup; expect_rc 0; expect_phase aborted
+    end_case
+}
+
+t_login_result_files() {
+    begin login_result_files || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    run login --user-ready --detach; expect_rc 0
+    local sup iso f; sup="$(state_val supervisor_pid)"; iso="$(iso_now)"; f="${iso}/supervisor/login-result"
+    cp -p "${f}" "${CASE_DIR}/result.orig"
+    kill -STOP "${sup}"    # 監視プロセスが結果ファイルを書き直さないようにする（生存はしている）
+    rm -f "${f}"
+    run login-wait; expect_rc 89; expect_phase login_started; expect_out '結果ファイルがありません'
+    printf 'garbage\n' >"${f}"; chmod 600 "${f}"
+    run login-wait; expect_rc 89; expect_out '形式が不正'
+    cp -p "${CASE_DIR}/result.orig" "${f}"; chmod 644 "${f}"
+    run login-wait; expect_rc 89; expect_out '所有者・権限'
+    cp -p "${CASE_DIR}/result.orig" "${f}"; edit_kv "${f}" session_id 0123456789abcdef0123
+    run login-wait; expect_rc 89; expect_out 'セッション ID・boot_id が一致しません'
+    cp -p "${CASE_DIR}/result.orig" "${f}"; edit_kv "${f}" boot_id 00000000-0000-0000-0000-000000000000
+    run login-wait; expect_rc 89; expect_out 'セッション ID・boot_id が一致しません'
+    # 以前の試行の結果（成功）を誤用しない
+    cp -p "${CASE_DIR}/result.orig" "${f}"; edit_kv "${f}" attempt 0; edit_kv "${f}" state exited; edit_kv "${f}" exit_code 0
+    run login-wait; expect_rc 89; expect_out '以前の試行の結果は使いません'; expect_phase login_started
+    cp -p "${CASE_DIR}/result.orig" "${f}"; edit_kv "${f}" request_id 0000000000000000; edit_kv "${f}" state exited; edit_kv "${f}" exit_code 0
+    run login-wait; expect_rc 89; expect_phase login_started
+    cp -p "${CASE_DIR}/result.orig" "${f}"; edit_kv "${f}" supervisor_pid 1
+    run login-wait; expect_rc 89; expect_out '監視プロセスが記録と一致しません'
+    cp -p "${CASE_DIR}/result.orig" "${f}"
+    kill -CONT "${sup}"
+    touch "${R}/stub/approve"
+    run login-wait; expect_rc 0; expect_phase logged_in
+    run cleanup; expect_rc 0
+    end_case
+}
+
+t_login_heartbeat_stale() {
+    begin login_heartbeat_stale || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    run login --user-ready --detach; expect_rc 0
+    local sup2 iso2; sup2="$(state_val supervisor_pid)"; iso2="$(iso_now)"
+    kill -STOP "${sup2}"
+    edit_kv "${iso2}/supervisor/heartbeat" heartbeat_at $(( $(date +%s) - 100 ))
+    edit_kv "${iso2}/supervisor/login-result" heartbeat_at $(( $(date +%s) - 100 ))
+    run login-wait; expect_rc 89; expect_phase login_started; expect_out 'heartbeat'
+    kill -CONT "${sup2}"
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_daemons
+    end_case
+}
+
+t_login_supervisor_killed() {
+    begin login_supervisor_killed || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    run login --user-ready --detach; expect_rc 0
+    local sup cli; sup="$(state_val supervisor_pid)"; cli="$(cli_pid_of auth-login)"
+    kill -KILL "${sup}"; sleep 0.5
+    run login-wait; expect_rc 89; expect_phase cleanup_pending; expect_out '消失'
+    expect_alive "${cli}" "CLI left running (not signalled by login-wait)"
+    run status; expect_rc 0; expect_out '後片付けの要否 : yes'
+    run cleanup; expect_rc 0; expect_phase aborted
+    expect_out '追跡記録に基づいて'
+    expect_dead "${cli}" "CLI stopped by cleanup from the tracked record"
+    expect_no_iso; expect_no_daemons
+    end_case
+}
+
+t_cleanup_during_cli() {
+    begin cleanup_during_cli || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    echo ok-broker >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach; expect_rc 0
+    local sup cli iso; sup="$(state_val supervisor_pid)"; cli="$(cli_pid_of auth-login)"; iso="$(iso_now)"
+    touch "${R}/stub/approve"
+    wait_file "${R}/stub/broker-pids" 50 || ng "broker not started"
+    local br; br="$(head -n 1 "${R}/stub/broker-pids")"
+    sleep 0.6
+    tracked_has broker "${br}" && ok "broker (double fork + setsid) tracked as broker" || ng "broker not tracked ($(tracked_pid broker) vs ${br})"
+    [[ "$(awk '{print $6}' "/proc/${br}/stat")" == "${br}" ]] && ok "broker has its own session (setsid)" || ng "broker sid"
+    [[ "$(awk '{print $4}' "/proc/${br}/stat")" == "${sup}" ]] && ok "broker re-parented to supervisor" || ng "broker parent"
+    run login-wait; expect_rc 0; expect_phase logged_in
+    expect_alive "${br}" "broker kept after login (stopped only by cleanup)"
+    # CLI の実行中（activate がハング）に cleanup
+    echo hang >"${R}/stub/mode.license-activate"
+    EXTRA_ENV+=(CC_MUSE_RESTORE_TEST_ACTIVATE_TIMEOUT=60)
+    env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" setsid bash "${SCRIPT}" activate >"${CASE_DIR}/out.act" 2>&1 &
+    local act=$!; CASE_PIDS+=("${act}")
+    wait_cli license-activate 100 || ng "activate CLI not started"
+    local acli; acli="$(cli_pid_of license-activate)"
+    # activate の実行中はロックを保持しているため、cleanup はロック待ちにせず 80 で拒否される
+    run cleanup; expect_rc 80
+    kill -TERM "${act}" 2>/dev/null; wait "${act}" 2>/dev/null
+    expect_dead "${acli}" "activate CLI stopped when activate was interrupted"
+    run cleanup; expect_rc 0; expect_phase aborted
+    expect_dead "${br}" broker; expect_dead "${sup}" supervisor; expect_no_iso; expect_no_daemons
+    grep -q "broker-term ${br}" "${R}/stub/cli-term" && ok "broker received SIGTERM" || ng "broker not signalled"
+    local slog; slog="$(sup_log_file)"
+    awk '/stop: start/{ on = 1 } on && /SIGTERM -> /{ for (i = 1; i <= NF; i++) if ($i ~ /^role=/) print $i }' "${slog}" | tr '\n' ' ' >"${CASE_DIR}/stop-order"
+    grep -qE '^role=broker .*role=dbus-daemon' "${CASE_DIR}/stop-order" && ok "stop order: broker first, D-Bus last ($(cat "${CASE_DIR}/stop-order"))" || ng "stop order $(cat "${CASE_DIR}/stop-order")"
+    grep -q 'SIGKILL\b.*sent\|kill -9' "${slog}" && ng "SIGKILL in log" || ok "no SIGKILL"
+    end_case
+}
+
+t_cleanup_during_login_cli() {
+    begin cleanup_during_login_cli || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    run login --user-ready --detach; expect_rc 0
+    local sup2 cli2; sup2="$(state_val supervisor_pid)"; cli2="$(cli_pid_of auth-login)"
+    run cleanup; expect_rc 0; expect_phase aborted
+    expect_dead "${cli2}" "running auth login stopped by cleanup"
+    grep -q "term auth-login ${cli2}" "${R}/stub/cli-term" && ok "CLI received SIGTERM" || ng "CLI not signalled"
+    expect_dead "${sup2}" supervisor; expect_no_iso; expect_no_daemons
+    end_case
+}
+
+t_cleanup_broker_term_ignored() {
+    begin cleanup_broker_term_ignored || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    echo ok-broker >"${R}/stub/mode.auth-login"
+    touch "${R}/stub/broker-ignore-term"
+    login_ok || { end_case; return; }
+    wait_file "${R}/stub/broker-pids" 50
+    local br3; br3="$(head -n 1 "${R}/stub/broker-pids")"
+    sleep 0.5
+    run cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso
+    expect_alive "${br3}" "broker ignoring SIGTERM is not killed"
+    kill -KILL "${br3}"; sleep 0.3
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso
+    end_case
+}
+
+# 出力パイプを保持したまま出力を続けるブローカーがいても、監視プロセスは止まらない（読み捨てる）
+t_broker_holds_pipe() {
+    begin broker_holds_pipe || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    echo ok-broker-pipe >"${R}/stub/mode.auth-login"
+    login_ok || { end_case; return; }
+    wait_file "${R}/stub/broker-pids" 50
+    local br sup hb1 hb2; br="$(head -n 1 "${R}/stub/broker-pids")"; sup="$(state_val supervisor_pid)"
+    hb1="$(awk -F'\t' '$1=="heartbeat_at"{print $2}' "$(iso_now)/supervisor/heartbeat")"
+    sleep 6
+    hb2="$(awk -F'\t' '$1=="heartbeat_at"{print $2}' "$(iso_now)/supervisor/heartbeat")"
+    expect_alive "${br}" "broker writing to the pipe keeps running"
+    (( hb2 > hb1 )) && ok "supervisor heartbeat continues while draining" || ng "heartbeat stalled"
+    activate_ok || { end_case; return; }
+    run cleanup; expect_rc 0; expect_phase cleaned; expect_dead "${br}" broker
+    end_case
+}
+
+t_activate_normal() {
+    begin activate_normal || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    login_ok || { end_case; return; }
+    run activate; expect_rc 0; expect_phase activated
+    expect_out 'Unity Personal=yes、Assigned=yes'
+    grep -q '^license activate --personal --accept-eula$' "${R}/stub/cli-calls" && ok "activate arguments" || ng "activate args"
+    grep -q '^license status$' "${R}/stub/cli-calls" && ok "status called" || ng "status not called"
+    local ppid; ppid="$(grep '^ppid=' "${R}/stub/cli-env" | sort -u)"
+    [[ "$(wc -l <<<"${ppid}")" == 1 && "${ppid}" == "ppid=$(state_val supervisor_pid)" ]] && ok "all CLI runs are direct children of the supervisor" || ng "CLI parents: ${ppid}"
+    run activate; expect_rc 0; expect_out '有効化済み'
+    [[ "$(cli_calls 'license activate')" == 1 ]] && ok "activate not repeated when activated" || ng "activate calls $(cli_calls 'license activate')"
+    run cleanup; expect_rc 0; expect_phase cleaned; expect_no_iso; expect_no_daemons
+    run cleanup; expect_rc 0; expect_out '完了しています'
+    grep -qE 'logout|return' "${R}/stub/cli-calls" && ng "logout/return called" || ok "no auth logout / license return"
+    end_case
+}
+
+t_activate_failures() {
+    begin activate_failures || return 0
+    fast_env CC_MUSE_RESTORE_TEST_ACTIVATE_TIMEOUT=2 CC_MUSE_RESTORE_TEST_STATUS_TIMEOUT=2
+    prepare_ok || { end_case; return; }
+    login_ok || { end_case; return; }
+    printf '%s\n' fail hang ok ok >"${R}/stub/mode.license-activate"
+    # 失敗（有効化上限の可能性）: 85、自動では再試行しない
+    run activate; expect_rc 85; expect_phase logged_in; expect_out '上限'; expect_out 'Unity CLI: Error: Maximum number of activations'
+    [[ "$(state_val activate_state)" == failed ]] && ok "activate_state failed" || ng "activate_state $(state_val activate_state)"
+    [[ "$(cli_calls 'license activate')" == 1 && "$(cli_calls 'license status')" == 0 ]] && ok "no automatic retry" || ng "calls"
+    # タイムアウト: 成否不明（unknown）、SIGTERM
+    run activate; expect_rc 85; expect_phase logged_in; expect_out '成否不明'
+    [[ "$(state_val activate_state)" == unknown ]] && ok "activate_state unknown" || ng "activate_state $(state_val activate_state)"
+    local acli; acli="$(cli_pid_of license-activate)"
+    grep -q "term license-activate ${acli}" "${R}/stub/cli-term" && ok "activate timeout -> SIGTERM" || ng "no SIGTERM"
+    # 成否不明の後: status を先に確認し、判定できなければ activate を再実行しない
+    printf '%s\n' fail ok >"${R}/stub/mode.license-status"
+    run activate; expect_rc 86; expect_out '先に license status を確認'
+    [[ "$(cli_calls 'license activate')" == 2 ]] && ok "activate not re-run while outcome unknown" || ng "activate calls $(cli_calls 'license activate')"
+    run activate; expect_rc 0; expect_phase activated; expect_out 'license activate は再実行しません'
+    [[ "$(cli_calls 'license activate')" == 2 ]] && ok "activate not re-run (status confirmed)" || ng "activate calls"
+    run cleanup; expect_rc 0; expect_phase cleaned
+    end_case
+}
+
+t_activate_status_mismatch() {
+    begin activate_status_mismatch || return 0
+    fast_env CC_MUSE_RESTORE_TEST_STATUS_TIMEOUT=2
+    prepare_ok || { end_case; return; }
+    login_ok || { end_case; return; }
+    printf '%s\n' notassigned mismatch hang >"${R}/stub/mode.license-status"
+    run activate; expect_rc 86; expect_phase logged_in; expect_out 'Assigned=no'
+    [[ "$(state_val activate_state)" == unknown ]] && ok "activate_state unknown after status mismatch" || ng "activate_state"
+    run activate; expect_rc 86; expect_out 'Personal=no'
+    run activate; expect_rc 86; expect_out '判定できません'
+    local scli; scli="$(cli_pid_of license-status)"
+    grep -q "term license-status ${scli}" "${R}/stub/cli-term" && ok "status timeout -> SIGTERM" || ng "no SIGTERM on status timeout"
+    [[ "$(cli_calls 'license activate')" == 1 ]] && ok "activate run once" || ng "activate calls $(cli_calls 'license activate')"
+    run cleanup; expect_rc 0; expect_phase aborted
+    end_case
+}
+
+t_activate_interrupt() {
+    begin activate_interrupt || return 0
+    fast_env CC_MUSE_RESTORE_TEST_ACTIVATE_TIMEOUT=60
+    prepare_ok || { end_case; return; }
+    login_ok || { end_case; return; }
+    echo hang >"${R}/stub/mode.license-activate"
+    python3 -I -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+        env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" bash "${SCRIPT}" activate >"${CASE_DIR}/out.bg" 2>&1 &
+    local job=$!
+    wait_cli license-activate 100 || ng "activate CLI not started"
+    local acli2; acli2="$(cli_pid_of license-activate)"
+    kill -INT "${job}"; wait "${job}"; RC=$?; OUT="${CASE_DIR}/out.bg"
+    expect_rc 130; expect_phase logged_in
+    [[ "$(state_val activate_state)" == unknown ]] && ok "activate_state unknown after interrupt" || ng "activate_state $(state_val activate_state)"
+    expect_dead "${acli2}" "activate CLI stopped on interrupt"
+    run activate; expect_rc 0; expect_out '先に license status を確認'
+    [[ "$(cli_calls 'license activate')" == 1 ]] && ok "activate not re-run after interrupt" || ng "activate calls"
+    run cleanup; expect_rc 0; expect_phase cleaned
+    end_case
+}
+
+t_verify_cases() {
+    begin verify_cases || return 0
+    fast_env
+    EXTRA_ENV+=(DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/existing-bus GNOME_KEYRING_CONTROL=/nonexistent/keyring)
+    prepare_ok || { end_case; return; }
+    login_ok || { end_case; return; }
+    activate_ok || { end_case; return; }
+    run verify; expect_rc 80; expect_out 'cleanup が完了'
+    run cleanup; expect_rc 0; expect_phase cleaned
+    echo invalid >"${R}/stub/unity-mode"
+    run verify; expect_rc 87; expect_phase cleaned
+    echo undeterminable >"${R}/stub/unity-mode"
+    run verify; expect_rc 90; expect_phase cleaned
+    echo valid >"${R}/stub/unity-mode"
+    run verify; expect_rc 0; expect_phase verified
+    grep -q '^DBUS=$' "${R}/stub/unity-calls" && ! grep -q '^DBUS=.' "${R}/stub/unity-calls" && ok "Editor started without D-Bus address" || ng "Editor got a D-Bus address"
+    ! grep -q '^KEYRING=.' "${R}/stub/unity-calls" && ok "Editor started without keyring control" || ng "Editor got keyring control"
+    grep -q -- '-batchmode -nographics -quit -projectPath .*/workspace/tests/cc-muse/license-probe' "${R}/stub/unity-calls" && ok "minimal probe project used" || ng "probe args"
+    run verify; expect_rc 0; expect_phase verified
+    end_case
+}
+
+t_verify_license_file_only() {
+    begin verify_license_file_only || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    login_ok || { end_case; return; }
+    activate_ok || { end_case; return; }
+    run cleanup; expect_rc 0
+    # ライセンスファイルがあっても、Editor が 198 なら無効
+    mkdir -p "${R}/home/hatch/.local/share/unity3d/Unity"; echo dummy >"${R}/home/hatch/.local/share/unity3d/Unity/Unity_lic.ulf"
+    echo invalid >"${R}/stub/unity-mode"
+    run verify; expect_rc 87
+    [[ -f "${R}/home/hatch/.local/share/unity3d/Unity/Unity_lic.ulf" ]] && ok "license file untouched" || ng "license file removed"
+    end_case
+}
+
+t_run_not_tty() {
+    begin run_not_tty || return 0
+    run run </dev/null; expect_rc 80; expect_out '分割モード'; expect_out 'login --user-ready --detach'
+    [[ ! -e "$(state_file)" ]] && ok "no state written" || ng "state written"
+    end_case
+}
+
+t_run_normal() {
+    begin run_normal || return 0
+    fast_env CC_MUSE_RESTORE_TEST_ASSUME_TTY=1
+    touch "${R}/stub/approve"
+    RUN_N=$((RUN_N + 1)); OUT="${CASE_DIR}/out.${RUN_N}.run"
+    echo yes | env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" bash "${SCRIPT}" run >"${OUT}" 2>&1; RC=$?
+    expect_rc 0; expect_phase verified; expect_out 'すべてのフェーズが完了'
+    [[ "$(cli_calls 'auth login')" == 1 && "$(cli_calls 'license activate')" == 1 && "$(cli_calls 'license status')" == 1 ]] && ok "CLI sequence" || ng "CLI calls: $(tr '\n' ';' <"${R}/stub/cli-calls")"
+    expect_no_iso; expect_no_daemons
+    check_no_secret "after run"
+    end_case
+}
+
+t_run_user_not_ready() {
+    begin run_user_not_ready || return 0
+    fast_env CC_MUSE_RESTORE_TEST_ASSUME_TTY=1
+    RUN_N=$((RUN_N + 1)); OUT="${CASE_DIR}/out.${RUN_N}.run"
+    echo no | env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" bash "${SCRIPT}" run >"${OUT}" 2>&1; RC=$?
+    expect_rc 84; expect_phase aborted; expect_no_iso; expect_no_daemons
+    [[ ! -e "${R}/stub/cli-calls" ]] && ok "URL not issued" || ng "CLI started"
+    end_case
+}
+
+t_run_failure() {
+    begin run_failure || return 0
+    fast_env CC_MUSE_RESTORE_TEST_ASSUME_TTY=1
+    touch "${R}/stub/approve"
+    echo fail >"${R}/stub/mode.license-activate"
+    RUN_N=$((RUN_N + 1)); OUT="${CASE_DIR}/out.${RUN_N}.run"
+    echo yes | env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" bash "${SCRIPT}" run >"${OUT}" 2>&1; RC=$?
+    expect_rc 85; expect_phase aborted; expect_out '後片付けを行います'; expect_no_iso; expect_no_daemons
+    end_case
+}
+
+t_run_interrupt() {
+    begin run_interrupt || return 0
+    fast_env CC_MUSE_RESTORE_TEST_ASSUME_TTY=1
+    RUN_N=$((RUN_N + 1)); OUT="${CASE_DIR}/out.${RUN_N}.run"
+    ( echo yes; sleep 20 ) | python3 -I -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+        env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" bash "${SCRIPT}" run >"${OUT}" 2>&1 &
+    local job=$!
+    # login_started は依頼の前に記録されるため、URL の表示（login_url_at の記録）を待ってから中断する
+    local i; for (( i = 0; i < 200; i++ )); do [[ -n "$(state_val login_url_at 2>/dev/null)" ]] && break; sleep 0.1; done
+    local cli; cli="$(cli_pid_of auth-login)"
+    [[ -n "${cli}" ]] && ok "CLI started before the interrupt" || ng "CLI not started"
+    kill -INT "${job}"; wait "${job}"; RC=$?
+    expect_rc 130; expect_phase aborted; expect_no_iso; expect_no_daemons
+    expect_dead "${cli}" "CLI stopped by run cleanup"
+    end_case
+}
+
+t_job_lock_contention() {
+    begin job_lock_contention || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    local lock="${R}/home/hatch/workspace/state/cc-muse/.restore.lock"
+    # ロックを持つプロセス自体を kill できるよう、子を作らずにロックを取って sleep へ exec する
+    ( exec 9>"${lock}"; flock 9; exec sleep 5 ) &
+    local holder=$!; CASE_PIDS+=("${holder}"); sleep 0.3
+    run login --user-ready; expect_rc 80; expect_out '実行中です'
+    run activate; expect_rc 80
+    run login-wait; expect_rc 80
+    kill "${holder}" 2>/dev/null; wait "${holder}" 2>/dev/null
+    [[ ! -e "${R}/stub/cli-calls" ]] && ok "CLI not started under lock contention" || ng "CLI started"
+    run cleanup; expect_rc 0
+    end_case
+}
+
+t_job_existing_processes() {
+    begin job_existing_processes || return 0
+    fast_env
+    start_decoys
+    # 開始前から存在する認証ブローカー（同じ引数）。追跡外のため報告だけ行い、シグナルを送らない
+    bash "${R}/home/hatch/bin/unity-cli" --internal-auth-broker-serve </dev/null >/dev/null 2>&1 &
+    local pre=$!; CASE_PIDS+=("${pre}"); DECOYS+=("${pre}")
+    prepare_ok || { end_case; return; }
+    echo ok-broker >"${R}/stub/mode.auth-login"
+    login_ok || { end_case; return; }
+    activate_ok || { end_case; return; }
+    run status; expect_rc 0; expect_out "追跡外の認証ブローカー: PID ${pre}"
+    run cleanup; expect_rc 0; expect_phase cleaned
+    expect_out "追跡外の認証ブローカー: PID ${pre}"
+    expect_decoys_alive
+    grep -q "broker-term ${pre}" "${R}/stub/cli-term" 2>/dev/null && ng "pre-existing broker signalled" || ok "pre-existing broker not signalled"
+    end_case
+}
+
+# --- PR #13 レビュー対応: 追跡記録の上限・ログイン結果不明・停止順 ------------------------------
+
+tracked_count() { awk -F'\t' '$1 == "count" { print $2; exit }' "$(iso_now)/supervisor/tracked" 2>/dev/null; }
+self_val() { awk -F'\t' -v k="$1" '$1 == k { print $2; exit }' "$(iso_now)/supervisor/self" 2>/dev/null; }
+
+# 追跡記録の件数が上限に達している: 新しい Unity CLI の起動を拒否し、記録は削除せず、cleanup はできる
+t_tracked_limit_refuse() {
+    begin tracked_limit_refuse || return 0
+    fast_env CC_MUSE_RESTORE_TEST_SUP_FLAGS="tracked-limit=1"
+    prepare_ok || { end_case; return; }
+    local n0; n0="$(tracked_count)"
+    run login --user-ready --detach; expect_rc 80; expect_out '追跡記録の件数が上限'; expect_phase prepared
+    [[ "$(state_val reason)" == login_refused:tracked_limit ]] && ok "state reason tracked_limit" || ng "reason $(state_val reason)"
+    [[ ! -e "${R}/stub/cli-calls" ]] && ok "Unity CLI not started at the limit" || ng "CLI started"
+    grep -q 'reached\|tracked_limit' "$(sup_log_file)" && ok "limit logged by supervisor" || ng "limit not logged"
+    [[ "$(self_val tracked_limit)" == job_limit_reached:* || "$(self_val tracked_limit)" == hard_limit_reached:* ]] \
+        && ok "limit recorded in supervisor/self ($(self_val tracked_limit))" || ng "supervisor/self tracked_limit=$(self_val tracked_limit)"
+    (( $(tracked_count) >= n0 )) && ok "tracked records not removed ($(tracked_count) >= ${n0})" || ng "tracked records decreased"
+    run status; expect_rc 0; expect_out '追跡記録の上限'
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    end_case
+}
+
+# 実行中に上限（停止する件数）に達した: 実行中の CLI を停止し、終了を確認してから prepared。以後の login は拒否。cleanup はできる
+t_tracked_limit_hard() {
+    begin tracked_limit_hard || return 0
+    fast_env CC_MUSE_RESTORE_TEST_SUP_FLAGS="tracked-hard-limit=1"
+    prepare_ok || { end_case; return; }
+    echo hang >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach
+    case "${RC}" in
+        0) run login-wait; expect_rc 84 ;;
+        84|80) ok "login stopped at the limit (${RC})" ;;
+        *) ng "login rc ${RC}" ;;
+    esac
+    expect_phase prepared
+    if [[ -n "$(cli_pid_of auth-login)" ]]; then
+        expect_dead "$(cli_pid_of auth-login)" "CLI stopped at the hard limit"
+        [[ "$(result_val login-result reason)" == tracked_limit* ]] && ok "result reason tracked_limit" || ng "result reason $(result_val login-result reason)"
+        [[ "$(result_val login-result cli_exited)" == yes ]] && ok "CLI exit confirmed before prepared" || ng "cli_exited $(result_val login-result cli_exited)"
+    fi
+    run login --user-ready --detach; expect_rc 80; expect_out '追跡記録の件数が上限'
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    end_case
+}
+
+# 追跡記録が安全に読める大きさ・件数を超える場合は不正として扱い（一部だけを読まない）、cleanup は 88。シグナルは送らない
+t_tracked_oversize() {
+    begin tracked_oversize || return 0
+    prepare_ok || { end_case; return; }
+    local sup dpid kpid iso; sup="$(state_val supervisor_pid)"; dpid="$(tracked_pid dbus-daemon)"; kpid="$(tracked_pid gnome-keyring-daemon)"; iso="$(iso_now)"
+    kill -KILL "${sup}"; sleep 0.5
+    cp -p "${iso}/supervisor/tracked" "${CASE_DIR}/tracked.orig"
+    # 大きさの上限（4 MiB）を超える
+    { cat "${CASE_DIR}/tracked.orig"; python3 -I -c 'import sys; sys.stdout.write("x" * (5 << 20) + "\n")' | sed 's/^/updated_at_pad\t/'; } >"${iso}/supervisor/tracked.new"
+    chmod 600 "${iso}/supervisor/tracked.new"; mv "${iso}/supervisor/tracked.new" "${iso}/supervisor/tracked"
+    run cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso
+    expect_out 'too large'
+    expect_alive "${dpid}" "no signal sent with an unreadable tracked record (dbus)"
+    # 件数の上限（5000）を超える
+    sed 's/^count\t.*/count\t6000/' "${CASE_DIR}/tracked.orig" >"${iso}/supervisor/tracked"; chmod 600 "${iso}/supervisor/tracked"
+    run cleanup; expect_rc 88; expect_out 'count exceeds'
+    expect_alive "${dpid}" "no signal sent (count over limit)"
+    # 元の記録に戻せば、記録に基づいて停止できる
+    cp -p "${CASE_DIR}/tracked.orig" "${iso}/supervisor/tracked"
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso
+    expect_dead "${dpid}" dbus; expect_dead "${kpid}" keyring
+    end_case
+}
+
+# URL の発行がタイムアウトし、CLI が SIGTERM の後も残る: prepared に戻さず結果不明（89）、追加の login を拒否
+t_login_url_timeout_cli_alive() {
+    begin login_url_timeout_cli_alive || return 0
+    fast_env CC_MUSE_RESTORE_TEST_URL_TIMEOUT=2 CC_MUSE_RESTORE_TEST_TERM_WAIT=2
+    prepare_ok || { end_case; return; }
+    echo nourl-ignore-term >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach; expect_rc 89; expect_phase login_started
+    expect_out '結果不明として扱います'
+    [[ "$(state_val reason)" == login_url_timeout_unknown ]] && ok "reason login_url_timeout_unknown" || ng "reason $(state_val reason)"
+    local cli; cli="$(cli_pid_of auth-login)"
+    expect_alive "${cli}" "CLI still running (no SIGKILL)"
+    grep -q "term auth-login ${cli}" "${R}/stub/cli-term" || ok "CLI ignored SIGTERM (no term record)"
+    run login --user-ready --detach; expect_rc 80; expect_out '追加の login は受け付けません'
+    [[ "$(cli_calls 'auth login')" == 1 ]] && ok "no automatic / additional login" || ng "auth login calls $(cli_calls 'auth login')"
+    kill -KILL "${cli}"
+    local i; for (( i = 0; i < 80; i++ )); do [[ "$(result_val login-result cli_exited)" == yes ]] && break; sleep 0.1; done
+    run login-wait; expect_rc 84; expect_phase prepared
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    end_case
+}
+
+# login-wait の期限を過ぎても CLI が終了しない（監視プロセスの SIGTERM を無視）: 停止依頼だけでは prepared にしない
+t_login_wait_expiry_cli_alive() {
+    begin login_wait_expiry_cli_alive || return 0
+    fast_env CC_MUSE_RESTORE_TEST_LOGIN_TIMEOUT=2 CC_MUSE_RESTORE_TEST_LOGIN_GRACE=1 CC_MUSE_RESTORE_TEST_TERM_WAIT=3
+    prepare_ok || { end_case; return; }
+    echo ignore-term >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach; expect_rc 0
+    local cli; cli="$(cli_pid_of auth-login)"
+    run login-wait; expect_rc 89; expect_phase login_started
+    case "$(state_val reason)" in
+        login_result_unknown|login_timed_out_cli_not_exited) ok "reason $(state_val reason)" ;;
+        *) ng "reason $(state_val reason)" ;;
+    esac
+    expect_alive "${cli}" "CLI alive after the deadline (no SIGKILL)"
+    run login --user-ready; expect_rc 80
+    run cleanup; expect_rc 88; expect_phase cleanup_pending
+    kill -KILL "${cli}"; sleep 0.3
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso
+    end_case
+}
+
+# URL の表示前に Ctrl+C し、CLI が SIGTERM の後も生存: 結果不明として login_started を保持（prepared に戻さない）
+t_login_interrupt_cli_alive() {
+    begin login_interrupt_cli_alive || return 0
+    fast_env CC_MUSE_RESTORE_TEST_URL_TIMEOUT=60 CC_MUSE_RESTORE_TEST_TERM_WAIT=2
+    prepare_ok || { end_case; return; }
+    echo nourl-ignore-term >"${R}/stub/mode.auth-login"
+    python3 -I -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+        env "${EXTRA_ENV[@]}" CC_MUSE_RESTORE_TEST_ROOT="${R}" bash "${SCRIPT}" login --user-ready >"${CASE_DIR}/out.bg" 2>&1 &
+    local job=$!
+    wait_cli auth-login 100 || ng "CLI not started"
+    local cli; cli="$(cli_pid_of auth-login)"
+    sleep 0.3
+    kill -INT "${job}"; wait "${job}"; RC=$?; OUT="${CASE_DIR}/out.bg"
+    expect_rc 130; expect_phase login_started
+    [[ "$(state_val reason)" == login_interrupted_unknown ]] && ok "reason login_interrupted_unknown" || ng "reason $(state_val reason)"
+    expect_alive "${cli}" "CLI alive right after Ctrl+C"
+    expect_alive "$(state_val supervisor_pid)" "supervisor alive"
+    run login --user-ready --detach; expect_rc 80
+    kill -KILL "${cli}"; sleep 0.3
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso
+    end_case
+}
+
+# 停止の順序: 実行中の Unity CLI → 認証ブローカー（二重 fork + setsid）→ … → D-Bus
+t_stop_order_cli_broker() {
+    begin stop_order_cli_broker || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    echo hang-broker >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/broker-pids" 50 || ng "broker not started"
+    local cli br sup; cli="$(cli_pid_of auth-login)"; br="$(head -n 1 "${R}/stub/broker-pids")"; sup="$(state_val supervisor_pid)"
+    sleep 0.6
+    [[ "$(awk '{print $6}' "/proc/${br}/stat")" == "${br}" ]] && ok "broker has its own session (setsid)" || ng "broker sid"
+    tracked_has broker "${br}" && ok "broker tracked" || ng "broker not tracked"
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    expect_dead "${cli}" cli; expect_dead "${br}" broker
+    awk '/stop: start/{ on = 1 } on && /SIGTERM -> /{ for (i = 1; i <= NF; i++) if ($i ~ /^role=/) print $i }' "$(sup_log_file)" | tr '\n' ' ' >"${CASE_DIR}/stop-order"
+    grep -qE '^role=unity-cli role=broker .*role=dbus-daemon $' "${CASE_DIR}/stop-order" \
+        && ok "stop order: unity-cli, broker, ..., dbus ($(cat "${CASE_DIR}/stop-order"))" || ng "stop order $(cat "${CASE_DIR}/stop-order")"
+    grep -n '' "${R}/stub/cli-term" | grep -E "term auth-login|broker-term" | cut -d: -f2- | awk '{print $1}' | tr '\n' ' ' >"${CASE_DIR}/term-order"
+    grep -qE '^term broker-term' "${CASE_DIR}/term-order" && ok "CLI got SIGTERM before the broker" || ng "term order $(cat "${CASE_DIR}/term-order")"
+    end_case
+}
+
+# CLI の停止後（終了処理の中）にブローカーが再生成される・ブローカーが自分の代わりを起動する: 走査し直して停止する
+t_stop_broker_respawn() {
+    begin stop_broker_respawn || return 0
+    fast_env
+    prepare_ok || { end_case; return; }
+    echo hang-broker >"${R}/stub/mode.auth-login"
+    touch "${R}/stub/cli-spawn-broker-on-term" "${R}/stub/broker-respawn-once"
+    run login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/broker-pids" 50 || ng "broker not started"
+    sleep 0.6
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    local n b; n="$(wc -l <"${R}/stub/broker-pids")"
+    (( n >= 3 )) && ok "brokers started incl. respawns (${n})" || ng "brokers ${n}"
+    while read -r b; do expect_dead "${b}" "broker ${b}"; done <"${R}/stub/broker-pids"
+    grep -q '^cli-respawn ' "${R}/stub/cli-term" && ok "CLI spawned a broker while stopping" || ng "no cli respawn"
+    grep -q '^broker-respawn ' "${R}/stub/cli-term" && ok "broker respawned itself" || ng "no broker respawn"
+    local nb; nb="$(grep -c 'SIGTERM -> .*role=broker' "$(sup_log_file)")"
+    (( nb >= 3 )) && ok "all brokers signalled by the supervisor (${nb})" || ng "broker SIGTERMs ${nb}"
+    grep -q 'SIGKILL\b.*sent\|kill -9' "$(sup_log_file)" && ng "SIGKILL in log" || ok "no SIGKILL"
+    end_case
+}
+
+# CLI が SIGTERM を無視しても、ブローカー以降は停止する（CLI は報告だけ。88）
+t_stop_cli_ignores_term() {
+    begin stop_cli_ignores_term || return 0
+    fast_env CC_MUSE_RESTORE_TEST_TERM_WAIT=2
+    prepare_ok || { end_case; return; }
+    echo hang-broker-ignore-term >"${R}/stub/mode.auth-login"
+    run login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/broker-pids" 50 || ng "broker not started"
+    local cli br; cli="$(cli_pid_of auth-login)"; br="$(head -n 1 "${R}/stub/broker-pids")"
+    sleep 0.6
+    run cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso
+    expect_alive "${cli}" "CLI ignoring SIGTERM is not killed"
+    expect_dead "${br}" "broker stopped although the CLI did not exit"
+    kill -KILL "${cli}"; sleep 0.3
+    run cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    end_case
+}
+
+# 監視プロセスの子孫の走査で、PID が再利用された新しい子孫を見落とさないこと（Supervisor.scan の単体確認）
+t_scan_pid_reuse() {
+    begin scan_pid_reuse || return 0
+    python3 -I - "${LIB}" >"${CASE_DIR}/scan.out" 2>&1 <<'PYEOF'
+import importlib.util, os, subprocess, sys, time
+spec = importlib.util.spec_from_file_location("ls", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+class A: pass
+a = A(); a.iso = "/nonexistent"; a.session_id = "0" * 20; a.boot_id_file = "/proc/sys/kernel/random/boot_id"
+a.tools_dir = "/usr/bin"; a.term_wait = 1.0; a.max_lifetime = 60.0; a.log_dir = ""
+s = m.Supervisor(a); s.boot_id = m.read_boot_id(a.boot_id_file); s.my_start = m.read_stat(os.getpid())["starttime"]
+s.log = lambda msg: None
+p = subprocess.Popen(["sleep", "30"])
+st = m.read_stat(p.pid)
+# (1) 同じ PID の記録が終了済み → 新しい記録を作る
+s.add_entry({"pid": p.pid, "starttime": st["starttime"] - 5, "boot_id": s.boot_id, "uid": 0, "exe": "/x", "ppid": 1,
+             "sid": 1, "pgid": 1, "comm": "old", "role": "other", "identified": True, "note": "", "state": "exited",
+             "recorded_at": "x", "pidfd": None})
+s.scan()
+ents = [s.tracked[k] for k in s.order if s.tracked[k]["pid"] == p.pid]
+print("case1", len(ents), [e["state"] for e in ents], ents[-1]["starttime"] == st["starttime"])
+# (2) 同じ PID の記録が running だが starttime が異なる → 古い記録を終了済みにし、新しく記録する
+q = subprocess.Popen(["sleep", "30"]); st2 = m.read_stat(q.pid)
+s.add_entry({"pid": q.pid, "starttime": st2["starttime"] - 7, "boot_id": s.boot_id, "uid": 0, "exe": "/x", "ppid": 1,
+             "sid": 1, "pgid": 1, "comm": "old", "role": "other", "identified": True, "note": "", "state": "running",
+             "recorded_at": "x", "pidfd": None})
+s.scan()
+ents = [s.tracked[k] for k in s.order if s.tracked[k]["pid"] == q.pid]
+print("case2", len(ents), [e["state"] for e in ents], ents[-1]["starttime"] == st2["starttime"])
+# 追跡記録に両方が残り、load_tracked で読める
+pairs = m.tracked_pairs(s.session_id, s.boot_id, {"pid": os.getpid(), "starttime": s.my_start}, [s.tracked[k] for k in s.order])
+print("pairs_count", dict(pairs)["count"])
+for x in (p, q):
+    x.terminate(); x.wait()
+PYEOF
+    grep -q "case1 2 \['exited', 'running'\] True" "${CASE_DIR}/scan.out" && ok "exited record + reused PID -> new record" || ng "$(cat "${CASE_DIR}/scan.out")"
+    grep -q "case2 2 \['exited', 'running'\] True" "${CASE_DIR}/scan.out" && ok "running record with different starttime -> old exited, new recorded" || ng "$(cat "${CASE_DIR}/scan.out")"
+    grep -q "pairs_count 4" "${CASE_DIR}/scan.out" && ok "both records kept in tracked" || ng "pairs: $(cat "${CASE_DIR}/scan.out")"
+    # CLI の出力の絞り込み（URL・メールアドレス・トークンを記録しない）
+    python3 -I - "${LIB}" >"${CASE_DIR}/filter.out" 2>&1 <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("ls", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+for line in ["Login succeeded", "Visit https://x.invalid/a?b=c", "Logged in as a@b.c", "token: abcdefghijklmnopqrstuvwxyz0123",
+             "random text", "Error: license activation failed", "\x1b[32mLicense activated\x1b[0m"]:
+    print(repr(m.filter_cli_line(line)))
+PYEOF
+    [[ "$(cat "${CASE_DIR}/filter.out")" == $'\'Login succeeded\'\nNone\nNone\nNone\nNone\n\'Error: license activation failed\'\n\'License activated\'' ]] \
+        && ok "CLI output allowlist" || ng "filter: $(cat "${CASE_DIR}/filter.out")"
+    end_case
+}
+
+# ============================================================================
+# Muse の実測への対応: exe を読めない（dumpable でない）子孫の所有関係・pidfd による追跡と停止
+#   実際の EACCES: 監視プロセス・CLI を CAP_SYS_PTRACE なし（setpriv。run_np）で動かし、子孫が PR_SET_DUMPABLE=0 にする。
+#   模擬（テスト用の指定・関数の差し替え）は、ケースのコメントにそう記す。
+# ============================================================================
+nd_np() { "${NOPTRACE[@]}" "$@"; }
+nd_pids() { cat "${R}/stub/nd-broker-pids" 2>/dev/null; }
+# 追跡記録の分類（inspect の procinfo 行に相当する値）を pid について返す
+tracked_class() {
+    awk -F'\t' -v pid="$1" '
+        { v[$1] = $2 }
+        $1 ~ /^proc\.[0-9]+\.pid$/ && $2 == pid { split($1, a, "."); want = a[2] }
+        END { if (want != "") printf "role=%s owner=%s ident=%s exe=%s pidfd=%s stop=%s terminable=%s state=%s", v["proc." want ".role"],
+              v["proc." want ".owner"], v["proc." want ".ident"], v["proc." want ".exe_state"], v["proc." want ".pidfd"],
+              v["proc." want ".stop"], v["proc." want ".terminable"], v["proc." want ".state"] }' "$(iso_now)/supervisor/tracked" 2>/dev/null
+}
+expect_real_eacces() {
+    local r; r="$(nd_np python3 -I -c 'import os, sys
+try:
+    os.readlink("/proc/%s/exe" % sys.argv[1]); print("readable")
+except OSError as e:
+    print(e.errno)' "$1")"
+    [[ "${r}" == 13 ]] && ok "exe of pid $1 is EACCES without CAP_SYS_PTRACE (real)" || ng "exe of pid $1: ${r}"
+}
+
+# Supervisor の単体の確認（CAP_SYS_PTRACE なしで実行。子は実際に PR_SET_DUMPABLE=0）
+t_nondumpable_unit() {
+    begin nondumpable_unit || return 0
+    mkdir -p "${CASE_DIR}/w"
+    nd_np python3 -I - "${LIB}" "${CASE_DIR}/w" >"${CASE_DIR}/unit.out" 2>&1 <<'PYEOF'
+import importlib.util, os, sys, time, subprocess, errno, signal
+spec = importlib.util.spec_from_file_location("ls", sys.argv[1]); L = importlib.util.module_from_spec(spec); spec.loader.exec_module(L)
+work = sys.argv[2]
+class A: pass
+a = A(); a.iso = "/nonexistent"; a.session_id = "0" * 20; a.boot_id_file = "/proc/sys/kernel/random/boot_id"
+a.tools_dir = "/usr/bin"; a.term_wait = 2.0; a.max_lifetime = 60.0; a.log_dir = ""
+s = L.Supervisor(a); s.boot_id = L.read_boot_id(a.boot_id_file); s.my_start = L.read_stat(os.getpid())["starttime"]
+logs = []; s.log = logs.append
+print("subreaper", L.set_subreaper()[0])
+# 子のプログラム: 名前を付け、PR_SET_DUMPABLE=0 にしてから動く（実際の EACCES を作る。CAP_SYS_PTRACE なしで実行する）
+ND = r'''
+import ctypes, os, signal, sys, time
+name, mode, pidfile = sys.argv[1], sys.argv[2], sys.argv[3]
+libc = ctypes.CDLL(None)
+libc.prctl(15, name.encode(), 0, 0, 0)
+libc.prctl(4, 0, 0, 0, 0)
+if mode == "ignore":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if mode in ("dfork", "chain"):
+    if os.fork() != 0:
+        if mode == "dfork":
+            os._exit(0)
+        while True:
+            time.sleep(0.2)
+    if mode == "dfork":
+        os.setsid()
+with open(pidfile + ".t", "w") as fp:
+    fp.write(str(os.getpid()))
+os.rename(pidfile + ".t", pidfile)
+while True:
+    time.sleep(0.2)
+'''
+n = [0]
+def spawn(name, mode="plain"):
+    n[0] += 1
+    pf = os.path.join(work, "pid.%d" % n[0])
+    p = subprocess.Popen([sys.executable, "-I", "-c", ND, name, mode, pf])
+    for _ in range(100):
+        if os.path.exists(pf):
+            break
+        time.sleep(0.05)
+    return p, int(open(pf).read())
+def ent(pid):
+    k = s.cur.get(pid)
+    return (k, s.tracked[k]) if k is not None else (None, None)
+def cls(e):
+    c = L.entry_class(e)
+    return "owner=%s ident=%s exe=%s pidfd=%s stop=%s" % (c["owner"], c["ident"], c["exe_state"], c["pidfd"], c["stop"])
+def alive(pid):
+    try:
+        st = L.read_stat(pid)
+    except L.Unreadable:
+        return True
+    return st is not None and st["state"] not in ("Z", "X")
+def errno_of(path):
+    try:
+        os.readlink(path) if path.endswith(("exe", "cwd", "root")) else open(path, "rb").read(1)
+        return "readable"
+    except OSError as e:
+        return errno.errorcode.get(e.errno, str(e.errno))
+
+# (1) 直接の子（PR_SET_DUMPABLE=0）: 実際の EACCES、pidfd の取得、SIGTERM による停止と終了の確認
+p, pid = spawn("ccm-nd-child")
+print("real", "exe=%s cwd=%s root=%s stat=%s status=%s cmdline=%s" % tuple(
+    errno_of("/proc/%d/%s" % (pid, x)) for x in ("exe", "cwd", "root", "stat", "status", "cmdline")))
+s.spawned.add(pid)
+print("rec1", s.record_pid(pid, spawned=True))
+k, e = ent(pid)
+print("cls1", cls(e), "role=%s" % e["role"])
+pairs = dict(L.tracked_pairs(s.session_id, s.boot_id, {"pid": os.getpid(), "starttime": s.my_start}, [e]))
+print("pairs1 terminable=%s stop=%s" % (pairs["proc.1.terminable"], pairs["proc.1.stop"]))
+print("readonly1", L.proc_state_readonly(dict(e, exe_state="unreadable"), s.boot_id))
+print("term1", s.term_one(k))
+s.wait_exit([k])
+print("exit1", e["state"], os.waitstatus_to_exitcode(e.get("exit_status", 0)) if "exit_status" in e else "?", alive(pid))
+print("log1", any("SIGTERM -> pid=%d" % pid in x and "exe unreadable" in x for x in logs))
+
+# (2) 二重 fork + setsid（親は終了）: subreaper として引き取った子（adopted）
+p, gpid = spawn("ccm-nd-dfork", "dfork")
+p.wait()
+for _ in range(50):
+    if L.read_stat(gpid)["ppid"] == os.getpid():
+        break
+    time.sleep(0.05)
+st = L.read_stat(gpid)
+print("dfork ppid_is_me=%s own_session=%s" % (st["ppid"] == os.getpid(), st["sid"] == gpid))
+s.record_pid(gpid)
+k, e = ent(gpid)
+print("cls2", cls(e))
+print("term2", s.term_one(k)); s.wait_exit([k]); print("exit2", e["state"], alive(gpid))
+
+# (3) 親が生存している孫（子孫の走査で見つかるもの）: descendant
+p, cpid = spawn("ccm-nd-chain", "chain")
+s.scan()
+k, e = ent(cpid)
+print("cls3", cls(e) if e else "not recorded")
+kp, ep = ent(p.pid)
+print("cls3p", cls(ep) if ep else "not recorded")
+print("term3", s.term_one(k)); s.wait_exit([k]); print("exit3", e["state"], alive(cpid))
+print("term3p", s.term_one(kp)); s.wait_exit([kp]); print("exit3p", ep["state"])
+
+# (4) 監視プロセスの開始前から存在する（starttime が前）: 追跡不能。シグナルを送らない
+p, qpid = spawn("ccm-nd-pre")
+saved = s.my_start
+s.my_start = L.read_stat(qpid)["starttime"] + 1
+s.record_pid(qpid)
+s.my_start = saved
+k, e = ent(qpid)
+print("cls4", cls(e), "role=%s note=%s" % (e["role"], e["note"]))
+print("term4", s.term_one(k), alive(qpid))
+p.kill(); p.wait()
+
+# (5) 所有関係を確認できない（親をたどっても監視プロセスに到達しない）
+x = subprocess.Popen(["sleep", "30"]); time.sleep(0.05)
+p, tpid = spawn("ccm-nd-other")
+saved_me, saved_start = s.me, s.my_start
+s.me, s.my_start = x.pid, L.read_stat(x.pid)["starttime"]
+s.record_pid(tpid)
+s.me, s.my_start = saved_me, saved_start
+k, e = ent(tpid)
+print("cls5", cls(e), "role=%s note=%s" % (e["role"], e["note"]))
+print("term5", s.term_one(k), alive(tpid))
+p.kill(); p.wait(); x.kill(); x.wait()
+
+# (6) pidfd の取得の前後で PID が再利用された（starttime が変わった）: 記録しない（そのプロセスは終了している）
+p, rpid = spawn("ccm-nd-reuse")
+orig_identity = L.identity
+calls = {"n": 0}
+def reused(pid_, boot):
+    r = orig_identity(pid_, boot)
+    calls["n"] += 1
+    if r is not None and pid_ == rpid and calls["n"] >= 2:
+        r = dict(r, starttime=r["starttime"] + 1)
+    return r
+L.identity = reused
+print("rec6", s.record_pid(rpid), ent(rpid)[1] is None)
+L.identity = orig_identity
+# (6b) pidfd の取得後に親が変わった（監視プロセスにつながらない親）: 追跡不能
+calls["n"] = 0
+def reparented(pid_, boot):
+    r = orig_identity(pid_, boot)
+    calls["n"] += 1
+    if r is not None and pid_ == rpid and calls["n"] >= 2:
+        r = dict(r, ppid=1)
+    return r
+L.identity = reparented
+s.record_pid(rpid)
+L.identity = orig_identity
+k, e = ent(rpid)
+print("cls6b", cls(e), "note=%s" % e["note"])
+print("term6b", s.term_one(k), alive(rpid))
+p.kill(); p.wait()
+# (6c) 祖先の starttime が子より新しい（祖先の PID が再利用された）: 追跡不能
+p, cpid = spawn("ccm-nd-chain2", "chain")
+orig_stat = L.read_stat
+def newer_parent(pid_):
+    r = orig_stat(pid_)
+    if r is not None and pid_ == p.pid:
+        r = dict(r, starttime=r["starttime"] + 100000)
+    return r
+L.read_stat = newer_parent
+s.record_pid(cpid)
+L.read_stat = orig_stat
+k, e = ent(cpid)
+print("cls6c", cls(e), "note=%s" % e["note"])
+print("term6c", s.term_one(k), alive(cpid))
+p.kill(); p.wait()
+os.kill(cpid, signal.SIGKILL)
+
+# (7) pidfd を取得できない（テスト用の指定。pidfd_open の失敗を模擬）
+p, fpid = spawn("ccm-nd-pf")
+L.Opts.pidfd_fail_comms = {"ccm-nd-pf"}
+s.record_pid(fpid)
+L.Opts.pidfd_fail_comms = set()
+k, e = ent(fpid)
+print("cls7", cls(e), "note=%s" % e["note"])
+print("term7", s.term_one(k), alive(fpid))
+p.kill(); p.wait()
+p, fpid = spawn("ccm-nd-pf2")
+L.Opts.pidfd_open_error = True
+s.record_pid(fpid)
+L.Opts.pidfd_open_error = False
+k, e = ent(fpid)
+print("cls7b", cls(e), "note=%s" % e["note"])
+p.kill(); p.wait()
+
+# (8) exe 以外の必須項目（stat・status）を読めない（テスト用の指定で模擬）
+p, upid = spawn("ccm-nd-unread")
+L.Opts.unreadable_pids = {upid}
+s.record_pid(upid)
+L.Opts.unreadable_pids = set()
+k, e = ent(upid)
+print("cls8", cls(e), "note=%s" % e["note"])
+print("term8", s.term_one(k), alive(upid))
+p.kill(); p.wait()
+
+# (9) uid・euid が監視プロセスと異なる（模擬）: exe を読めないものは追跡不能
+p, wpid = spawn("ccm-nd-uid")
+orig_getuid = L.os.getuid
+L.os.getuid = lambda: 4242
+s.record_pid(wpid)
+L.os.getuid = orig_getuid
+k, e = ent(wpid)
+print("cls9", cls(e), "note=%s" % e["note"])
+p.kill(); p.wait()
+
+# (10) 停止の直前の再確認: 所有関係・同一性を確認できなければ送らない。確認できれば同じ pidfd で送る
+p, vpid = spawn("ccm-nd-verify")
+s.record_pid(vpid)
+k, e = ent(vpid)
+fd0 = e["pidfd"]
+orig_owner = L.owner_of
+L.owner_of = lambda *a_, **k_: (None, "test: not a descendant")
+print("term10a", s.term_one(k), e.get("result"), alive(vpid))
+L.owner_of = orig_owner
+e["starttime"] += 1
+print("term10b", s.term_one(k), e.get("result"), alive(vpid))
+e["starttime"] -= 1
+print("term10c", s.term_one(k), e["pidfd"] == fd0)
+s.wait_exit([k]); print("exit10", e["state"], alive(vpid))
+
+# (11) SIGTERM に応答しない: 送るのは SIGTERM だけ。終了しなければ running のまま（SIGKILL は送らない）
+p, ipid = spawn("ccm-nd-ignore", "ignore")
+s.record_pid(ipid)
+k, e = ent(ipid)
+print("term11", s.term_one(k)); s.wait_exit([k]); print("exit11", e["state"], alive(ipid))
+p.kill(); p.wait()
+
+# (12) 記録後に exe を読めなくなる（refresh_exec）: exe_state unreadable、停止の許可は supervisor_only
+LATE = r'''
+import ctypes, os, sys, time
+pf = sys.argv[1]
+with open(pf + ".t", "w") as fp: fp.write(str(os.getpid()))
+os.rename(pf + ".t", pf)
+while not os.path.exists(pf + ".go"): time.sleep(0.05)
+ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
+open(pf + ".done", "w").close()
+while True: time.sleep(0.2)
+'''
+pf = os.path.join(work, "late")
+p = subprocess.Popen([sys.executable, "-I", "-c", LATE, pf])
+while not os.path.exists(pf): time.sleep(0.05)
+lpid = int(open(pf).read())
+s.record_pid(lpid)
+k, e = ent(lpid)
+print("cls12a", cls(e))
+open(pf + ".go", "w").close()
+while not os.path.exists(pf + ".done"): time.sleep(0.05)
+print("refresh12", s.refresh_exec())
+print("cls12b", cls(e), "exe_kept=%s" % bool(e.get("exe")))
+print("term12", s.term_one(k)); s.wait_exit([k]); print("exit12", e["state"])
+
+# (13) 追跡記録の互換性: 新形式・旧形式（分類のキーがない）・分類の一部欠落・不正な値・矛盾する terminable
+d = os.path.join(work, "trk"); os.mkdir(d, 0o700)
+path = os.path.join(d, "tracked")
+ents = [s.tracked[kk] for kk in s.order]
+base = L.tracked_pairs(s.session_id, s.boot_id, {"pid": os.getpid(), "starttime": s.my_start}, ents)
+def load(pairs):
+    L.write_kv(path, pairs)
+    try:
+        return L.load_tracked(path, s.session_id, s.boot_id)[1]
+    except L.InvalidFile as ex:
+        return "invalid: %s" % ex
+out = load(base)
+print("load_new", len(out), sorted(set(x["stop"] for x in out)), all(not x["terminable"] for x in out if x["exe_state"] == "unreadable"))
+legacy = [(kk, v) for kk, v in base if not any(kk.endswith("." + c) for c in L.CLASS_KEYS)]
+out = load(legacy)
+print("load_legacy", len(out), sorted(set(x["owner"] for x in out)), [x["terminable"] for x in out] == [dict(base)["proc.%d.terminable" % (i + 1)] == "yes" for i in range(len(out))])
+partial = [(kk, v) for kk, v in base if kk != "proc.1.stop"]
+print("load_partial", load(partial))
+bad = [(kk, ("bogus" if kk == "proc.1.owner" else v)) for kk, v in base]
+print("load_badvalue", load(bad))
+forced = [(kk, ("yes" if kk == "proc.1.terminable" else v)) for kk, v in base]
+out = load(forced)
+print("load_forced", dict(base)["proc.1.stop"], out[0]["terminable"])
+print("sigkill_in_log", any("SIGKILL" in x and "not sent" not in x for x in logs))
+PYEOF
+    local u="${CASE_DIR}/unit.out"
+    chk() { grep -qE -- "$1" "${u}" && ok "$2" || { ng "$2 (expected: $1)"; sed 's/^/      | /' "${u}" | tail -60; }; }
+    chk '^real exe=EACCES cwd=EACCES root=EACCES stat=readable status=readable cmdline=readable$' "real EACCES on exe/cwd/root; stat/status/cmdline readable"
+    chk '^cls1 owner=child ident=ok exe=unreadable pidfd=held stop=supervisor_only role=other$' "direct child: owner=child, pidfd held, supervisor-only stop"
+    chk '^pairs1 terminable=no stop=supervisor_only$' "exe-unreadable record is not terminable by stop-tracked"
+    chk '^readonly1 running$' "read-only state by pid/starttime/uid/boot_id"
+    chk '^term1 signalled$' "SIGTERM via the held pidfd"
+    chk '^exit1 exited -15 False$' "exit confirmed (terminated by SIGTERM)"
+    chk '^log1 True$' "log distinguishes exe-unreadable stop"
+    chk '^dfork ppid_is_me=True own_session=True$' "double fork + setsid: adopted by the subreaper"
+    chk '^cls2 owner=adopted ident=ok exe=unreadable pidfd=held stop=supervisor_only$' "adopted orphan tracked"
+    chk '^exit2 exited False$' "adopted orphan stopped"
+    chk '^cls3 owner=descendant ' "grandchild with a live parent: owner=descendant"
+    chk '^exit3 exited False$' "grandchild stopped"
+    chk '^cls4 owner=unconfirmed .*stop=none role=untrackable note=starts before supervisor$' "pre-existing (older) process: untrackable"
+    chk '^term4 unidentified True$' "pre-existing process not signalled"
+    chk '^cls5 owner=unconfirmed .*stop=none role=untrackable note=ownership not confirmed' "ownership unconfirmable: untrackable"
+    chk '^term5 unidentified True$' "unowned process not signalled"
+    chk '^rec6 False True$' "pid reused between reads (simulated): not recorded as the old process"
+    chk '^cls6b .*stop=none note=ownership not confirmed \(parent chain does not reach supervisor\)$' "parent changed after pidfd (simulated): untrackable"
+    chk '^term6b unidentified True$' "reparented process not signalled"
+    chk '^cls6c .*stop=none note=ownership not confirmed \(ancestor newer than child \(pid reuse\)\)$' "ancestor pid reuse (simulated): untrackable"
+    chk '^cls7 .*pidfd=none stop=none note=pidfd not obtained' "pidfd failure (simulated): untrackable"
+    chk '^term7 unidentified True$' "no pidfd: not signalled"
+    chk '^cls7b .*stop=none note=pidfd not obtained \(pidfd_open: EPERM\)$' "pidfd_open error (simulated): untrackable"
+    chk '^cls8 owner=unconfirmed ident=unreadable .*note=identity unreadable' "stat/status unreadable (simulated): untrackable"
+    chk '^cls9 .*stop=none note=exe unreadable and uid/euid differ from supervisor$' "uid differs (simulated): untrackable"
+    chk '^term10a unidentified .*ownership not confirmed.* True$' "ownership re-check fails at stop: not signalled"
+    chk '^term10b unidentified unidentified \(reused\) True$' "identity re-check fails at stop: not signalled"
+    chk '^term10c signalled True$' "re-check ok: SIGTERM via the same pidfd"
+    chk '^exit10 exited False$' "stopped after re-check"
+    chk '^exit11 running True$' "SIGTERM ignored: left running (no SIGKILL)"
+    chk '^cls12a owner=adopted ident=ok exe=ok pidfd=held stop=supervisor_and_tracked$' "readable at first"
+    chk '^cls12b owner=adopted ident=ok exe=unreadable pidfd=held stop=supervisor_only exe_kept=True$' "became unreadable after recording: supervisor-only"
+    chk '^exit12 exited$' "stopped after becoming unreadable"
+    chk '^load_new [0-9]+ .* True$' "new tracked format loads; exe-unreadable entries not terminable"
+    chk "^load_legacy [0-9]+ \['legacy'\] True$" "legacy tracked (no classification keys) loads unchanged"
+    chk '^load_partial invalid: entry 1 classification incomplete$' "partial classification rejected"
+    chk '^load_badvalue invalid: entry 1 owner$' "invalid classification value rejected"
+    chk '^load_forced supervisor_only False$' "terminable=yes with stop=supervisor_only is not honoured"
+    chk '^sigkill_in_log False$' "no SIGKILL"
+    end_case
+}
+
+# Muse と同じ流れ: activate の途中で dumpable でないブローカーが起動 → cleanup で監視プロセスが停止して 0
+t_nondumpable_activate() {
+    begin nondumpable_activate || return 0
+    fast_env
+    run_np prepare; expect_rc 0
+    touch "${R}/stub/approve" "${R}/stub/broker-nondumpable"
+    run_np login --user-ready; expect_rc 0
+    echo ok-broker >"${R}/stub/mode.license-activate"
+    run_np activate; expect_rc 0; expect_phase activated
+    wait_file "${R}/stub/nd-broker-pids" 50 || ng "nd broker not started"
+    local br; br="$(nd_pids | head -n 1)"
+    sleep 0.6
+    expect_alive "${br}" "broker left running after activate"
+    expect_real_eacces "${br}"
+    local c; c="$(tracked_class "${br}")"
+    [[ "${c}" == "role=broker owner=adopted ident=ok exe=unreadable pidfd=held stop=supervisor_only terminable=no state=running" ]] \
+        && ok "broker tracked: ${c}" || ng "broker class: ${c:-<not tracked>}"
+    grep -q "tracked pid=${br} role=broker exe=unreadable owner=adopted .*stop=supervisor_only (exe unreadable; ownership, identity and pidfd verified)" "$(sup_log_file)" \
+        && ok "log: exe unreadable but ownership+pidfd verified" || ng "log line missing"
+    grep -q "UNTRACKABLE descendant pid=${br} " "$(sup_log_file)" && ng "broker logged as untrackable" || ok "broker not logged as untrackable"
+    run_np status; expect_rc 0
+    expect_out "PID ${br} broker running"
+    expect_out "所有=adopted 同一性=ok exe=読み取り不能 pidfd=保持 停止=監視プロセスのみ"
+    run_np cleanup; expect_rc 0; expect_phase cleaned; expect_no_iso; expect_no_daemons
+    expect_dead "${br}" "non-dumpable broker stopped"
+    grep -q "broker-term ${br}" "${R}/stub/cli-term" && ok "broker received SIGTERM (handler ran)" || ng "broker-term missing"
+    grep -q "SIGTERM -> pid=${br} role=broker (exe unreadable; identity and ownership re-verified; held pidfd)" "$(sup_log_file)" \
+        && ok "stopped via the held pidfd after re-verification" || ng "SIGTERM log"
+    grep -q 'SIGKILL\b.*sent\|kill -9' "$(sup_log_file)" && ng "SIGKILL in log" || ok "no SIGKILL"
+    end_case
+
+    # 記録の後に dumpable でなくなるブローカー（login 中）: 停止の順序 CLI → ブローカー を保って 0
+    begin nondumpable_late_login || return 0
+    fast_env
+    run_np prepare; expect_rc 0
+    touch "${R}/stub/broker-nondumpable" "${R}/stub/broker-nd-late"
+    echo hang-broker >"${R}/stub/mode.auth-login"
+    run_np login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/nd-late-done" 50 || ng "broker did not become non-dumpable"
+    br="$(nd_pids | head -n 1)"
+    sleep 0.6
+    expect_real_eacces "${br}"
+    c="$(tracked_class "${br}")"
+    [[ "${c}" == "role=broker "*"exe=unreadable pidfd=held stop=supervisor_only terminable=no state=running" ]] \
+        && ok "broker tracked: ${c}" || ng "broker class: ${c:-<not tracked>}"
+    grep -q "tracked pid=${br} exe became unreadable" "$(sup_log_file)" && ok "log: became unreadable after recording" || ng "log missing"
+    run_np cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    expect_dead "${br}" "broker stopped"
+    awk '/stop: start/{ on = 1 } on && /SIGTERM -> /{ for (i = 1; i <= NF; i++) if ($i ~ /^role=/) print $i }' "$(sup_log_file)" | tr '\n' ' ' >"${CASE_DIR}/stop-order"
+    grep -qE '^role=unity-cli role=broker .*role=dbus-daemon $' "${CASE_DIR}/stop-order" \
+        && ok "stop order: unity-cli, broker, ..., dbus ($(cat "${CASE_DIR}/stop-order"))" || ng "stop order $(cat "${CASE_DIR}/stop-order")"
+    end_case
+
+    # SIGTERM を無視する dumpable でないブローカー: SIGTERM だけを送り、残れば 88（cleanup_pending）。終了すれば再実行で 0
+    begin nondumpable_ignore_term || return 0
+    fast_env
+    run_np prepare; expect_rc 0
+    touch "${R}/stub/broker-nondumpable" "${R}/stub/broker-ignore-term"
+    echo hang-broker >"${R}/stub/mode.auth-login"
+    run_np login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/nd-broker-pids" 50 || ng "nd broker not started"
+    br="$(nd_pids | head -n 1)"
+    sleep 0.6
+    run_np cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso
+    expect_alive "${br}" "TERM-ignoring broker not killed (no SIGKILL)"
+    grep -q "SIGTERM -> pid=${br} role=broker (exe unreadable" "$(sup_log_file)" && ok "SIGTERM sent once via pidfd" || ng "no SIGTERM log"
+    grep -q "pid=${br} (broker) did not exit within .*SIGKILL is not sent" "$(sup_log_file)" && ok "reported as not exited" || ng "not_exited log"
+    run_np cleanup; expect_rc 88; expect_phase cleanup_pending; expect_alive "${br}" "still not killed on re-run"
+    kill -KILL "${br}"; expect_dead "${br}" "killed by the test harness"
+    run_np cleanup; expect_rc 0; expect_phase aborted; expect_no_iso
+    end_case
+
+    # ブローカーの再生成（CLI の終了処理・ブローカー自身）: すべて dumpable でなくても走査し直して停止する
+    begin nondumpable_respawn || return 0
+    fast_env
+    run_np prepare; expect_rc 0
+    touch "${R}/stub/broker-nondumpable" "${R}/stub/cli-spawn-broker-on-term" "${R}/stub/broker-respawn-once"
+    echo hang-broker >"${R}/stub/mode.auth-login"
+    run_np login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/nd-broker-pids" 50 || ng "nd broker not started"
+    sleep 0.6
+    run_np cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    local n b; n="$(nd_pids | wc -l)"
+    (( n >= 3 )) && ok "non-dumpable brokers incl. respawns (${n})" || ng "brokers ${n}"
+    while read -r b; do expect_dead "${b}" "broker ${b}"; done < <(nd_pids)
+    local nb; nb="$(grep -c 'SIGTERM -> .*role=broker (exe unreadable' "$(sup_log_file)")"
+    (( nb >= 3 )) && ok "all non-dumpable brokers stopped by the supervisor (${nb})" || ng "broker SIGTERMs ${nb}"
+    end_case
+
+    # 監視プロセスの消失後: exe を読めないブローカーへ自動ではシグナルを送らない（88）。終了すれば 0
+    begin nondumpable_supervisor_lost || return 0
+    fast_env
+    run_np prepare; expect_rc 0
+    touch "${R}/stub/broker-nondumpable"
+    echo hang-broker >"${R}/stub/mode.auth-login"
+    run_np login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/nd-broker-pids" 50 || ng "nd broker not started"
+    br="$(nd_pids | head -n 1)"
+    local cli sup; cli="$(cli_pid_of auth-login)"; sup="$(state_val supervisor_pid)"
+    sleep 0.6
+    kill -KILL "${sup}"; sleep 0.5
+    run_np cleanup; expect_rc 88; expect_phase cleanup_pending; expect_iso
+    expect_out '追跡記録に基づいて'
+    expect_out "終了を確認できないプロセス: ${br} broker exe_unreadable_no_signal"
+    expect_out "exe を読めないプロセス"
+    expect_alive "${br}" "exe-unreadable broker not signalled after supervisor loss"
+    expect_dead "${cli}" "CLI (exe readable) stopped from the tracked record"
+    grep -q "broker-term ${br}" "${R}/stub/cli-term" && ng "broker signalled" || ok "broker received no signal"
+    run_np status; expect_rc 0; expect_out "停止=監視プロセスのみ"; expect_out '後片付けの要否 : yes'
+    kill -TERM "${br}"; expect_dead "${br}" "exited (terminated by the test harness)"
+    run_np cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    end_case
+
+    # 同じ名前・引数の追跡外のプロセス（開始前から存在する／開始後に別系統で起動）には送らない
+    begin nondumpable_untracked_same_cmdline || return 0
+    fast_env
+    mkdir -p "${R}/stub/decoy"
+    nd_np python3 -I "${R}/home/hatch/bin/nd_broker.py" --internal-auth-broker-serve "${R}/stub/decoy" </dev/null >/dev/null 2>&1 &
+    wait_file "${R}/stub/decoy/nd-broker-pids" 50 || ng "decoy not started"
+    local pre; pre="$(head -n 1 "${R}/stub/decoy/nd-broker-pids")"; CASE_PIDS+=("${pre}")
+    run_np prepare; expect_rc 0
+    touch "${R}/stub/approve" "${R}/stub/broker-nondumpable"
+    run_np login --user-ready; expect_rc 0
+    echo ok-broker >"${R}/stub/mode.license-activate"
+    run_np activate; expect_rc 0
+    br="$(nd_pids | head -n 1)"
+    # 開始後に、監視プロセスの子孫ではない系統で同じ名前・引数のプロセスを起動する
+    nd_np python3 -I "${R}/home/hatch/bin/nd_broker.py" --internal-auth-broker-serve "${R}/stub/decoy" </dev/null >/dev/null 2>&1 &
+    for (( i = 0; i < 50; i++ )); do [[ "$(wc -l <"${R}/stub/decoy/nd-broker-pids")" -ge 2 ]] && break; sleep 0.1; done
+    local post; post="$(sed -n 2p "${R}/stub/decoy/nd-broker-pids")"; CASE_PIDS+=("${post}")
+    [[ "$(cat "/proc/${post}/comm")" == "$(cat "/proc/${br}/comm")" ]] && ok "same comm ($(cat "/proc/${br}/comm"))" || ng "comm differs"
+    [[ -z "$(tracked_class "${pre}")" && -z "$(tracked_class "${post}")" ]] && ok "same-cmdline processes not tracked" || ng "decoy tracked"
+    run_np cleanup
+    expect_dead "${br}" "tracked broker stopped"
+    expect_alive "${pre}" "pre-existing same-cmdline process not signalled"
+    expect_alive "${post}" "untracked same-cmdline process not signalled"
+    [[ ! -e "${R}/stub/decoy/cli-term" ]] && ok "no SIGTERM to untracked processes" || ng "decoy signalled: $(cat "${R}/stub/decoy/cli-term")"
+    # 開始後に出現した読み取れない追跡外のプロセスは、隔離ディレクトリを参照しないことを確認できないため 88（従来どおり）
+    expect_rc 88; expect_out "確認できないプロセスがあります: PID ${post}"
+    kill -TERM "${post}"; expect_dead "${post}" "decoy exited"
+    run_np cleanup; expect_rc 0; expect_no_iso
+    expect_alive "${pre}" "pre-existing process still not signalled"
+    end_case
+
+    # 追跡記録の件数の上限: dumpable でないブローカーの記録も件数に数え、上限に達しても記録を続け、cleanup で停止できる
+    begin nondumpable_tracked_limit || return 0
+    fast_env
+    # 準備直後の件数を一度測り、上限をその件数 + 1（Unity CLI の記録で上限に達する）にして準備し直す
+    run_np prepare; expect_rc 0
+    local n0; n0="$(tracked_count)"
+    run_np cleanup; expect_rc 0
+    EXTRA_ENV+=(CC_MUSE_RESTORE_TEST_SUP_FLAGS="tracked-limit=$((n0 + 1))")
+    run_np prepare; expect_rc 0
+    [[ "$(tracked_count)" == "${n0}" ]] && ok "baseline count ${n0}" || ng "count after prepare $(tracked_count) != ${n0}"
+    touch "${R}/stub/broker-nondumpable"
+    echo hang-broker >"${R}/stub/mode.auth-login"
+    run_np login --user-ready --detach; expect_rc 0
+    wait_file "${R}/stub/nd-broker-pids" 50 || ng "nd broker not started"
+    br="$(nd_pids | head -n 1)"
+    sleep 0.8
+    (( $(tracked_count) > n0 + 1 )) && ok "records continue past the job limit ($(tracked_count) > $((n0 + 1)))" || ng "count $(tracked_count)"
+    [[ "$(tracked_class "${br}")" == *"stop=supervisor_only"* ]] && ok "broker tracked at the limit" || ng "broker class $(tracked_class "${br}")"
+    [[ "$(self_val tracked_limit)" == job_limit_reached:* ]] && ok "limit recorded ($(self_val tracked_limit))" || ng "tracked_limit=$(self_val tracked_limit)"
+    run_np cleanup; expect_rc 0; expect_phase aborted; expect_no_iso; expect_no_daemons
+    expect_dead "${br}" "broker stopped at the limit"
+    end_case
+}
+
 t_help_and_args
 t_static
 t_prepare_normal
@@ -1375,6 +2945,48 @@ t_not_started
 t_stop_tracked_failures
 t_untrackable
 t_unreadable
+t_scan_pid_reuse
+t_login_preconditions
+t_login_detach_wait
+t_login_nodetach
+t_login_fail
+t_login_no_url
+t_login_timeout_limit
+t_login_term_ignored
+t_login_unknown_cleanup
+t_login_wait_interrupt
+t_login_interrupt_before_url
+t_login_result_files
+t_login_heartbeat_stale
+t_login_supervisor_killed
+t_cleanup_during_cli
+t_cleanup_during_login_cli
+t_cleanup_broker_term_ignored
+t_broker_holds_pipe
+t_activate_normal
+t_activate_failures
+t_activate_status_mismatch
+t_activate_interrupt
+t_verify_cases
+t_verify_license_file_only
+t_run_not_tty
+t_run_normal
+t_run_user_not_ready
+t_run_failure
+t_run_interrupt
+t_job_lock_contention
+t_job_existing_processes
+t_tracked_limit_refuse
+t_tracked_limit_hard
+t_tracked_oversize
+t_login_url_timeout_cli_alive
+t_login_wait_expiry_cli_alive
+t_login_interrupt_cli_alive
+t_stop_order_cli_broker
+t_stop_broker_respawn
+t_stop_cli_ignores_term
+t_nondumpable_unit
+t_nondumpable_activate
 
 echo
 echo "passed: ${PASSED}, failed: ${FAILED}"

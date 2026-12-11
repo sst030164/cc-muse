@@ -57,7 +57,9 @@ _probe_check_parents() {
     done
     if [[ -e "${PROBE_TESTS_ROOT}" ]]; then
         [[ -d "${PROBE_TESTS_ROOT}" ]] || _probe_fail "${PROBE_TESTS_ROOT} がディレクトリではありません" || return 1
-        [[ "$(realpath -e -- "${PROBE_TESTS_ROOT}")" == "${PROBE_TESTS_ROOT}" ]] \
+        local real
+        real="$(realpath -e -- "${PROBE_TESTS_ROOT}" || true)"
+        [[ "${real}" == "${PROBE_TESTS_ROOT}" ]] \
             || _probe_fail "${PROBE_TESTS_ROOT} の実体パスが一致しません" || return 1
     fi
     return 0
@@ -65,12 +67,14 @@ _probe_check_parents() {
 
 # 既存のディレクトリがライセンス確認用プロジェクトとして再利用できるか（変更はしない）
 _probe_check_existing() {
-    local dir="${PROBE_DIR}"
+    local dir="${PROBE_DIR}" real head
     [[ ! -L "${dir}" ]] || _probe_fail "ライセンス確認用プロジェクトのパスがシンボリックリンクです。変更しません: ${dir}" || return 1
     [[ -d "${dir}" ]] || _probe_fail "ライセンス確認用プロジェクトのパスにディレクトリ以外のものがあります。変更しません: ${dir}" || return 1
-    [[ "$(realpath -e -- "${dir}")" == "${dir}" ]] || _probe_fail "ライセンス確認用プロジェクトの実体パスが一致しません。変更しません: ${dir}" || return 1
-    if [[ -L "${dir}/${PROBE_MARKER}" || ! -f "${dir}/${PROBE_MARKER}" ]] \
-        || [[ "$(head -n 1 -- "${dir}/${PROBE_MARKER}" 2>/dev/null)" != "${PROBE_MARKER_HEADER}" ]]; then
+    real="$(realpath -e -- "${dir}" || true)"
+    [[ "${real}" == "${dir}" ]] || _probe_fail "ライセンス確認用プロジェクトの実体パスが一致しません。変更しません: ${dir}" || return 1
+    head=""
+    [[ -f "${dir}/${PROBE_MARKER}" && ! -L "${dir}/${PROBE_MARKER}" ]] && head="$(head -n 1 -- "${dir}/${PROBE_MARKER}" 2>/dev/null || true)"
+    if [[ -L "${dir}/${PROBE_MARKER}" || ! -f "${dir}/${PROBE_MARKER}" || "${head}" != "${PROBE_MARKER_HEADER}" ]]; then
         _probe_fail "既存のディレクトリにライセンス確認用プロジェクトの目印（${PROBE_MARKER}）がないため、使用・変更しません: ${dir}" || return 1
     fi
     [[ -f "${dir}/ProjectSettings/ProjectVersion.txt" && ! -L "${dir}/ProjectSettings" && ! -L "${dir}/ProjectSettings/ProjectVersion.txt" ]] \
