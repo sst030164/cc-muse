@@ -992,7 +992,7 @@ STEP 9-3b-3 で Unity CLI によるサインイン（`login`・`login-wait`）�
 **Unity CLI はすべてセッション監視プロセスの直接の子として起動する**（スクリプトから直接起動しない）。ライセンスの返却・`auth logout` は行わない。
 `restore_environment.sh` からはまだ呼び出されない（STEP 9-3b-4 で実装予定）。
 
-STEP 9-3b-3 の処理（`login` 以降）は、開発環境で Unity CLI のスタブを使ったテストだけを行っており、**実際の Unity CLI・Unity アカウントでは未検証**である（下記「Muse での実機確認（STEP 9-3b-3、未実施）」）。
+**STEP 9-3b-3 の Muse 実機検証は完了している**（2026-12-11、コミット `1975c96`。分割モードの `prepare`〜`verify` が全フェーズ 0 で `verified` に到達。下記「Muse 最終実機検証」を参照）。`run` による一括復旧は Muse で未検証。次の作業は STEP 9-3b-4（`restore_environment.sh` との統合）である。
 
 **STEP 9-3b-2 の実装と主要な Muse 実機検証は完了している**（2026-12-10、コミット `121810e`。prepare・別の実行セッションからの status・cleanup がすべて終了コード 0。下記「Muse 実機検証」を参照）。
 
@@ -1100,6 +1100,119 @@ scripts/tests/test_restore_unity_license.sh
 `/home/hatch/tools` がある環境（Muse）では実行を拒否する。
 Unity CLI（`/home/hatch/bin/unity-cli`）と `unity-run` はテスト用のルートに置くスタブで、実際の Unity アカウント・ライセンスは使わない。
 
+### Muse 最終実機検証（STEP 9-3b-3、2026-12-11、コミット `1975c96`）: 全フェーズ成功、`verified` に到達
+
+**STEP 9-3b-3（Unity ライセンス復旧の各サブコマンド）の Muse 実機検証は完了した。次の作業は STEP 9-3b-4（`restore_environment.sh` との統合）である。**
+
+検証対象の 6 ファイルは、すべてコミット `1975c96` と SHA256 が一致することを確認した。
+
+- `scripts/restore_unity_license.sh`
+- `scripts/lib/license_supervisor.py`
+- `scripts/lib/license_probe.sh`
+- `scripts/lib/common.sh`
+- `scripts/lib/process_check.sh`
+- `scripts/lib/owned_group.py`
+
+| フェーズ | 終了コード | 処理時間 |
+| --- | ---: | ---: |
+| 事前確認・旧セッションの履歴化 | 0 | 未計測 |
+| `restore_environment.sh --check-only` | 74（ライセンス無効） | 8 秒 |
+| `prepare` | 0 | 81 秒 |
+| `status` | 0 | 未計測 |
+| `login --user-ready --detach` | 0 | 2 秒 |
+| `login-wait` | 0 | 0 秒 |
+| `activate` | 0 | 8 秒 |
+| `status` | 0 | 未計測 |
+| `cleanup` | 0 | 2 秒 |
+| `verify` | 0 | 10 秒 |
+| `status` | 0 | 未計測 |
+| `cleanup` の再実行 | 0 | 未計測 |
+
+- 計測できた処理時間の合計は 111 秒である。ブラウザでのサインインにかかった時間と、未計測のフェーズは含まない。
+- 状態は `prepared` → `login_started` → `logged_in` → `activated` → `cleaned` → `verified` と遷移した。
+- `prepare` の開始から最終確認まで、VM 交換は発生しなかった。
+
+#### パッケージの自動導入（複数回の実機検証で成功）
+
+不足パッケージ（`gnome-keyring`・`libsecret-1-0`・`libsecret-tools`）の導入は、次の流れで複数回成功している。
+
+- 不足パッケージの検出
+- apt のロックとプロセスの確認
+- 30 秒間隔での連続解放の確認
+- `apt-get update`、`apt-get install`
+- 導入後の隔離環境の構築
+
+過去の実測では `apt-get update` に約 9 分半かかったケースもあり、正常に終了した。
+ただし、スクリプトの内部で実際に apt の競合が起きた場合の再試行の経路は、**Muse では未検証**である（コンテナのスタブでのみ確認）。
+
+#### 認証ブローカー（exe を読めない子孫への対応）の実測
+
+実際の Unity CLI が起動した認証ブローカーを、次の分類で追跡できた。
+
+- `role=broker`、`owner=descendant`、`ident=ok`
+- `exe_state=unreadable`、`pidfd=held`
+- `stop=supervisor_only`、`terminable=no`
+
+`owner=descendant` は、記録の時点で親（Unity CLI）が生存していたことを示す。
+
+`cleanup` では `SIGTERM -> pid=... role=broker (exe unreadable; identity and ownership re-verified; held pidfd)` に相当するログが出た。
+保持した pidfd からの SIGTERM で、ブローカーは正常に終了した。
+
+| 項目 | 修正前（`577b789`） | 修正後（`1975c96`） |
+| --- | --- | --- |
+| 分類 | exe unreadable により untrackable | 所有関係・同一性を確認済み |
+| pidfd | 保持しない | 保持する |
+| 停止 | シグナルを送らない | 監視プロセスが同じ pidfd で再確認してから SIGTERM |
+| cleanup | 88。ブローカーが残留 | 0。残留なし |
+
+- `ptrace_scope=1` のまま成功した。OS のセキュリティ設定（ptrace_scope・capability）は変更していない。
+- ブローカーの exe を読めない原因が dumpable フラグであるという点は、引き続き**推測**である（未確認）。
+
+#### verify の実測
+
+| 項目 | 結果 |
+| --- | --- |
+| Unity Editor の終了コード | 0 |
+| ライセンスエラー | なし |
+| `owned_group.py` による残留プロセスの処理 | 正常終了 |
+| ライセンスの判定 | valid |
+| `verify` の終了コード・状態 | 0、`verified` |
+| 処理時間 | 10 秒 |
+| ピークメモリ | 576 MiB |
+| 最小 MemAvailable | 469 MiB |
+
+専用の D-Bus・キーリング・認証ブローカーを削除したコールド状態で、Unity Editor がライセンスを認識した。
+
+以前の `verify` が終了コード 90 になったのは、検証用ディレクトリに `owned_group.py` を展開し忘れていたためである。
+実装の不具合ではなく、検証環境の依存ファイルの不足だった。
+**今後、検証用のコードを Muse に取得するときは、個別のファイルではなく、必要なディレクトリ単位（`scripts/` 全体など）で取得することを推奨する**（展開漏れを防ぐため）。
+
+#### 最終確認
+
+| 項目 | 結果 |
+| --- | --- |
+| 復旧関連プロセス・認証ブローカーの残留 | なし |
+| 隔離ディレクトリの残留・`cleanup_pending` | なし |
+| `cleanup` の再実行 | 0 |
+| 既存キーリングの変更 | なし（0 件） |
+| Unity ライセンスファイル | 保持 |
+| Git 作業ツリー | クリーン |
+| 既存の WebGL ZIP | SHA256 一致 |
+| ログへの秘密情報の混入 | なし |
+| `ptrace_scope` | 変更なし |
+
+#### 残る未検証事項・制約（今回の成功をもって合格とはしない）
+
+- `run` サブコマンドによる一括復旧の Muse 実機検証
+- `restore_environment.sh` との統合（STEP 9-3b-4）
+- 実際に apt の競合が起きた場合の再試行の経路
+- 既存のキーリング・D-Bus が存在する環境での非干渉
+- ライセンス有効化の上限に達した場合の実機での挙動
+- ライセンスの更新・長期利用時の挙動
+- 復旧処理の途中で VM 交換が起きた場合の制約
+- 監視プロセスの消失後は、exe を読めないプロセスを自動では停止できない（制約）
+- 所有関係の走査が原子的でないことによる制約（同じ clock tick 内の PID の再利用は区別できず、確認できなければ追跡不能として扱う）
+
 ### Muse 実機検証（PR #13、コミット `577b789`）: 認証・有効化は成功、cleanup が 88
 
 | 手順 | 結果 |
@@ -1146,15 +1259,17 @@ pidfd の取得に進まなかった（シグナルを送らない扱い）。cl
 **監視プロセスが消失した後**（`stop-tracked`）は、exe を読めないプロセスへ自動ではシグナルを送らない（結果 `exe_unreadable_no_signal`、88）。旧形式の追跡記録（分類のキーがないもの）は
 従来どおり `terminable` だけで判断し、後から停止を許可しない。名前・コマンドライン・SID・PGID の一致だけで停止を許可することはない。
 
-**現在 Muse に残っているセッション（旧形式の記録）**: 修正前に作られた記録では、ブローカー（PID 7756）は `untrackable` のままで、修正後の cleanup でも自動では停止しない（遡って許可しない）。
-完了させるには、利用者が `status` でブローカーの PID・開始時刻・コマンドラインを確認し、不要であることを確かめたうえで `kill -TERM 7756` で終了させ、`cleanup` を再実行する（スクリプトは自動で行わない）。
+**修正前に作られたセッション（旧形式の記録）**: ブローカーは `untrackable` のままで、修正後の cleanup でも自動では停止しない（遡って許可しない）。
+完了させるには、利用者がブローカーを確認して終了させ、`cleanup` を再実行する（スクリプトは自動で行わない）。
+`577b789` の検証で残ったセッションは、2026-12-11 の最終検証の事前確認で履歴化した（終了コード 0）。
 
 **検証（開発環境、コンテナ）**: `scripts/tests/test_restore_unity_license.sh` 108 ケース（既存 100 + 追加 8）PASS。追加ケースは監視プロセス・Unity CLI を CAP_SYS_PTRACE なし（`setpriv`）で動かし、
 スタブのブローカーが実際に `PR_SET_DUMPABLE=0` にするため、**exe の EACCES は実際のもの**である（模擬ではない）。PID の再利用・親の変化・pidfd の取得失敗・stat の読み取り不能・uid の不一致は
 関数の差し替え・テスト用の指定による**模擬**である。`test_restore_environment.sh` 880 PASS、`test_m0_isolation_check.sh` 26 PASS、`bash -n`・`shellcheck`・`py_compile` 問題なし。
 
-**Muse での再確認（未実施）**: 次回の VM 交換後に分割モードを再実行し、activate 中に起動したブローカーが `status` で `所有=adopted 同一性=ok exe=読み取り不能 pidfd=保持 停止=監視プロセスのみ` と表示され、
-`cleanup` が 0 になること（ログに `SIGTERM -> pid=... role=broker (exe unreadable; identity and ownership re-verified; held pidfd)`）、その後 `verify` が 0 になることを確認する。
+**Muse での再確認（2026-12-11、実施済み）**: 上記「Muse 最終実機検証」のとおり成功した。
+ブローカーは `owner=descendant`・`exe_state=unreadable`・`pidfd=held`・`stop=supervisor_only` として追跡された。
+`cleanup` は 0（保持した pidfd からの SIGTERM で終了）、`verify` は 0 だった。
 
 **残る制約**:
 - 監視プロセスが消失した後は、exe を読めないプロセスを自動では停止できない（手動での確認と `kill -TERM` が必要）
@@ -1285,12 +1400,12 @@ Unity ライセンス運用などは [docs/environment.md](docs/environment.md) 
 | Blender | 4.5.17 LTS 導入済み（ヘッドレス実行、bpy によるモデル生成、BLEND・FBX・PNG 出力を検証済み。VM 交換後もパイプラインから実行できることを確認） |
 | Blender サンプル（家） | Muse で実行確認済み |
 | Unity | 6000.3.10f1 導入済み（batchmode 実行、Package Manager、WebGL ビルドを検証済み） |
-| Unity ライセンス | Unity Personal 認証済み（VM 交換時は再認証が必要。2026-12-09 の VM 交換後に一時キーリング方式で再有効化済み） |
+| Unity ライセンス | Unity Personal 認証済み（VM 交換時は再認証が必要。2026-12-09 の VM 交換後に一時キーリング方式で再有効化済み。2026-12-11 に `restore_unity_license.sh` の分割モードで再有効化し、`verified` を確認） |
 | Blender → Unity 連携（FBX） | 検証済み（メッシュ 7 個・マテリアル 5 種類が一致、座標系・スケール正常） |
 | WebGL ビルド・表示 | 検証済み（テスト用プロジェクトの成果物を Windows PC の Chrome で表示を確認。本リポジトリのプロジェクトのビルドは成功、表示は未確認） |
 | Unity プロジェクト（リポジトリ） | `unity/` に雛形・`SampleHouseBuilder.cs`・Unity が生成した設定ファイル（`ProjectSettings` 一式、`packages-lock.json`）を反映済み。Muse の検証用コピーでコンパイル・シーン生成（正常系・異常系）を検証済み。`WebGLBuilder.cs` による WebGL ビルドを Muse で検証済み（2026-12-09） |
 | 一括実行パイプライン | `scripts/run_pipeline.sh` を Muse で正常系の一気通貫実行に成功（2026-12-09、351 秒）。認証ブローカー判定の修正版での再実行と異常系は未検証 |
 | Unity テスト用プロジェクト（Muse） | `/home/hatch/workspace/tests/cc-muse/` で FBX 連携・WebGL ビルドを検証済み |
 | 環境確認・ライセンス判定 | `scripts/restore_environment.sh` を実装（STEP 9-3b-1）。Muse 実機で検証済み（2026-12-10、段階 A〜C。ライセンス無効時に終了コード 74 で正しく判定。有効時の判定は未検証） |
-| ライセンス復旧セッションの準備・後片付け | `scripts/restore_unity_license.sh` の `prepare`・`status`・`cleanup` を実装（STEP 9-3b-2）。Muse 実機で検証済み（2026-12-10、`121810e`。隔離・I1〜I9・別の実行セッション間の監視プロセスの継続・SIGTERM による停止・隔離ディレクトリの削除に成功）。Unity CLI による認証・有効化（`login`・`login-wait`・`activate`）は PR #13 で Muse 実機の認証・有効化に成功。cleanup は exe を読めない認証ブローカーで 88 となり、修正済み（Muse で再確認待ち） |
+| ライセンス復旧セッションの準備・後片付け | `scripts/restore_unity_license.sh` の `prepare`・`status`・`cleanup` を実装（STEP 9-3b-2）。Muse 実機で検証済み（2026-12-10、`121810e`。隔離・I1〜I9・別の実行セッション間の監視プロセスの継続・SIGTERM による停止・隔離ディレクトリの削除に成功）。`login`・`login-wait`・`activate`・`cleanup`・`verify`（STEP 9-3b-3）は Muse 実機で全フェーズ成功（2026-12-11、`1975c96`。`verified` に到達、認証ブローカーは保持した pidfd で停止）。`run` の実機検証と `restore_environment.sh` との統合（STEP 9-3b-4）は未実施 |
 | Git LFS | 未設定 |
