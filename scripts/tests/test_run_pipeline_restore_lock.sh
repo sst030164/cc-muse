@@ -246,10 +246,13 @@ write_state() {
     chmod 0600 "${f}"
 }
 
+# 復旧セッションの状態ファイルと、そのディレクトリ（license-restore）の内容。
+# 親ディレクトリ（..、復旧の状態ディレクトリ）は除く: パイプラインが実行履歴・実行中の状態ファイルを書く（STEP 10-3a）ため
+# 更新時刻が変わり、ls は分単位で表示するので、実行が分の境界をまたぐと状態ファイルが変わっていなくても差分になる
 state_fingerprint() {
     local f; f="$(state_file)"
     if [[ -e "${f}" || -L "${f}" ]]; then stat -c '%a %s %Y %i' -- "${f}"; sha256sum <"${f}"; else echo none; fi
-    ls -la "$(dirname "${f}")" 2>/dev/null | sed 1d
+    ls -la "$(dirname "${f}")" 2>/dev/null | sed 1d | awk '$NF != ".."'
 }
 
 out_has() { grep -qF -- "$1" <<<"${OUT}" && ok "出力: $1" || ng "出力に「$1」がありません"; }
