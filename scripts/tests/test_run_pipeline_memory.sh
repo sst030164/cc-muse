@@ -576,7 +576,9 @@ if selected hold_cgroup_gone; then
     case_begin hold_cgroup_gone
     fake_all
     d='${R}/sys/fs/cgroup/cc-muse-test.slice'
-    printf 'fm_cg_events 0 0 3 0\nsleep 2\nmv %s/memory.events %s/ev.bak; mv %s/memory.current %s/cur.bak\nsleep 3\nmv %s/ev.bak %s/memory.events; mv %s/cur.bak %s/memory.current\nsleep 2\n' \
+    # memory.events の max は、増加の後に正常な値で増加がなければ解消する。消える直前まで増やし続け（0.3 秒ごと。サンプリングは 1 秒間隔）、
+    # 最後の増加の直後にファイルを移すことで、警告の発生中に読めなくなる状態を確実に作る
+    printf 'for i in 1 2 3 4 5 6 7; do fm_cg_events 0 0 "$i" 0; sleep 0.3; done\nfm_cg_events 0 0 8 0; mv %s/memory.events %s/ev.bak; mv %s/memory.current %s/cur.bak\nsleep 3\nmv %s/ev.bak %s/memory.events; mv %s/cur.bak %s/memory.current\nsleep 2\n' \
         "${d}" "${d}" "${d}" "${d}" "${d}" "${d}" "${d}" "${d}" >"${R}/plan.blender"
     run_pipeline
     rc_is 0
