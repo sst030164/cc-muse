@@ -286,12 +286,24 @@ stop_identity_fault() {
     return 1
 }
 
-# 起動したリーダーが、同じプロセスとして動いているか（PID・starttime・親・ゾンビでない）
-leader_is_ours() {
+# 起動したリーダーの状態（PID・starttime・親で同一性を確認する）
+#   0 = 同じプロセスとして動いている
+#   2 = 同じプロセスだが終了済み（ゾンビ。bash がまだ回収していない。シグナルの対象ではない）
+#   1 = 同一性を確認できない（識別情報を読めない・starttime や親が異なる・回収済み）
+leader_state() {
     [[ -n "${CHILD_PID}" && -n "${CHILD_START}" ]] || return 1
     stop_identity_fault && return 1
     proc_info "${CHILD_PID}" || return 1
-    [[ "${PI_STATE}" != Z* && "${PI_START}" == "${CHILD_START}" && "${PI_PPID}" == "$$" ]]
+    [[ "${PI_START}" == "${CHILD_START}" && "${PI_PPID}" == "$$" ]] || return 1
+    [[ "${PI_STATE}" != Z* ]] || return 2
+    return 0
+}
+
+# 起動したリーダーが、同じプロセスとして動いているか（PID・starttime・親・ゾンビでない）
+leader_is_ours() {
+    local rc=0
+    leader_state || rc=$?
+    (( rc == 0 ))
 }
 
 # 監視中のコマンドが動いているか（識別情報を記録できた場合は同一性で判定する）
@@ -339,6 +351,31 @@ verify_group() {
 
 members_text() { group_members "$1" | tr '\n' ' ' | sed 's/ *$//'; }
 
+# 停止を拒否した場合の診断（判定の後に呼ぶ。判定・シグナルの送信には影響しない）。
+#   起動時の記録（PID・PGID・starttime・親）と、対象の現在の識別情報をログに残す。コマンドライン引数は出力しない
+log_stop_diag() {
+    local pgid="${1:-}" p job=no known
+    child_job_running "${CHILD_PID:-}" && job=yes
+    err "停止の診断: 段階 ${STOP_PHASE:-不明}、このスクリプト PID $$（PGID ${SELF_PGID:-不明}）、記録: リーダー PID ${CHILD_PID:-なし}・starttime ${CHILD_START:-なし}・PGID ${CHILD_PGID:-なし}・記録済みメンバー ${#CHILD_KNOWN[@]} 件、リーダーは未回収の子プロセス: ${job}"
+    if [[ -n "${CHILD_PID:-}" ]]; then
+        if proc_info "${CHILD_PID}"; then
+            err "停止の診断: リーダー PID ${CHILD_PID}: 状態 ${PI_STATE}、親 ${PI_PPID}、PGID ${PI_PGRP}、SID ${PI_SID}、starttime ${PI_START}（記録 ${CHILD_START:-なし}）、UID ${PI_UID}"
+        else
+            err "停止の診断: リーダー PID ${CHILD_PID}: 識別情報を読めません（終了・回収済み、またはテスト用の失敗点）"
+        fi
+    fi
+    [[ -n "${pgid}" ]] || return 0
+    while read -r p _; do
+        [[ -n "${p}" ]] || continue
+        known="${CHILD_KNOWN[${p}]:-なし}"
+        if proc_info "${p}"; then
+            err "停止の診断: メンバー PID ${p}（$(cat -- "/proc/${p}/comm" 2>/dev/null || echo '?')）: 状態 ${PI_STATE}、親 ${PI_PPID}、PGID ${PI_PGRP}、SID ${PI_SID}、starttime ${PI_START}（記録 ${known}）、UID ${PI_UID}"
+        else
+            err "停止の診断: メンバー PID ${p}: 識別情報を読めません（記録 ${known}）"
+        fi
+    done <<<"$(group_members "${pgid}")"
+}
+
 # プロセスグループを停止する。リーダーが先に終了していても、同じグループに残った（記録済みのメンバーで同一性を確認できる）
 # プロセスを停止する。SIGTERM を送り、KILL_GRACE_SEC 秒以内に終了しなければ、同一性を再確認してから SIGKILL を送る。
 # 同一性を確認できない場合はシグナルを送らない。結果は STOP_RESULT・STOP_REMAINING
@@ -364,6 +401,7 @@ stop_group_impl() {
     if ! verify_group "${pgid}"; then
         err "プロセスグループ ${pgid} は起動したグループと同一であることを確認できないため、シグナルを送りません（${VERIFY_REASON}）。残っているプロセス: ${members}"
         STOP_RESULT="refused"; STOP_REMAINING="${members}"
+        log_stop_diag "${pgid}"
         return 0
     fi
 
@@ -380,6 +418,7 @@ stop_group_impl() {
         if ! verify_group "${pgid}"; then
             err "SIGTERM の後に残っているプロセスを、起動したグループと同一であると確認できないため、SIGKILL を送りません（${VERIFY_REASON}）: ${members}"
             STOP_RESULT="refused_kill"; STOP_REMAINING="${members}"
+            log_stop_diag "${pgid}"
             return 0
         fi
         warn "SIGTERM から ${KILL_GRACE_SEC} 秒以内に停止しなかったため SIGKILL を送ります: ${members}"
@@ -431,7 +470,7 @@ confirm_child() {
     return 2
 }
 stop_child_impl() {
-    local pid="${CHILD_PID}" pgid="${CHILD_PGID}" n skip_wait=0
+    local pid="${CHILD_PID}" pgid="${CHILD_PGID}" n skip_wait=0 lrc=0
     [[ -n "${pid}" || -n "${pgid}" ]] || return 0
     STOP_RESULT="none"; STOP_REMAINING=""
     # 起動直後（グループの確認の前）に中断された場合は、ここで確認する（回収前の子プロセスに限る）
@@ -441,11 +480,18 @@ stop_child_impl() {
     if [[ -n "${pgid}" ]]; then stop_group_impl "${pgid}"; fi
     STOP_PHASE="before_term"
     if [[ -n "${pid}" ]] && child_job_running "${pid}"; then
-        # リーダーがまだ回収されていない（グループの停止で終了しなかった、またはグループを確認できなかった）
-        if [[ "${STOP_RESULT}" == refused* || "${STOP_RESULT}" == unsafe ]] || ! leader_is_ours; then
+        # リーダーがまだ回収されていない（グループの停止で終了しなかった、終了直後で回収前、またはグループを確認できなかった）
+        lrc=0; leader_state || lrc=$?
+        # 確認の間に bash が回収した（終了した）場合は、識別情報を読めなくても残留ではない（その PID にはシグナルを送らない）
+        if (( lrc == 1 )) && ! child_job_running "${pid}"; then lrc=3; fi
+        if (( lrc == 2 || lrc == 3 )); then
+            # 終了済み（ゾンビで starttime・親が一致、または回収済み）。シグナルは送らず、下の wait で回収する
+            log "リーダー（PID ${pid}）は終了済みです（$( (( lrc == 2 )) && echo 回収前 || echo 回収済み)）。シグナルは送りません"
+        elif [[ "${STOP_RESULT}" == refused* || "${STOP_RESULT}" == unsafe ]] || (( lrc != 0 )); then
             if [[ "${STOP_RESULT}" != refused* ]]; then
                 err "PID ${pid} を起動した子プロセスと同一であると確認できないため、シグナルを送りません"
                 STOP_RESULT="refused"
+                log_stop_diag "${pgid}"
             fi
             STOP_REMAINING="${STOP_REMAINING:-${pid}}"
             skip_wait=1
@@ -459,13 +505,18 @@ stop_child_impl() {
                 sleep 0.1
             done
             if child_job_running "${pid}"; then
-                if leader_is_ours; then
+                lrc=0; leader_state || lrc=$?
+                if (( lrc == 1 )) && ! child_job_running "${pid}"; then lrc=3; fi
+                if (( lrc == 0 )); then
                     warn "リーダー（PID ${pid}）が SIGTERM で終了しないため SIGKILL を送ります"
                     kill -KILL "${pid}" 2>/dev/null || true
                     STOP_RESULT="kill"
+                elif (( lrc == 2 || lrc == 3 )); then
+                    log "リーダー（PID ${pid}）は SIGTERM で終了しました。SIGKILL は送りません"
                 else
                     err "SIGTERM の後、PID ${pid} を起動した子プロセスと同一であると確認できないため、SIGKILL を送りません"
                     STOP_RESULT="refused_kill"; STOP_REMAINING="${pid}"; skip_wait=1
+                    log_stop_diag "${pgid}"
                 fi
             fi
         fi
@@ -649,6 +700,7 @@ run_monitored() {
         stop_child
         LAST_STOP_RESULT="${STOP_RESULT:-none}"
         LAST_STOP_REMAINING="${STOP_REMAINING}"
+        log "停止処理の結果: STOP_RESULT=${LAST_STOP_RESULT}、STOP_REMAINING=${LAST_STOP_REMAINING:-なし}"
         LAST_STATUS="${EXIT_TIMEOUT}"
     else
         LAST_STATUS=0
@@ -1341,17 +1393,28 @@ ensure_history_file() {
 # 履歴に 1 行を追記する（失敗したら 1 を返す）。列は HISTORY_HEADER の順
 #   $1: event $2: run_id $3: boot_id $4: git_sha $5: result $6: exit_code $7: step $8: elapsed_sec
 #   $9: webgl_peak_mib $10: webgl_min_avail_mib $11: webgl_max_swap_mib $12: zip_sha256 $13: log_dir $14: detail
+#   失敗した場合は、失敗した確認・処理と理由を HISTORY_ERROR に残す（診断用。履歴の内容・追記する行は含めない）
+HISTORY_ERROR=""
 append_history() {
-    local line i
-    [[ -z "${TEST_ROOT}" || "${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}" != "history_$1" ]] || return 1   # テスト用の失敗点
+    local line i why
+    HISTORY_ERROR=""
+    if [[ -n "${TEST_ROOT}" && "${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}" == "history_$1" ]]; then   # テスト用の失敗点
+        HISTORY_ERROR="test_fault: テスト用の失敗点（history_$1）"; return 1
+    fi
     line="${HISTORY_VERSION}"$'\t'"$(tsv_value "$1")"$'\t'"$(tsv_value "$2")"$'\t'"$(now_iso)"
     for (( i = 3; i <= 14; i++ )); do
         line+=$'\t'"$(tsv_value "${!i:-}")"
     done
     # 追記の前に、置き換え・シンボリックリンク化されていないこと、内容が正しいことを再確認する
-    private_file_ok "${HISTORY_FILE}" 0 >/dev/null || return 1
-    validate_history >/dev/null || return 1
-    printf '%s\n' "${line}" >>"${HISTORY_FILE}" 2>/dev/null || return 1
+    if ! why="$(private_file_ok "${HISTORY_FILE}" 0)"; then
+        HISTORY_ERROR="private_file_ok: ${why:-理由不明}"; return 1
+    fi
+    if ! why="$(validate_history)"; then
+        why="${why//$'\n'/ }"; HISTORY_ERROR="validate_history: ${why:-理由不明}"; return 1
+    fi
+    if ! why="$( { printf '%s\n' "${line}" >>"${HISTORY_FILE}"; } 2>&1 )"; then
+        why="${why//$'\n'/ }"; HISTORY_ERROR="printf（追記）: ${why:-理由不明}"; return 1
+    fi
     return 0
 }
 
@@ -1488,7 +1551,7 @@ check_previous_run() {
         log "前回の実行（${PR_RUN_ID}）の未完了は既に履歴に記録されています（重複して記録しません）"
     else
         append_history interrupted "${PR_RUN_ID}" "${PR_BOOT}" "${PR_SHA}" "${reason}" - "${PR_STEP}" - - - - - "${PR_LOG}" "detected_by=${RUN_ID}" \
-            || fail_record "前回の実行（${PR_RUN_ID}）の未完了を履歴に記録できません: ${HISTORY_FILE}"
+            || fail_record "前回の実行（${PR_RUN_ID}）の未完了を履歴に記録できません（${HISTORY_ERROR:-理由不明}）: ${HISTORY_FILE}"
         log "前回の実行（${PR_RUN_ID}）の未完了を履歴に記録しました（${reason}）"
     fi
     add_note "前回の実行（${PR_RUN_ID}、最終ステップ ${PR_STEP}）は完了していません: ${detail}。前回のログ: ${PR_LOG}"
@@ -1511,7 +1574,7 @@ record_run_start() {
     if ! append_history start "${RUN_ID}" "${BOOT_ID_NOW}" - - - "${CURRENT_STEP}" 0 - - - - "${RUN_LOG_DIR}" ""; then
         # 状態ファイルは start の記録と対になるため、作成した直後のものに限り片付ける
         rm -f -- "${RUN_STATE_FILE}"
-        fail_record "実行履歴に start を記録できません: ${HISTORY_FILE}"
+        fail_record "実行履歴に start を記録できません（${HISTORY_ERROR:-理由不明}）: ${HISTORY_FILE}"
     fi
     RUN_STARTED=1
     log "実行履歴に記録しました（start）: ${HISTORY_FILE}"
@@ -1542,9 +1605,14 @@ record_run_end() {
     else
         # 状態ファイルに終了したことを残す（次回の実行で、履歴との不一致として確認を求める）
         RUN_STATE_PHASE="finished"; RUN_STATE_EXIT="${status}"
-        write_run_state || true
         err "実行履歴に end を記録できませんでした: ${HISTORY_FILE}（終了コード ${status} は変更しません。次回の実行で確認が必要です）"
-        add_note "実行履歴に end を記録できませんでした（${HISTORY_FILE}）"
+        err "end を記録できなかった理由: ${HISTORY_ERROR:-不明}"
+        if write_run_state; then
+            log "実行中の状態ファイルに終了（phase finished、終了コード ${status}）を残しました: ${RUN_STATE_FILE}"
+        else
+            err "実行中の状態ファイルにも終了を残せませんでした（前回の内容のまま残っています）: ${RUN_STATE_FILE}"
+        fi
+        add_note "実行履歴に end を記録できませんでした（${HISTORY_FILE}。理由: ${HISTORY_ERROR:-不明}）"
     fi
 }
 

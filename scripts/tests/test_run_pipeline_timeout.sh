@@ -51,6 +51,8 @@ trap cleanup_all EXIT
 #     escape  : 別のセッションに sleep を残してから（R/escaped.pid）、SIGTERM で終了する
 #     leader_exits : 同じグループに子プロセス（R/child.pid）を残し、2.5 秒後にリーダーだけが正常に終了する
 #     leader_dies_child_ignores : 同じグループに SIGTERM を無視する子プロセス（R/child.pid）を残し、リーダーは SIGTERM で終了する
+#     history_mode    : 履歴の権限を 0644 にしてから停止する（SIGTERM で終了する。end の記録の失敗を再現する）
+#     history_partial : 履歴に改行で終わらない行を追記してから停止する（SIGTERM で終了する。end の記録の失敗を再現する）
 #   停止した処理の PID を R/pid-<処理> に、停止し始めたことを R/hanging-<処理> に書く
 # ----------------------------------------------------------------------------
 STUB="${WORK}/stub"
@@ -81,6 +83,14 @@ hang_if_requested() {
             # リーダーは SIGTERM で終了し、同じグループの子プロセスは SIGTERM を無視する
             ( trap '' TERM; while :; do sleep 0.2; done ) </dev/null >/dev/null 2>&1 &
             echo $! >"${STUB_ROOT}/child.pid"
+            trap 'exit 143' TERM ;;
+        history_mode)
+            # 実行中に履歴の権限を 0644 にしてから、SIGTERM で終了する（end の記録の前の確認 private_file_ok で失敗させる）
+            chmod 644 "${STUB_ROOT}/home/hatch/workspace/state/cc-muse/pipeline-history.tsv"
+            trap 'exit 143' TERM ;;
+        history_partial)
+            # 実行中に履歴へ改行で終わらない行を書いてから、SIGTERM で終了する（validate_history で失敗させる）
+            printf 'partial' >>"${STUB_ROOT}/home/hatch/workspace/state/cc-muse/pipeline-history.tsv"
             trap 'exit 143' TERM ;;
     esac
     : >"${STUB_ROOT}/hanging-${what}"
@@ -173,9 +183,58 @@ wait_reaped() {
         sleep 0.1; n=$((n + 1))
     done
 }
+# このテストのスタブ（環境変数 STUB_ROOT が一致する、終了していないプロセス）を "PID PPID PGID 状態 コマンド名" で列挙する。
+# 環境変数で識別するため、無関係のプロセスは含まない（列挙だけで、シグナルは送らない）
+#   $1: exact（STUB_ROOT が $2 と一致）/ prefix（STUB_ROOT が $2 で始まる）
+stub_processes() {
+    local mode="$1" want="$2" d p st e hit
+    for d in /proc/[0-9]*; do
+        p="${d##*/}"
+        hit=0
+        while IFS= read -r -d '' e; do
+            [[ "${e}" == STUB_ROOT=* ]] || continue
+            e="${e#STUB_ROOT=}"
+            if [[ "${mode}" == exact && "${e}" == "${want}" ]] || [[ "${mode}" == prefix && "${e}" == "${want}"* ]]; then hit=1; fi
+            break
+        done 2>/dev/null <"${d}/environ"
+        (( hit == 1 )) || continue
+        st="$(ps -o stat= -p "${p}" 2>/dev/null | tr -d ' ')"
+        [[ -n "${st}" && "${st}" != Z* ]] || continue
+        ps -o pid=,ppid=,pgid=,stat=,comm= -p "${p}" 2>/dev/null
+    done
+}
+# ケースの終了時に、このケースのスタブが残っていないことを確認する（停止の後片付けの sleep 0.2 などが終わるまで最大 3 秒待つ）
+check_no_leftovers() {
+    local n=0 left
+    left="$(stub_processes exact "${R}")"
+    while [[ -n "${left}" ]] && (( n < 30 )); do sleep 0.1; n=$((n + 1)); left="$(stub_processes exact "${R}")"; done
+    if [[ -z "${left}" ]]; then ok "このケースのスタブは残っていない"; else ng "このケースのスタブが残っている:"; sed 's/^/      /' <<<"${left}"; fi
+}
+# 失敗したケースの調査用に、ログ・履歴・状態ファイル・プロセスの一覧を保存する（WORK は終了時に削除するため別の場所）
+KEEP_ROOT=""
+save_failure_logs() {
+    local dest
+    if [[ -z "${KEEP_ROOT}" ]]; then
+        KEEP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/ccpt-failed.XXXXXX")" || return 0
+    fi
+    dest="${KEEP_ROOT}/${CASE}"
+    mkdir -p "${dest}"
+    cp -a "${R}/all.out" "${R}/bg.out" "${dest}/" 2>/dev/null
+    cp -a "${R}"/pid-* "${R}"/hang-* "${R}"/hanging-* "${R}"/child.pid "${R}"/escaped.pid "${dest}/" 2>/dev/null
+    [[ -d "${LOGP}" ]] && cp -a "${LOGP}" "${dest}/logs" 2>/dev/null
+    [[ -d "${SD}" ]] && cp -a "${SD}" "${dest}/state" 2>/dev/null
+    {
+        echo "# このケースのスタブ（PID PPID PGID 状態 コマンド名）"
+        stub_processes exact "${R}"
+        echo "# 全プロセス"
+        ps -eo pid,ppid,pgid,sid,stat,etimes,comm 2>/dev/null
+    } >"${dest}/processes.txt"
+    echo "  失敗したケースのログを保存しました: ${dest}"
+}
 case_end() {
     wait_reaped
-    if (( CASE_FAILED == 0 )); then PASSED=$((PASSED + 1)); else FAILED=$((FAILED + 1)); FAILED_NAMES+=("${CASE}"); fi
+    check_no_leftovers
+    if (( CASE_FAILED == 0 )); then PASSED=$((PASSED + 1)); else FAILED=$((FAILED + 1)); FAILED_NAMES+=("${CASE}"); save_failure_logs; fi
 }
 selected() { [[ -z "${FILTER}" || ",${FILTER}," == *",$1,"* ]]; }
 
@@ -277,6 +336,8 @@ expect_timeout() {
     [[ "$(hist_field "${id}" end 7)" == failure && "$(hist_field "${id}" end 8)" == 67 ]] && ok "履歴: failure・67" || ng "履歴: $(hist_field "${id}" end 7)/$(hist_field "${id}" end 8)"
     [[ "$(hist_field "${id}" end 9)" == "${step}" ]] && ok "履歴: ステップ ${step}" || ng "履歴のステップ: $(hist_field "${id}" end 9)"
     [[ "$(hist_field "${id}" end 16)" == - ]] && ok "履歴: シグナルによる中断ではない" || ng "履歴の detail: $(hist_field "${id}" end 16)"
+    out_has "実行履歴に記録しました（end、failure、終了コード 67）"
+    out_lacks "実行履歴に end を記録できませんでした"
     elapsed="$(grep -oE "タイムアウト: ${step}（上限 ${limit} 秒、経過 [0-9]+ 秒" <<<"${OUT}" | head -n 1 | grep -oE '経過 [0-9]+' | grep -oE '[0-9]+')"
     [[ -n "${elapsed}" ]] && (( elapsed >= limit && elapsed <= limit + 3 )) && ok "経過時間 ${elapsed} 秒（上限 ${limit} 秒）" || ng "経過時間: ${elapsed:-不明}"
     [[ ! -e "${STATE}" ]] && ok "pipeline-current.state を片付けた" || ng "状態ファイルが残っている"
@@ -320,6 +381,8 @@ timeout_case() {
     run_pipeline
     EXTRA_ENV=()
     expect_timeout "${step}" 2 "SIGTERM で停止した（SIGKILL は送っていない）"
+    out_has "停止処理の結果: STOP_RESULT=term、STOP_REMAINING=なし"
+    out_lacks "停止の診断:"
     # 経路の確認: プロセスグループの停止で終了し、リーダーの直接停止は行っていない。SIGKILL を送らない
     out_has "のプロセスを停止します"
     out_lacks "直接停止します"
@@ -600,6 +663,89 @@ if selected after_timeout_rerun; then
     out_lacks "実行履歴の内容が不正です"
     [[ "$(awk -F'\t' 'NR > 1 && $2 == "end"' "${HIST}" | wc -l)" == 2 ]] && ok "end が 2 件" || ng "end の件数"
     case_end
+fi
+
+# ----------------------------------------------------------------------------
+# ZIP 作成のタイムアウトの重点確認（停止・同一性・end の記録・残留プロセス）
+# ----------------------------------------------------------------------------
+# ZIP: SIGTERM を無視する → SIGKILL で停止し、end を記録する
+if selected zip_sigkill; then
+    case_begin zip_sigkill
+    echo ignore >"${R}/hang-zip"
+    EXTRA_ENV=(CC_MUSE_TIMEOUT_ZIP_SEC=2)
+    run_pipeline
+    EXTRA_ENV=()
+    expect_timeout "7. ZIP 作成" 2 "SIGTERM から 15 秒以内に停止しなかったため SIGKILL で停止した"
+    out_has "停止処理の結果: STOP_RESULT=kill、STOP_REMAINING=なし"
+    pid_gone "${R}/pid-zip" "SIGTERM を無視した ZIP 作成"
+    [[ ! -e "${H}/workspace/output/cc-muse/unity/.sample-house-webgl.zip.tmp" ]] && ok "一時 ZIP は残っていない" || ng "一時 ZIP が残っている"
+    case_end
+fi
+
+# ZIP: 停止対象の同一性を確認できない → シグナルを送らず、停止未完了と残留を記録し、end は通常どおり記録する
+if selected zip_identity_refused; then
+    case_begin zip_identity_refused
+    echo term >"${R}/hang-zip"
+    EXTRA_ENV=(CC_MUSE_TIMEOUT_ZIP_SEC=2 CC_MUSE_PIPELINE_TEST_FAIL_AT=leader_reused_before_stop)
+    run_pipeline
+    EXTRA_ENV=()
+    expect_refused "7. ZIP 作成" 2 "停止対象が起動したプロセス（グループ）と同一であることを確認できないため、シグナルを送らなかった"
+    out_lacks "のプロセスを停止します"
+    out_has "停止処理の結果: STOP_RESULT=refused、STOP_REMAINING="
+    out_has "停止の診断: 段階 before_term"
+    out_has "停止の診断: メンバー PID $(cat "${R}/pid-zip" 2>/dev/null)"
+    still_alive "${R}/pid-zip" "ZIP 作成のスタブ"
+    kill_own_stub "${R}/pid-zip"
+    case_end
+fi
+
+# ZIP のタイムアウトで end を記録できない場合: 終了コード 67 は変えず、状態ファイルに終了（finished・67）を残し、
+# 理由をログに出す。次回の実行は 60 で停止して確認を求める
+#   zip_end_fail_case <名前> <スタブの動作> <追加の環境変数> <理由の文言>
+zip_end_fail_case() {
+    local name="$1" mode="$2" extra="$3" reason="$4" id
+    selected "${name}" || return 0
+    case_begin "${name}"
+    echo "${mode}" >"${R}/hang-zip"
+    EXTRA_ENV=(CC_MUSE_TIMEOUT_ZIP_SEC=2)
+    [[ -n "${extra}" ]] && EXTRA_ENV+=("${extra}")
+    run_pipeline
+    EXTRA_ENV=()
+    rc_is 67
+    out_has "タイムアウト: 7. ZIP 作成 が上限 2 秒を超えました"
+    out_has "停止処理の結果: STOP_RESULT=term、STOP_REMAINING=なし"
+    out_has "実行履歴に end を記録できませんでした"
+    out_has "end を記録できなかった理由: ${reason}"
+    out_has "実行中の状態ファイルに終了（phase finished、終了コード 67）を残しました"
+    summary_has "実行履歴に end を記録できませんでした"
+    id="$(last_run_id)"
+    [[ "$(hist_count "${id}" end)" == 0 ]] && ok "履歴に end がない" || ng "履歴に end がある"
+    [[ -f "${STATE}" ]] && grep -q $'^phase\tfinished$' "${STATE}" && grep -q $'^exit_code\t67$' "${STATE}" \
+        && grep -q $'^step\t7. ZIP 作成$' "${STATE}" && grep -q "^run_id	${id}$" "${STATE}" \
+        && ok "状態ファイルを保持（finished・67・7. ZIP 作成）" || ng "状態ファイル: $(tr '\t\n' '= ' <"${STATE}" 2>/dev/null)"
+    mode_is "${STATE}" 600
+    pid_gone "${R}/pid-zip" "ZIP 作成"
+    locks_free
+    # 次回の実行は、履歴と状態ファイルの不一致として 60 で停止する（自動では削除・上書きしない）
+    rm -f "${R}/hang-zip"
+    run_pipeline
+    rc_is 60
+    [[ -f "${STATE}" ]] && ok "状態ファイルは削除されていない" || ng "状態ファイルが削除された"
+    case_end
+}
+zip_end_fail_case zip_end_fail_fault term CC_MUSE_PIPELINE_TEST_FAIL_AT=history_end "test_fault: テスト用の失敗点（history_end）"
+zip_end_fail_case zip_end_fail_mode history_mode "" "private_file_ok: 権限が 0600 ではありません（644）"
+zip_end_fail_case zip_end_fail_partial history_partial "" "validate_history: 最後の行が改行で終わっていません"
+
+# テスト全体で、このテストのスタブが残っていない
+echo "== no_leftovers_at_end"
+LEFT_ALL="$(stub_processes prefix "${WORK}/")"
+if [[ -z "${LEFT_ALL}" ]]; then
+    echo "  ok: テストのスタブは残っていない"
+else
+    echo "  NG: テストのスタブが残っている（シグナルは送っていません。ps で確認してください）:"
+    sed 's/^/      /' <<<"${LEFT_ALL}"
+    FAILED=$((FAILED + 1)); FAILED_NAMES+=("no_leftovers_at_end")
 fi
 
 echo
