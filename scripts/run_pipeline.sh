@@ -738,29 +738,37 @@ fmt_pct100() { if is_uint "${1:-}"; then printf '%d.%02d%%' "$(( $1 / 100 ))" "$
 
 # cgroup v2 のメモリの統計を読む（CGROUP_MEM_DIR がある場合だけ。KiB・件数）
 #   memory.current・memory.peak（ない版もある）・memory.max（max は上限なし）・memory.swap.current・memory.events（oom・oom_kill・max・high）
-#   戻り値: 0 = 読めた / 1 = 取得できない環境 / 2 = 値が不正（MS_CG_REASON に理由。読めた値は使う）
+#   戻り値: 0 = 読めた / 1 = 取得できない環境 / 2 = 値が不正、または読めないファイルがある（MS_CG_REASON に理由。読めた値は使う）
+#   事前確認の時点であったファイル（CG_PRESENT）が実行中に読めなくなった場合（cgroup の削除・移動など）は、「値が不正」と分けて「読めません」と報告する
+declare -A CG_PRESENT=()
 MS_CG_CURRENT=""; MS_CG_PEAK=""; MS_CG_MAX=""; MS_CG_SWAP=""; MS_CG_OOM=""; MS_CG_OOM_KILL=""; MS_CG_EV_MAX=""; MS_CG_EV_HIGH=""; MS_CG_REASON=""
 mem_read_cgroup() {
-    local d="${CGROUP_MEM_DIR}" v k n bad=""
+    local d="${CGROUP_MEM_DIR}" v k n f bad="" gone=""
     MS_CG_CURRENT=""; MS_CG_PEAK=""; MS_CG_MAX=""; MS_CG_SWAP=""; MS_CG_OOM=""; MS_CG_OOM_KILL=""; MS_CG_EV_MAX=""; MS_CG_EV_HIGH=""; MS_CG_REASON=""
     [[ -n "${d}" ]] || return 1
+    # memory.current は必須。ほかは、あるものだけ読む（事前確認の時点であったものが読めなければ報告する）
+    for f in memory.current memory.peak memory.max memory.swap.current memory.events; do
+        if [[ ! -r "${d}/${f}" ]]; then
+            [[ "${f}" == memory.current || -n "${CG_PRESENT[${f}]:-}" ]] && gone+=" ${f}"
+        fi
+    done
     v=""; { IFS= read -r v <"${d}/memory.current"; } 2>/dev/null || true
-    if is_uint "${v}"; then MS_CG_CURRENT="$(( 10#${v} / 1024 ))"; else bad+=" memory.current"; fi
-    if [[ -e "${d}/memory.peak" ]]; then
+    if is_uint "${v}"; then MS_CG_CURRENT="$(( 10#${v} / 1024 ))"; elif [[ -r "${d}/memory.current" ]]; then bad+=" memory.current"; fi
+    if [[ -r "${d}/memory.peak" ]]; then
         v=""; { IFS= read -r v <"${d}/memory.peak"; } 2>/dev/null || true
         if is_uint "${v}"; then MS_CG_PEAK="$(( 10#${v} / 1024 ))"; else bad+=" memory.peak"; fi
     fi
-    if [[ -e "${d}/memory.max" ]]; then
+    if [[ -r "${d}/memory.max" ]]; then
         v=""; { IFS= read -r v <"${d}/memory.max"; } 2>/dev/null || true
         if [[ "${v}" == max ]]; then MS_CG_MAX="上限なし"
         elif is_uint "${v}"; then MS_CG_MAX="$(fmt_kib "$(( 10#${v} / 1024 ))")"
         else bad+=" memory.max"; fi
     fi
-    if [[ -e "${d}/memory.swap.current" ]]; then
+    if [[ -r "${d}/memory.swap.current" ]]; then
         v=""; { IFS= read -r v <"${d}/memory.swap.current"; } 2>/dev/null || true
         if is_uint "${v}"; then MS_CG_SWAP="$(( 10#${v} / 1024 ))"; else bad+=" memory.swap.current"; fi
     fi
-    if [[ -e "${d}/memory.events" ]]; then
+    if [[ -r "${d}/memory.events" ]]; then
         while read -r k n _ || [[ -n "${k}" ]]; do
             case "${k}" in
                 oom|oom_kill|max|high)
@@ -774,7 +782,9 @@ mem_read_cgroup() {
             esac
         done 2>/dev/null <"${d}/memory.events" || true
     fi
-    if [[ -n "${bad}" ]]; then MS_CG_REASON="値が不正:${bad}"; return 2; fi
+    if [[ -n "${gone}" ]]; then MS_CG_REASON="読めません:${gone}（実行中に cgroup が削除・移動された可能性があります）"; fi
+    if [[ -n "${bad}" ]]; then MS_CG_REASON+="${MS_CG_REASON:+。}値が不正:${bad}"; fi
+    [[ -z "${MS_CG_REASON}" ]] || return 2
     return 0
 }
 
@@ -833,7 +843,11 @@ mem_sources_init() {
     else
         CGROUP_MEM_REASON="${cgfile} を読めません"
     fi
+    CG_PRESENT=()
     if [[ -n "${CGROUP_MEM_DIR}" ]]; then
+        for line in memory.peak memory.max memory.swap.current memory.events; do
+            [[ -r "${CGROUP_MEM_DIR}/${line}" ]] && CG_PRESENT[${line}]=1
+        done
         rc=0; mem_read_cgroup || rc=$?
         log "cgroup v2（メモリ）: ${CGROUP_MEM_DIR} を記録します（$(mem_cgroup_text)）"
         (( rc != 2 )) || warn "cgroup v2（メモリ）: ${MS_CG_REASON}。不正な値は使わずに続けます"
@@ -899,13 +913,15 @@ mem_step_begin() {
 mem_invalid_once() {
     [[ -n "${MEMW_INVALID[$1]:-}" ]] && return 0
     MEMW_INVALID[$1]=1
-    warn "メモリの診断: $2。この値は使わずに続けます（処理は継続します）"
+    warn "メモリの診断: $2。この値は使わずに続けます（この値による警告の判定は、正常な値を読めるまで保留します。処理は継続します）"
 }
 
 # 警告を出すか（同じ種類は、条件が続く間 MEM_WARN_REPEAT_SEC 秒に 1 回まで。0 は再通知しない）
-#   $1: 種類 $2: 条件が成り立つか（1/0） $3: 警告の理由 $4: 経過秒 $5: 監視対象の RSS（KiB）
+#   $1: 種類 $2: 条件の判定（1 = 成り立つ / 0 = 正常な値で成り立たない / 2 = 値が不明（読めない・不正）） $3: 警告の理由 $4: 経過秒 $5: 監視対象の RSS（KiB）
+#   値が不明の場合は判定を保留する（発生中の警告を解消とせず、新しい警告も出さない）。解消は、正常な値で条件が成り立たない場合だけ
 mem_warn_eval() {
     local kind="$1" cond="$2" reason="$3" elapsed="$4" rss="$5" now="${EPOCHSECONDS:-0}" last
+    (( cond != 2 )) || return 0
     if (( cond == 0 )); then
         if [[ -n "${MEMW_ACTIVE[${kind}]:-}" ]]; then
             unset "MEMW_ACTIVE[${kind}]"
@@ -928,8 +944,9 @@ mem_warn_eval() {
 # 1 回のサンプリング（run_monitored の毎秒の処理から呼ぶ。MS_AVAIL・MS_SWAP_USED は読み取り済み）
 #   $1: 経過秒 $2: 監視対象の RSS（KiB）
 mem_step_sample() {
-    local elapsed="$1" rss="$2" rc cond
+    local elapsed="$1" rss="$2" rc cond cg_rc=1
     [[ -n "${MS_AVAIL}" ]] || mem_invalid_once meminfo "${MEMINFO_FILE} の MemAvailable を読めないか、値が不正です"
+    [[ -n "${MS_SWAP_USED}" ]] || mem_invalid_once swap "${MEMINFO_FILE} の SwapTotal・SwapFree を読めないか、値が不正です"
     if (( PSI_AVAILABLE == 1 )); then
         rc=0; mem_read_psi || rc=$?
         if (( rc == 0 )); then
@@ -940,28 +957,45 @@ mem_step_sample() {
         fi
     fi
     if [[ -n "${CGROUP_MEM_DIR}" ]]; then
-        rc=0; mem_read_cgroup || rc=$?
-        (( rc != 2 )) || mem_invalid_once cgroup "cgroup v2（メモリ）: ${MS_CG_REASON}"
+        cg_rc=0; mem_read_cgroup || cg_rc=$?
+        (( cg_rc != 2 )) || mem_invalid_once cgroup "cgroup v2（メモリ）: ${MS_CG_REASON}"
         if [[ -n "${MS_CG_CURRENT}" ]] && { [[ -z "${MEMW_CG_CURRENT_MAX}" ]] || (( MS_CG_CURRENT > MEMW_CG_CURRENT_MAX )); }; then MEMW_CG_CURRENT_MAX="${MS_CG_CURRENT}"; fi
     fi
-    # 警告の判定
+    # 警告の判定（値が不明なら 2 = 保留。無効にした警告は 0）
     cond=0
-    if (( MEM_LOW_AVAIL_MIB > 0 )) && [[ -n "${MS_AVAIL}" ]] && (( MS_AVAIL < MEM_LOW_AVAIL_MIB * 1024 )); then cond=1; fi
+    if (( MEM_LOW_AVAIL_MIB > 0 )); then
+        if [[ -z "${MS_AVAIL}" ]]; then cond=2; elif (( MS_AVAIL < MEM_LOW_AVAIL_MIB * 1024 )); then cond=1; fi
+    fi
     mem_warn_eval low_avail "${cond}" "MemAvailable が ${MEM_LOW_AVAIL_MIB} MiB 未満" "${elapsed}" "${rss}"
     cond=0
-    if (( MEM_SWAP_GROWTH_MIB > 0 )) && [[ -n "${MS_SWAP_USED}" && -n "${MEMW_SWAP_START}" ]] && (( MS_SWAP_USED - MEMW_SWAP_START >= MEM_SWAP_GROWTH_MIB * 1024 )); then cond=1; fi
+    if (( MEM_SWAP_GROWTH_MIB > 0 )); then
+        # ステップの開始時に読めなかった場合は、最初に読めた値を基準にする
+        [[ -n "${MEMW_SWAP_START}" ]] || MEMW_SWAP_START="${MS_SWAP_USED}"
+        if [[ -z "${MS_SWAP_USED}" ]]; then cond=2; elif (( MS_SWAP_USED - MEMW_SWAP_START >= MEM_SWAP_GROWTH_MIB * 1024 )); then cond=1; fi
+    fi
     mem_warn_eval swap_growth "${cond}" "スワップ使用量がステップの開始から ${MEM_SWAP_GROWTH_MIB} MiB 以上増加" "${elapsed}" "${rss}"
     cond=0
-    if (( MEM_PSI_SOME_AVG10_PCT > 0 )) && [[ -n "${MS_PSI_SOME}" ]] && (( MS_PSI_SOME >= MEM_PSI_SOME_AVG10_PCT * 100 )); then cond=1; fi
+    if (( MEM_PSI_SOME_AVG10_PCT > 0 && PSI_AVAILABLE == 1 )); then
+        if [[ -z "${MS_PSI_SOME}" ]]; then cond=2; elif (( MS_PSI_SOME >= MEM_PSI_SOME_AVG10_PCT * 100 )); then cond=1; fi
+    fi
     mem_warn_eval psi "${cond}" "PSI some avg10 が ${MEM_PSI_SOME_AVG10_PCT}% 以上" "${elapsed}" "${rss}"
     # cgroup の oom_kill・max は、前回の確認から増えた場合に警告する（増えるたびに 1 回。間隔の制限も同じ）
+    #   読めない場合は保留（前回の値を保ち、解消としない）。基準がない場合は最初に読めた値を基準にする
     cond=0
-    if [[ -n "${MS_CG_OOM_KILL}" && -n "${MEMW_CG_OOM_KILL_SEEN}" ]] && (( MS_CG_OOM_KILL > MEMW_CG_OOM_KILL_SEEN )); then cond=1; MEMW_CG_OOM_KILL_SEEN="${MS_CG_OOM_KILL}"; fi
+    if [[ -n "${CGROUP_MEM_DIR}" ]]; then
+        if [[ -z "${MS_CG_OOM_KILL}" ]]; then cond=2
+        elif [[ -z "${MEMW_CG_OOM_KILL_SEEN}" ]]; then MEMW_CG_OOM_KILL_SEEN="${MS_CG_OOM_KILL}"
+        elif (( MS_CG_OOM_KILL > MEMW_CG_OOM_KILL_SEEN )); then cond=1; MEMW_CG_OOM_KILL_SEEN="${MS_CG_OOM_KILL}"; fi
+    fi
     if (( cond == 1 )) || [[ -n "${MEMW_ACTIVE[cgroup_oom_kill]:-}" ]]; then
         mem_warn_eval cgroup_oom_kill "${cond}" "cgroup の OOM killer の記録（memory.events oom_kill）が増加" "${elapsed}" "${rss}"
     fi
     cond=0
-    if [[ -n "${MS_CG_EV_MAX}" && -n "${MEMW_CG_MAX_SEEN}" ]] && (( MS_CG_EV_MAX > MEMW_CG_MAX_SEEN )); then cond=1; MEMW_CG_MAX_SEEN="${MS_CG_EV_MAX}"; fi
+    if [[ -n "${CGROUP_MEM_DIR}" ]]; then
+        if [[ -z "${MS_CG_EV_MAX}" ]]; then cond=2
+        elif [[ -z "${MEMW_CG_MAX_SEEN}" ]]; then MEMW_CG_MAX_SEEN="${MS_CG_EV_MAX}"
+        elif (( MS_CG_EV_MAX > MEMW_CG_MAX_SEEN )); then cond=1; MEMW_CG_MAX_SEEN="${MS_CG_EV_MAX}"; fi
+    fi
     if (( cond == 1 )) || [[ -n "${MEMW_ACTIVE[cgroup_max]:-}" ]]; then
         mem_warn_eval cgroup_max "${cond}" "cgroup のメモリの上限に到達（memory.events max が増加）" "${elapsed}" "${rss}"
     fi

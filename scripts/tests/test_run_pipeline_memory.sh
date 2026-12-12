@@ -497,6 +497,99 @@ if selected failure_without_oom; then
 fi
 
 # ----------------------------------------------------------------------------
+# 警告の発生 → 読み取りの失敗・不正な値（判定を保留し、解消としない）→ 正常な値で継続・解消
+# ----------------------------------------------------------------------------
+# 解消の記録が 1 回だけで、その時点の値が正常な値であること（$1: 理由 $2: 解消の行に含まれるべき文字列）
+resolved_once_with() {
+    local lines n
+    lines="$(grep -F -- "メモリ警告の解消（$1）" <<<"${OUT}" || true)"
+    n="$(grep -c . <<<"${lines}" || true)"
+    [[ -z "${lines}" ]] && n=0
+    [[ "${n}" == 1 ]] && ok "解消は 1 回だけ（$1）" || ng "解消の回数: ${n}（$1）"
+    grep -qF -- "$2" <<<"${lines}" && ok "解消は正常な値で判定（$2）" || ng "解消の行に「$2」がない: ${lines}"
+    ! grep -qF -- "取得できません" <<<"${lines}" && ok "読めない値で解消していない" || ng "読めない値で解消している: ${lines}"
+}
+# 解消が、値を再び読めるようになった後（ステップの開始から $2 秒以降）であること
+resolved_after() {
+    local sec
+    sec="$(grep -F -- "メモリ警告の解消（$1）" <<<"${OUT}" | sed -n 's/.*の開始から \([0-9][0-9]*\) 秒.*/\1/p' | head -n 1)"
+    [[ -n "${sec}" ]] && (( sec >= $2 )) && ok "解消は値を読めるようになった後（${sec} 秒 >= $2 秒）" || ng "解消が早い、またはない（${sec:-なし} 秒。期待 $2 秒以降）"
+}
+# 読めない間に解消が記録されていないこと（読めない値の警告の後、正常な値の前に解消がない）
+no_resolve_while_unknown() {
+    awk -v inv="$1" -v res="メモリ警告の解消（$2）" -v okv="$3" '
+        index($0, inv) { seen_inv = 1 }
+        index($0, res) && index($0, okv) { seen_ok = 1; next }
+        seen_inv && !seen_ok && index($0, res) { bad = 1 }
+        END { exit (bad || !seen_inv) }' <<<"${OUT}" \
+        && ok "読めない間は判定を保留（解消としない）" || ng "読めない間に解消した、または読めない値の警告がない"
+}
+
+if selected hold_low_avail; then
+    case_begin hold_low_avail
+    fake_all
+    # 低下（警告）→ MemAvailable が不正 3 秒 → 低下が続く → 正常な値（解消）
+    printf 'fm_meminfo 102400\nsleep 2\nfm_meminfo_raw "MemAvailable: x kB\nSwapTotal: 2097152 kB\nSwapFree: 2097152 kB\n"\nsleep 3\nfm_meminfo 102400\nsleep 2\nfm_meminfo %s\nsleep 2\n' "${NORMAL_AVAIL}" >"${R}/plan.blender"
+    run_pipeline
+    rc_is 0
+    [[ "$(out_count "メモリ警告（MemAvailable が 256 MiB 未満）")" == 1 ]] && ok "警告は 1 回だけ（保留の後も重複しない）" || ng "警告の回数: $(out_count "メモリ警告（MemAvailable が 256 MiB 未満）")"
+    out_has "メモリの診断: ${R}/proc/meminfo の MemAvailable を読めないか、値が不正です。この値は使わずに続けます（この値による警告の判定は、正常な値を読めるまで保留します。"
+    no_resolve_while_unknown "MemAvailable を読めないか" "MemAvailable が 256 MiB 未満" "MemAvailable 2049 MiB"
+    resolved_once_with "MemAvailable が 256 MiB 未満" "MemAvailable 2049 MiB（${NORMAL_AVAIL} KiB）"
+    case_end
+fi
+
+if selected hold_swap_growth; then
+    case_begin hold_swap_growth
+    fake_all
+    # スワップの増加（警告）→ SwapFree が不正 3 秒 → 正常な値（増加なし。解消）
+    printf 'fm_meminfo %s 2097152 1789952\nsleep 2\nfm_meminfo_raw "MemAvailable: %s kB\nSwapTotal: 2097152 kB\nSwapFree: x kB\n"\nsleep 3\nfm_meminfo %s\nsleep 2\n' "${NORMAL_AVAIL}" "${NORMAL_AVAIL}" "${NORMAL_AVAIL}" >"${R}/plan.blender"
+    run_pipeline
+    rc_is 0
+    [[ "$(out_count "メモリ警告（スワップ使用量がステップの開始から 256 MiB 以上増加）")" == 1 ]] && ok "警告は 1 回だけ" || ng "警告の回数: $(out_count "メモリ警告（スワップ使用量がステップの開始から 256 MiB 以上増加）")"
+    out_has "メモリの診断: ${R}/proc/meminfo の SwapTotal・SwapFree を読めないか、値が不正です"
+    no_resolve_while_unknown "SwapTotal・SwapFree を読めないか" "スワップ使用量がステップの開始から 256 MiB 以上増加" "スワップ使用量 0 MiB"
+    resolved_once_with "スワップ使用量がステップの開始から 256 MiB 以上増加" "スワップ使用量 0 MiB（0 KiB）"
+    case_end
+fi
+
+if selected hold_psi; then
+    case_begin hold_psi
+    fake_all
+    # PSI の上昇（警告）→ PSI が不正 3 秒 → PSI がない 2 秒 → 正常な値（解消）
+    printf 'fm_psi 25.00 5.00\nsleep 2\nfm_psi_raw "some avg10=abc avg60=1.00 avg300=0.00 total=1\n"\nsleep 3\nrm -f "${R}/proc/pressure/memory"\nsleep 2\nfm_psi 0.00 0.00\nsleep 2\n' >"${R}/plan.blender"
+    run_pipeline
+    rc_is 0
+    [[ "$(out_count "メモリ警告（PSI some avg10 が 10% 以上）")" == 1 ]] && ok "警告は 1 回だけ" || ng "警告の回数: $(out_count "メモリ警告（PSI some avg10 が 10% 以上）")"
+    out_has "メモリの診断: PSI（メモリ）: ${R}/proc/pressure/memory の some の値が不正です"
+    no_resolve_while_unknown "メモリの診断: PSI（メモリ）:" "PSI some avg10 が 10% 以上" "開始から"
+    resolved_once_with "PSI some avg10 が 10% 以上" "MemAvailable 2049 MiB"
+    resolved_after "PSI some avg10 が 10% 以上" 7
+    # 解消は PSI を再び読めた後（memory-samples.tsv で、解消の前の不明な区間に PSI の値がないこと）
+    f="$(last_log_dir)/memory-samples.tsv"
+    awk -F'\t' 'NR > 1 && $2 == "3" && $7 == "-" { n++ } END { exit !(n >= 3) }' "${f}" && ok "memory-samples.tsv に PSI を読めない区間（-）" || ng "memory-samples.tsv の PSI の欠損"
+    case_end
+fi
+
+# cgroup: memory.events max の増加（警告）→ memory.events・memory.current が実行中に消える（「読めません」と報告し、保留）→ 戻る（増加なし。解消）
+if selected hold_cgroup_gone; then
+    case_begin hold_cgroup_gone
+    fake_all
+    d='${R}/sys/fs/cgroup/cc-muse-test.slice'
+    printf 'fm_cg_events 0 0 3 0\nsleep 2\nmv %s/memory.events %s/ev.bak; mv %s/memory.current %s/cur.bak\nsleep 3\nmv %s/ev.bak %s/memory.events; mv %s/cur.bak %s/memory.current\nsleep 2\n' \
+        "${d}" "${d}" "${d}" "${d}" "${d}" "${d}" "${d}" "${d}" >"${R}/plan.blender"
+    run_pipeline
+    rc_is 0
+    [[ "$(out_count "メモリ警告（cgroup のメモリの上限に到達（memory.events max が増加））")" == 1 ]] && ok "警告は 1 回だけ" || ng "警告の回数"
+    out_has "メモリの診断: cgroup v2（メモリ）: 読めません: memory.current memory.events（実行中に cgroup が削除・移動された可能性があります）"
+    out_lacks "値が不正: memory.current"
+    no_resolve_while_unknown "読めません: memory.current memory.events" "cgroup のメモリの上限に到達（memory.events max が増加）" "開始から"
+    resolved_once_with "cgroup のメモリの上限に到達（memory.events max が増加）" "MemAvailable 2049 MiB"
+    resolved_after "cgroup のメモリの上限に到達（memory.events max が増加）" 5
+    case_end
+fi
+
+# ----------------------------------------------------------------------------
 # 既存の動作への影響なし（タイムアウト・中断）
 # ----------------------------------------------------------------------------
 # タイムアウト（67）: 低メモリの警告は記録するが、OOM の診断はしない（このスクリプトが停止したため）。停止の動作は従来どおり
