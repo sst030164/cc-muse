@@ -10,7 +10,8 @@
 # 処理順序:
 #   1. 事前確認（実行環境・必要コマンド・同時実行の有無・環境復旧の実行中・進行中でないこと・リポジトリの状態）
 #   2. 検証用コピーの作成（固定パス。git archive HEAD:unity）と Unity 起動確認・ライセンスエラー検知
-#   3. Blender による sample_house.fbx の生成（scripts/run_blender_sample.sh）
+#   3. Blender による sample_house.blend・.fbx・.png の生成（scripts/run_blender_sample.sh）。実行ごとの一時領域に生成し、
+#      3 ファイルを検証してから出力先と原子的に入れ替えて公開する（失敗・タイムアウト・中断時は既存の成果物を変更しない。STEP 10-3c）
 #   4. Unity による FBX インポート・シーン生成（SampleHouseBuilder.Run）
 #   5. Unity による WebGL ビルド（WebGLBuilder.Run）
 #   6. WebGL 成果物の検証
@@ -25,8 +26,8 @@
 #            環境復旧（restore_environment.sh・restore_unity_license.sh）の実行中・復旧セッションの進行中 など）
 #   61       リポジトリの状態が不正（main でない、未コミットの変更がある、最新の main でない など）
 #   62       検証用コピーの作成に失敗（固定パス以外の指定、危険なパス、git archive の失敗を含む）
-#   63       Blender の処理が失敗
-#   64       FBX の検証に失敗
+#   63       Blender の処理が失敗（成果物の検証（FBX 以外）・一時領域の作成・公開の失敗を含む。既存の成果物は変更しない）
+#   64       FBX の検証に失敗（シンボリックリンク・ハードリンク、Unity に渡す前の SHA256 の不一致を含む）
 #   65       WebGL 成果物の検証に失敗
 #   66       ZIP の作成・検証に失敗
 #   2        引数が不正
@@ -248,6 +249,7 @@ group_members() {
 #   - 同一性を確認できない場合はシグナルを送らず、残っているプロセスを記録する（安全側）
 # ----------------------------------------------------------------------------
 CHILD_START=""            # 起動したリーダーの starttime（/proc/PID/stat の 22 番目）
+CONFIRM_PENDING_FAULT=0   # テスト用の失敗点 pgid_pending_once を使ったか
 declare -A CHILD_KNOWN=() # リーダーの生存を確認した間に記録した、グループのメンバー（PID → starttime）
 STOPPING=0                # 停止処理の中（テスト用の失敗点の判定に使う）
 STOP_PHASE=""             # before_term / after_term
@@ -255,7 +257,8 @@ STOP_RESULT=""            # none / term / kill / unsafe / refused / refused_kill
 STOP_REMAINING=""         # 停止できなかった（残っている）プロセス
 
 # テスト用の失敗点（CC_MUSE_PIPELINE_TEST_ROOT の指定時のみ）
-test_fault() { [[ -n "${TEST_ROOT}" && "${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}" == "$1" ]]; }
+#   カンマ区切りで複数指定できる（例: pgid_pending_once:3,stop_identity_unreadable）
+test_fault() { [[ -n "${TEST_ROOT}" && ",${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}," == *",$1,"* ]]; }
 
 # /proc/PID/stat・status から識別情報を読む（外部コマンドを使わない）。読めなければ 1
 #   結果: PI_STATE PI_PPID PI_PGRP PI_SID PI_START PI_UID（実効 UID）
@@ -462,6 +465,8 @@ confirm_child() {
     [[ -n "${CHILD_START}" ]] || CHILD_START="${PI_START}"
     [[ "${PI_START}" == "${CHILD_START}" ]] || return 1
     test_fault pgid_unconfirmed && return 2   # テスト用: グループを確定できない場合（リーダーの直接停止）を模擬する
+    # テスト用: 指定したステップの最初の確認だけ setsid の前として扱う（グループの確定前に中断された場合を確実に再現する）
+    if test_fault "pgid_pending_once:${CURRENT_STEP%%.*}" && (( CONFIRM_PENDING_FAULT == 0 )); then CONFIRM_PENDING_FAULT=1; return 2; fi
     if [[ "${PI_PGRP}" == "${CHILD_PID}" && "${PI_SID}" == "${CHILD_PID}" ]] && is_safe_pgid "${PI_PGRP}"; then
         CHILD_PGID="${PI_PGRP}"
         CHILD_KNOWN[${CHILD_PID}]="${PI_START}"
@@ -473,8 +478,10 @@ stop_child_impl() {
     local pid="${CHILD_PID}" pgid="${CHILD_PGID}" n skip_wait=0 lrc=0
     [[ -n "${pid}" || -n "${pgid}" ]] || return 0
     STOP_RESULT="none"; STOP_REMAINING=""
-    # 起動直後（グループの確認の前）に中断された場合は、ここで確認する（回収前の子プロセスに限る）
-    if [[ -n "${pid}" && -z "${CHILD_START}" ]]; then
+    # 起動直後（グループの確定の前）に中断された場合は、ここで確認する（回収前の子プロセスに限る）。
+    # リーダーの識別情報だけを記録した後（setsid の前の確認の後）に中断された場合も、グループを確定できれば グループごと停止する
+    # （同一性の確認は confirm_child のまま: 親・starttime・PGID・SID が一致する場合だけ確定する）
+    if [[ -n "${pid}" && -z "${pgid}" ]]; then
         confirm_child && pgid="${CHILD_PGID}"
     fi
     if [[ -n "${pgid}" ]]; then stop_group_impl "${pgid}"; fi
@@ -539,6 +546,11 @@ cleanup_temporaries() {
         remove_staging_dir "${STAGING_DIR}"
     fi
     STAGING_DIR=""
+    # Blender の一時領域（公開前に失敗・中断した場合だけ残っている。目印の実行 ID が今回のものだけを削除する）
+    if [[ -n "${BLENDER_STAGING:-}" ]]; then
+        remove_blender_staging "${BLENDER_STAGING}"
+    fi
+    BLENDER_STAGING=""
 }
 
 on_signal() {
@@ -666,6 +678,8 @@ run_monitored() {
         pgid="pending"
         # テスト用（pgid_unconfirmed）: グループを確定できない状態を待たずに確定させ、リーダーの直接停止の経路へ確実に進める
         if test_fault pgid_unconfirmed; then break; fi
+        # テスト用の停止点（グループの確定前。リーダーの識別情報だけを記録した状態で中断されたときの経路を確認する）
+        if (( tries == 0 )); then test_hook "pgid_pending:${CURRENT_STEP%%.*}"; fi
         sleep 0.1
         tries=$((tries + 1))
     done
@@ -1758,6 +1772,7 @@ step_precheck() {
     [[ -x "${BLENDER_BIN}" ]] || fail_env "Blender が見つからないか実行できません: ${BLENDER_BIN}"
     [[ -d "${REPO_DIR}/.git" ]] || fail "${EXIT_PRECHECK}" "リポジトリが見つかりません: ${REPO_DIR}"
     [[ -f "${REPO_DIR}/scripts/run_blender_sample.sh" ]] || fail "${EXIT_PRECHECK}" "scripts/run_blender_sample.sh が見つかりません"
+    check_blender_output_path
     log "unity-run    : ${UNITY_RUN}"
     log "Blender      : ${BLENDER_BIN} -> $(readlink -f "${BLENDER_BIN}")"
     log "リポジトリ   : ${REPO_DIR}"
@@ -1785,6 +1800,7 @@ step_precheck() {
         [[ -e "${leftover}" ]] || continue
         warn "以前の実行で残った一時ディレクトリがあります（自動では削除しません。内容を確認して手動で削除してください）: ${leftover}"
     done
+    check_blender_leftovers
 
     show_memory "開始時"
     add_row "${CURRENT_STEP}" "成功" 0 no-metrics
@@ -1963,44 +1979,476 @@ step_copy() {
 # ============================================================================
 # 3. Blender
 # ============================================================================
+# ----------------------------------------------------------------------------
+# Blender 成果物の一時生成・検証・公開（STEP 10-3c）
+#   既存の成果物（BLENDER_OUTPUT_DIR の sample_house.blend・.fbx・.png）は、今回の生成回の 3 ファイルをすべて検証するまで変更しない。
+#   1. 出力先と同じ親ディレクトリに、実行ごとの一時領域 .<出力先名>.staging.<実行 ID>（0700、目印ファイル付き）を作り、Blender はそこに出力する
+#   2. 3 ファイルの存在・通常のファイルであること（シンボリックリンク・ディレクトリ等は不可）・サイズ・更新時刻（今回の開始以降）・
+#      所有者・リンク数と、一時領域に想定外のものがないことを検証する
+#   3. 3 ファイルと目印（実行 ID・各ファイルの SHA256）を fsync してから、出力先ディレクトリと一時領域を renameat2(RENAME_EXCHANGE) で
+#      原子的に入れ替える（出力先は通常のディレクトリのまま。パスは変わらない）。入れ替わった以前の世代は
+#      .<出力先名>.generations/<実行 ID または legacy-日時> に移して保持する（以前の世代は自動では削除しない。
+#      保持数の上限の管理は STEP 10-3e で設計する）
+#   4. Unity に渡す前に、出力先の目印の実行 ID と FBX の SHA256 が今回検証したものと一致することを確認する
+#   失敗・タイムアウト・中断時は、目印の実行 ID が今回のものである一時領域だけを削除する（入れ替え後に以前の世代が入った一時領域は削除しない）
+# ----------------------------------------------------------------------------
+readonly -a BLENDER_OUTPUT_FILES=(sample_house.blend sample_house.fbx sample_house.png)
+readonly BLENDER_MARKER=".cc-muse-blender-generation"
+BLENDER_OUT_PARENT=""; BLENDER_OUT_NAME=""; BLENDER_STAGING_PREFIX=""; BLENDER_GENERATIONS_DIR=""
+BLENDER_STAGING=""        # 今回作成した一時領域（公開前の失敗・中断時だけ削除する）
+BLENDER_FBX_SHA256=""     # 今回検証・公開した FBX の SHA256（Unity に渡す前に照合する）
+
+# 公開処理（python3 標準ライブラリのみ。引数: 一時領域 出力先 以前の世代の置き場 実行 ID [テスト用のルート 失敗点 停止点]）
+#   以前の世代は自動では削除しない（すべて保持する。保持数の上限の管理は STEP 10-3e で設計する）
+#   公開の確定点は renameat2 の成功（出力先の入れ替え、または出力先がない場合の移動）。確定の直後に published を出力する
+#   終了コード: 0 = 公開した
+#               2 = 検証に失敗（確定前。出力先は変更していない）
+#               3 = 公開に失敗（確定前。出力先は変更していない。RENAME_EXCHANGE・RENAME_NOREPLACE が使えない場合を含む）
+#               5 = 確定後の処理（fsync・公開後の確認など）に失敗（出力先は今回の世代に更新済み。以前の世代は previous / previous_left の場所）
+#   出力（キー<TAB>値）: published（exchange / new。確定の記録）、previous（以前の世代の移動先）、previous_left、fbx_sha256、warning、error
+BLENDER_PUBLISH_PY='
+import ctypes, errno, hashlib, os, re, signal, stat, sys, time
+
+# 公開の途中で SIGINT・SIGTERM により中断されないようにする（処理は短時間で終わる。SIGKILL は防げない）
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+staging, final, gens, run_id = sys.argv[1:5]
+test_root, test_fault, test_pause = (sys.argv[5:8] + ["", "", ""])[:3]
+FILES = ["sample_house.blend", "sample_house.fbx", "sample_house.png"]
+MARKER = ".cc-muse-blender-generation"
+RUN_ID_RE = re.compile(r"^[0-9]{8}_[0-9]{6}_[0-9]+$")
+AT_FDCWD, RENAME_NOREPLACE, RENAME_EXCHANGE = -100, 1, 2
+UNSUPPORTED = {errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)}
+EUID = os.geteuid()
+libc = ctypes.CDLL(None, use_errno=True)
+
+def out(key, value):
+    print(f"{key}\t{value}", flush=True)
+
+def fail(code, msg):
+    out("error", msg)
+    sys.exit(code)
+
+def fault(name):
+    # テスト用の失敗点（カンマ区切りで複数指定できる）
+    return bool(test_root) and name in test_fault.split(",")
+
+def pause(name):
+    if test_root and test_pause == name:
+        p = os.path.join(test_root, "pause." + name)
+        open(p, "w").close()
+        while os.path.exists(p):
+            time.sleep(0.1)
+
+def renameat2(src, dst, flags):
+    # 代替の実装は使わない（存在を確認してから rename する方法は、確認と rename の間に作られたものを置き換え得るため）
+    fn = getattr(libc, "renameat2", None)
+    if fn is None:
+        raise OSError(errno.ENOSYS, "renameat2 is not available")
+    if fn(AT_FDCWD, os.fsencode(src), AT_FDCWD, os.fsencode(dst), flags) != 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e), src)
+
+def fsync_path(path, directory=False):
+    fd = os.open(path, os.O_RDONLY | (os.O_DIRECTORY if directory else 0) | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def real_dir(path):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return st if stat.S_ISDIR(st.st_mode) else False
+
+def read_marker(d):
+    p = os.path.join(d, MARKER)
+    try:
+        st = os.lstat(p)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+            return None
+        kv = {}
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                k, _, v = line.rstrip("\n").partition("\t")
+                kv[k] = v
+        return kv
+    except OSError:
+        return None
+
+def sha256_file(p):
+    fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+    h = hashlib.sha256()
+    with os.fdopen(fd, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def previous_name(d):
+    pm = read_marker(d)
+    base = pm.get("run_id") if pm and RUN_ID_RE.match(pm.get("run_id", "")) else "legacy-" + time.strftime("%Y%m%d_%H%M%S")
+    name, n = base, 1
+    while os.path.lexists(os.path.join(gens, name)):
+        n += 1
+        name = f"{base}.{n}"
+    return os.path.join(gens, name)
+
+# ======== 確定前（ここでの失敗では出力先を変更していない。終了コード 2・3） ========
+try:
+    # ---- 1. 一時領域の再検証（通常のディレクトリ・目印・3 ファイルのみ・通常のファイル） ----
+    st = real_dir(staging)
+    if not st or st.st_uid != EUID:
+        fail(2, f"一時領域が通常のディレクトリではないか、所有者が異なります: {staging}")
+    m = read_marker(staging)
+    if not m or m.get("run_id") != run_id:
+        fail(2, f"一時領域の目印が今回の実行のものではありません: {staging}")
+    unexpected = [e for e in sorted(os.listdir(staging)) if e not in FILES and e != MARKER]
+    if unexpected:
+        fail(2, "一時領域に想定外のものがあります: " + ", ".join(unexpected))
+    hashes = {}
+    for name in FILES:
+        p = os.path.join(staging, name)
+        try:
+            fst = os.lstat(p)
+        except FileNotFoundError:
+            fail(2, f"{name} がありません")
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size == 0 or fst.st_nlink != 1 or fst.st_uid != EUID:
+            fail(2, f"{name} が通常のファイルでないか、空・ハードリンク・所有者が異なります")
+        hashes[name] = sha256_file(p)
+        fsync_path(p)
+    if fault("blender_publish_verify"):
+        fail(2, "テスト用の失敗点（blender_publish_verify）")
+
+    # 目印を、実行 ID と各ファイルの SHA256 を含む内容に置き換える（一時ファイルに書いてから rename）
+    tmp = os.path.join(staging, MARKER + ".tmp")
+    created_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"format_version\t1\nrun_id\t{run_id}\ncreated_at\t{created_at}\n")
+        for name in FILES:
+            f.write(f"sha256.{name}\t{hashes[name]}\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o644)
+    os.rename(tmp, os.path.join(staging, MARKER))
+
+    # ---- 2. 出力先・以前の世代の置き場の確認（同じファイルシステム・通常のディレクトリ） ----
+    parent = os.path.dirname(final)
+    if os.stat(parent).st_dev != st.st_dev:
+        fail(3, "一時領域が出力先と同じファイルシステムにありません")
+    fst = real_dir(final)
+    if fst is False:
+        fail(3, f"出力先が通常のディレクトリではありません（シンボリックリンクなど）: {final}")
+    if fst and fst.st_dev != st.st_dev:
+        fail(3, f"出力先が別のファイルシステム（マウントポイント）です: {final}")
+    gst = real_dir(gens)
+    if gst is False:
+        fail(3, f"以前の世代の置き場が通常のディレクトリではありません: {gens}")
+    if gst is None:
+        os.mkdir(gens, 0o755)
+        fsync_path(parent, True)
+    elif gst.st_dev != st.st_dev:
+        fail(3, f"以前の世代の置き場が別のファイルシステムです: {gens}")
+
+    # 公開するディレクトリの権限・グループを、既存の出力先に合わせる（ない場合は umask に従う）
+    if fst:
+        os.chmod(staging, stat.S_IMODE(fst.st_mode))
+        if fst.st_gid != st.st_gid:
+            try:
+                os.chown(staging, -1, fst.st_gid)
+            except OSError as e:
+                out("warning", f"出力先のグループを引き継げませんでした: {e}")
+    else:
+        um = os.umask(0); os.umask(um)
+        os.chmod(staging, 0o777 & ~um)
+    fsync_path(staging, True)
+    dest = previous_name(final) if fst else ""
+
+    if fault("blender_publish_before"):
+        fail(3, "テスト用の失敗点（blender_publish_before）")
+    pause("blender_before_rename")
+
+    # ---- 3. 公開（確定点）: 1 回の renameat2。対応していない場合は公開せずに失敗する ----
+    if fst:
+        method, flags, what = "exchange", RENAME_EXCHANGE, "RENAME_EXCHANGE"
+    else:
+        method, flags, what = "new", RENAME_NOREPLACE, "RENAME_NOREPLACE"
+    try:
+        if fault("blender_no_" + method):
+            raise OSError(errno.EINVAL, f"テスト用の失敗点（blender_no_{method}）")
+        renameat2(staging, final, flags)
+    except OSError as e:
+        if e.errno in UNSUPPORTED:
+            fail(3, f"renameat2({what}) が使えないため公開しません（既存の成果物は維持します。ファイルシステム・カーネルの対応を確認してください）: {e}")
+        fail(3, f"出力先に公開できません（renameat2({what})）: {e}")
+except SystemExit:
+    raise
+except Exception as e:
+    fail(3, f"公開前の処理で予期しないエラーが発生しました: {e!r}")
+
+# ======== 確定後（ここからの失敗は、出力先は今回の世代に更新済み。終了コード 5） ========
+out("published", method)
+try:
+    if fault("blender_after_commit"):
+        raise OSError(errno.EIO, "テスト用の失敗点（blender_after_commit）")
+    fsync_path(parent, True)
+    pause("blender_after_exchange")
+    if method == "exchange":
+        # 一時領域のパスには以前の世代が入っている。以前の世代の置き場へ移して保持する（移せなければ一時領域のパスに残す）
+        try:
+            if fault("blender_previous_move"):
+                raise OSError(errno.EIO, "テスト用の失敗点（blender_previous_move）")
+            renameat2(staging, dest, RENAME_NOREPLACE)
+            fsync_path(gens, True)
+            fsync_path(parent, True)
+            out("previous", dest)
+        except OSError as e:
+            out("previous_left", staging)
+            out("warning", f"以前の世代を {gens} に移せませんでした（{staging} に残しています。自動では削除しません）: {e}")
+
+    # ---- 4. 公開後の確認（出力先が今回の世代であること） ----
+    pm = read_marker(final)
+    if not pm or pm.get("run_id") != run_id:
+        fail(5, "公開後の出力先の目印が今回の実行のものではありません")
+    for name in FILES:
+        p = os.path.join(final, name)
+        fst2 = os.lstat(p)
+        if fault("blender_post_verify") or not stat.S_ISREG(fst2.st_mode) or sha256_file(p) != hashes[name]:
+            fail(5, f"公開後の {name} が検証したものと一致しません")
+    out("fbx_sha256", hashes["sample_house.fbx"])
+except SystemExit:
+    raise
+except Exception as e:
+    fail(5, f"公開後の処理で失敗しました: {e!r}")
+
+# 以前の世代は自動では削除しない（すべて保持する。保持数の上限の管理は STEP 10-3e で設計する）
+sys.exit(0)
+'
+
+# 目印ファイルの実行 ID（通常のファイルの場合だけ）。読めなければ 1
+blender_marker_run_id() {
+    local f="$1/${BLENDER_MARKER}" key val
+    [[ -f "${f}" && ! -L "${f}" ]] || return 1
+    while IFS=$'\t' read -r key val; do
+        if [[ "${key}" == run_id ]]; then printf '%s' "${val}"; return 0; fi
+    done <"${f}"
+    return 1
+}
+
+# 出力先のパスの確認（事前確認。ロックの取得前で、何も変更しない）
+check_blender_output_path() {
+    local p="${BLENDER_OUTPUT_DIR}"
+    while [[ "${p}" == */ && "${p}" != / ]]; do p="${p%/}"; done
+    if [[ "${p}" != /* || "${p}" == / || "${p}" == *//* || "${p}" == */./* || "${p}" == */../* || "${p}" == */. || "${p}" == */.. ]]; then
+        fail "${EXIT_PRECHECK}" "Blender の出力先のパスが不正です（. や .. を含まない絶対パスを指定してください）: ${BLENDER_OUTPUT_DIR}"
+    fi
+    BLENDER_OUTPUT_DIR="${p}"
+    BLENDER_OUT_PARENT="$(dirname -- "${p}")"; BLENDER_OUT_NAME="$(basename -- "${p}")"
+    BLENDER_STAGING_PREFIX="${BLENDER_OUT_PARENT}/.${BLENDER_OUT_NAME}.staging."
+    BLENDER_GENERATIONS_DIR="${BLENDER_OUT_PARENT}/.${BLENDER_OUT_NAME}.generations"
+    if [[ -L "${p}" ]]; then
+        fail "${EXIT_PRECHECK}" "Blender の出力先がシンボリックリンクです（成果物の保護のため使用しません。通常のディレクトリにしてください）: ${p}"
+    fi
+    if [[ -e "${p}" && ! -d "${p}" ]]; then
+        fail "${EXIT_PRECHECK}" "Blender の出力先がディレクトリではありません: ${p}"
+    fi
+    if [[ -L "${BLENDER_GENERATIONS_DIR}" ]] || { [[ -e "${BLENDER_GENERATIONS_DIR}" ]] && [[ ! -d "${BLENDER_GENERATIONS_DIR}" ]]; }; then
+        fail "${EXIT_PRECHECK}" "Blender の以前の世代の置き場が通常のディレクトリではありません（シンボリックリンクなど）: ${BLENDER_GENERATIONS_DIR}"
+    fi
+    if [[ -e "${BLENDER_OUT_PARENT}" && ! -d "${BLENDER_OUT_PARENT}" ]]; then
+        fail "${EXIT_PRECHECK}" "Blender の出力先の親がディレクトリではありません: ${BLENDER_OUT_PARENT}"
+    fi
+    log "Blender 出力先: ${p}（一時領域 ${BLENDER_STAGING_PREFIX}<実行 ID>、以前の世代 ${BLENDER_GENERATIONS_DIR}）"
+}
+
+# 以前の実行で残った一時領域・公開中の成果物がない状態の確認（ロックの取得後。何も変更しない）
+check_blender_leftovers() {
+    local leftover
+    for leftover in "${BLENDER_STAGING_PREFIX}"*; do
+        [[ -e "${leftover}" || -L "${leftover}" ]] || continue
+        warn "以前の実行で残った Blender の一時領域があります（自動では削除しません。強制終了で残った新しい成果物か、入れ替え後の以前の世代の可能性があります。内容を確認して手動で削除してください）: ${leftover}"
+        add_note "以前の実行で残った Blender の一時領域があります（自動では削除しません）: ${leftover}"
+    done
+    if [[ ! -e "${BLENDER_OUTPUT_DIR}" ]] && compgen -G "${BLENDER_GENERATIONS_DIR}/*" >/dev/null; then
+        warn "公開中の Blender の成果物がありません（以前の世代は ${BLENDER_GENERATIONS_DIR} にあります）。今回の生成が成功すれば公開します"
+    fi
+}
+
+# 今回の一時領域を削除する（パスが今回のもので、通常のディレクトリで、目印の実行 ID が今回のものである場合だけ）。
+# 入れ替え後に以前の世代が入った一時領域（目印が別の実行 ID・目印なし）は削除しない
+remove_blender_staging() {
+    local dir="$1" id
+    [[ -n "${dir}" && "${dir}" == "${BLENDER_STAGING_PREFIX}${RUN_ID}" ]] || { warn "Blender の一時領域のパスが想定外のため削除しません: ${dir}"; return 0; }
+    [[ -e "${dir}" || -L "${dir}" ]] || return 0
+    if [[ -L "${dir}" || ! -d "${dir}" ]]; then warn "Blender の一時領域が通常のディレクトリではないため削除しません: ${dir}"; return 0; fi
+    id="$(blender_marker_run_id "${dir}")" || id=""
+    if [[ "${id}" != "${RUN_ID}" ]]; then
+        warn "Blender の一時領域の目印が今回の実行のものではないため削除しません（以前の世代の可能性があります）: ${dir}"
+        add_note "Blender の一時領域を残しました（目印が今回の実行のものではありません）: ${dir}"
+        return 0
+    fi
+    rm -rf --one-file-system -- "${dir}" && log "Blender の一時領域を削除しました（既存の成果物は変更していません）: ${dir}"
+}
+
+# 一時領域を作る（出力先と同じ親ディレクトリ。0700。目印に実行 ID を書く）
+prepare_blender_staging() {
+    local dir="${BLENDER_STAGING_PREFIX}${RUN_ID}" dev_staging dev_parent
+    if ! mkdir -p -- "${BLENDER_OUT_PARENT}" 2>/dev/null; then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_BLENDER}"
+        fail "${EXIT_BLENDER}" "Blender の出力先の親ディレクトリを作成できません: ${BLENDER_OUT_PARENT}"
+    fi
+    if test_fault blender_staging_create || ! ( umask 077; mkdir -- "${dir}" ) 2>/dev/null; then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_BLENDER}"
+        fail "${EXIT_BLENDER}" "Blender の一時領域を作成できません（既存の成果物は変更していません）: ${dir}"
+    fi
+    if ! ( umask 077; printf 'format_version\t1\nrun_id\t%s\n' "${RUN_ID}" >"${dir}/${BLENDER_MARKER}" ) 2>/dev/null; then
+        rmdir -- "${dir}" 2>/dev/null || true
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_BLENDER}"
+        fail "${EXIT_BLENDER}" "Blender の一時領域に目印を書けません（既存の成果物は変更していません）: ${dir}"
+    fi
+    BLENDER_STAGING="${dir}"
+    dev_staging="$(stat -c %d -- "${dir}")"; dev_parent="$(stat -c %d -- "${BLENDER_OUT_PARENT}")"
+    if [[ "${dev_staging}" != "${dev_parent}" ]] || { [[ -d "${BLENDER_OUTPUT_DIR}" ]] && [[ "$(stat -c %d -- "${BLENDER_OUTPUT_DIR}")" != "${dev_staging}" ]]; }; then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_BLENDER}"
+        fail "${EXIT_BLENDER}" "Blender の一時領域が出力先と同じファイルシステムにありません（出力先がマウントポイントの可能性）: ${BLENDER_OUTPUT_DIR}"
+    fi
+    log "Blender の一時領域: ${dir}"
+}
+
+# 検証の失敗（既存の成果物は変更していない）
+blender_verify_fail() {
+    local code="$1"; shift
+    add_row "${CURRENT_STEP}" "失敗" "${code}"
+    fail "${code}" "$*（既存の成果物は変更していません: ${BLENDER_OUTPUT_DIR}）"
+}
+
+# 一時領域の 3 ファイルを検証する（FBX の問題は 64、それ以外は 63）
+#   $1: Blender の開始時刻（epoch 秒）
+verify_blender_staging() {
+    local start="$1" name f code size mtime links uid extra
+    if [[ -L "${BLENDER_STAGING}" || ! -d "${BLENDER_STAGING}" ]] || [[ "$(blender_marker_run_id "${BLENDER_STAGING}" || true)" != "${RUN_ID}" ]]; then
+        blender_verify_fail "${EXIT_BLENDER}" "Blender の一時領域が想定と異なります（置き換えられた可能性）: ${BLENDER_STAGING}"
+    fi
+    log "生成されたファイルの検証:"
+    for name in "${BLENDER_OUTPUT_FILES[@]}"; do
+        f="${BLENDER_STAGING}/${name}"
+        code="${EXIT_BLENDER}"; [[ "${name}" == "${FBX_NAME}" ]] && code="${EXIT_FBX}"
+        if test_fault "blender_verify:${name}"; then blender_verify_fail "${code}" "テスト用の失敗点（${name} の検証）"; fi
+        if [[ -L "${f}" ]]; then blender_verify_fail "${code}" "${name} がシンボリックリンクです（成果物として受け付けません）"; fi
+        if [[ ! -e "${f}" ]]; then blender_verify_fail "${code}" "${name} が生成されていません"; fi
+        if [[ ! -f "${f}" ]]; then blender_verify_fail "${code}" "${name} が通常のファイルではありません"; fi
+        read -r size mtime links uid < <(stat -c '%s %Y %h %u' -- "${f}" 2>/dev/null || echo "x x x x") || true
+        [[ "${size}" =~ ^[0-9]+$ && "${mtime}" =~ ^[0-9]+$ && "${links}" =~ ^[0-9]+$ && "${uid}" =~ ^[0-9]+$ ]] \
+            || blender_verify_fail "${code}" "${name} の属性を読み取れません"
+        (( size > 0 )) || blender_verify_fail "${code}" "${name} のサイズが 0 バイトです"
+        (( mtime >= start )) || blender_verify_fail "${code}" "${name} が今回の生成で作成されていません（更新時刻が開始前）"
+        (( links == 1 )) || blender_verify_fail "${code}" "${name} がハードリンクされています（成果物として受け付けません）"
+        [[ "${uid}" == "${EUID}" ]] || blender_verify_fail "${code}" "${name} の所有者が実行ユーザーではありません"
+        log "  ${name}: ${size} bytes"
+    done
+    extra="$(find "${BLENDER_STAGING}" -mindepth 1 -maxdepth 1 ! -name "${BLENDER_MARKER}" \
+        ! -name sample_house.blend ! -name sample_house.fbx ! -name sample_house.png -printf '%f ' 2>/dev/null || true)"
+    if [[ -n "${extra}" ]]; then blender_verify_fail "${EXIT_BLENDER}" "Blender の一時領域に想定外のものがあります: ${extra% }"; fi
+}
+
+# 検証した 3 ファイルを 1 つの世代として公開する（失敗した場合、出力先は変更していないか、以前の世代に戻している）
+publish_blender_generation() {
+    local log_file="${RUN_LOG_DIR}/blender_publish.log" rc=0 method previous left warning error final_id committed=0
+    local -a args=("${BLENDER_STAGING}" "${BLENDER_OUTPUT_DIR}" "${BLENDER_GENERATIONS_DIR}" "${RUN_ID}")
+    [[ -z "${TEST_ROOT}" ]] || args+=("${TEST_ROOT}" "${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}" "${CC_MUSE_PIPELINE_TEST_PAUSE_AT:-}")
+    ( umask 077; : >>"${log_file}" ) 2>/dev/null || true
+    python3 -I -c "${BLENDER_PUBLISH_PY}" "${args[@]}" >"${log_file}" 2>&1 </dev/null 8>&- 9>&- || rc=$?
+    sed 's/^/    /' "${log_file}" | tee -a "${PIPELINE_LOG}" || true
+    method="$(awk -F'\t' '$1 == "published" {print $2}' "${log_file}" 2>/dev/null | tail -n 1)"
+    previous="$(awk -F'\t' '$1 == "previous" {print $2}' "${log_file}" 2>/dev/null | tail -n 1)"
+    left="$(awk -F'\t' '$1 == "previous_left" {print $2}' "${log_file}" 2>/dev/null | tail -n 1)"
+    error="$(awk -F'\t' '$1 == "error" {print $2}' "${log_file}" 2>/dev/null | tail -n 1)"
+    # 公開が確定したか: 確定の記録（published）があるか、出力先の目印が今回の実行のものになっている
+    # （確定の直後に公開処理が強制終了された場合も、出力先の状態で判定する）。確定後は、一時領域のパスを削除の対象にしない
+    final_id="$(blender_marker_run_id "${BLENDER_OUTPUT_DIR}")" || final_id=""
+    if [[ -n "${method}" || "${final_id}" == "${RUN_ID}" ]]; then committed=1; BLENDER_STAGING=""; fi
+    if (( rc != 0 )); then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_BLENDER}"
+        if (( committed == 1 )); then
+            add_note "Blender: 成果物の公開は確定済みです（出力先は今回の世代に更新済み）が、後続の処理に失敗しました。以前の世代: ${previous:-${left:-不明}}"
+            fail "${EXIT_BLENDER}" "Blender の成果物の公開は確定済み（出力先 ${BLENDER_OUTPUT_DIR} は今回の世代に更新済み）ですが、後続の処理に失敗しました（${error:-終了コード ${rc}}）。以前の世代: ${previous:-${left:-不明}}（自動では削除しません。ログ: ${log_file}）"
+        fi
+        case "${rc}" in
+            2|3) fail "${EXIT_BLENDER}" "Blender の成果物を公開できませんでした（${error:-詳細はログ}）。既存の成果物は変更していません: ${BLENDER_OUTPUT_DIR}（ログ: ${log_file}）" ;;
+            *) fail "${EXIT_BLENDER}" "Blender の成果物の公開処理が、公開の確定前に異常終了しました（終了コード ${rc}。出力先の目印は今回の実行のものではありません）。既存の成果物は変更していません: ${BLENDER_OUTPUT_DIR}（ログ: ${log_file}）" ;;
+        esac
+    fi
+    BLENDER_FBX_SHA256="$(awk -F'\t' '$1 == "fbx_sha256" {print $2}' "${log_file}" 2>/dev/null | tail -n 1)"
+    if (( committed == 0 )) || [[ ! "${BLENDER_FBX_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_FBX}"
+        fail "${EXIT_FBX}" "公開した FBX の SHA256 を取得できません。出力先 ${BLENDER_OUTPUT_DIR} を確認してください（ログ: ${log_file}）"
+    fi
+    log "Blender の成果物を公開しました（方式: ${method}）: ${BLENDER_OUTPUT_DIR}"
+    if [[ -n "${previous}" ]]; then
+        log "以前の成果物を保持しました: ${previous}"
+        add_note "Blender: 以前の成果物を ${previous} に保持しました"
+    fi
+    if [[ -n "${left}" ]]; then
+        warn "以前の成果物を以前の世代の置き場に移せず、一時領域のパスに残しました（自動では削除しません）: ${left}"
+        add_note "Blender: 以前の成果物が一時領域のパスに残っています（自動では削除しません）: ${left}"
+    fi
+    while IFS= read -r warning; do
+        [[ -n "${warning}" ]] && warn "${warning}"
+    done < <(awk -F'\t' '$1 == "warning" {print $2}' "${log_file}" 2>/dev/null)
+}
+
+# Unity に渡す FBX が、今回の生成回で検証・公開したものであることを確認する（目印の実行 ID と SHA256）
+verify_published_fbx() {
+    local f="${BLENDER_OUTPUT_DIR}/${FBX_NAME}" id sha
+    id="$(blender_marker_run_id "${BLENDER_OUTPUT_DIR}")" || id=""
+    if [[ -L "${BLENDER_OUTPUT_DIR}" || ! -d "${BLENDER_OUTPUT_DIR}" || "${id}" != "${RUN_ID}" || -z "${BLENDER_FBX_SHA256}" ]]; then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_FBX}"
+        fail "${EXIT_FBX}" "Blender の出力先が今回の生成回のものではありません（目印の実行 ID: ${id:-なし}）: ${BLENDER_OUTPUT_DIR}"
+    fi
+    if [[ -L "${f}" || ! -f "${f}" ]]; then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_FBX}"
+        fail "${EXIT_FBX}" "FBX が通常のファイルではありません（シンボリックリンクなど）: ${f}"
+    fi
+    sha="$(sha256sum <"${f}" | awk '{print $1}')"
+    if [[ "${sha}" != "${BLENDER_FBX_SHA256}" ]]; then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_FBX}"
+        fail "${EXIT_FBX}" "FBX が今回検証・公開したものと一致しません（SHA256 ${sha}、期待 ${BLENDER_FBX_SHA256}）: ${f}"
+    fi
+    log "Unity に渡す FBX: ${f}（今回の生成回で検証・公開したもの。SHA256 ${sha}）"
+}
+
 step_blender() {
     CURRENT_STEP="3. Blender（FBX 生成）"
     update_run_state
     section "${CURRENT_STEP}"
     show_memory "Blender 実行前"
 
-    local fbx="${BLENDER_OUTPUT_DIR}/${FBX_NAME}" start
+    # 既存の成果物は変更せず、実行ごとの一時領域に生成する（STEP 10-3c）
+    prepare_blender_staging
+    local start
     start="$(date +%s)"
-    log "scripts/run_blender_sample.sh を実行します（出力先: ${BLENDER_OUTPUT_DIR}、タイムアウト ${TIMEOUT_BLENDER_SEC} 秒）"
+    log "scripts/run_blender_sample.sh を実行します（一時領域: ${BLENDER_STAGING}、公開先: ${BLENDER_OUTPUT_DIR}、タイムアウト ${TIMEOUT_BLENDER_SEC} 秒）"
     run_monitored --timeout "${TIMEOUT_BLENDER_SEC}" "${RUN_LOG_DIR}/blender.stdout.log" \
         "${REPO_DIR}/scripts/run_blender_sample.sh" \
-        --output-dir "${BLENDER_OUTPUT_DIR}" \
+        --output-dir "${BLENDER_STAGING}" \
         --log-dir "${RUN_LOG_DIR}/blender" \
         --blender "${BLENDER_BIN}"
-    check_timeout
+    check_timeout   # 一時領域は終了時の後片付け（cleanup_temporaries）で削除する。既存の成果物は変更しない
 
     if (( LAST_STATUS != 0 )); then
         tail -n 20 "${RUN_LOG_DIR}/blender.stdout.log" | sed 's/^/    /' | tee -a "${PIPELINE_LOG}" || true
         add_row "${CURRENT_STEP}" "失敗" "${LAST_STATUS}"
-        fail "${EXIT_BLENDER}" "Blender の処理が失敗しました（run_blender_sample.sh の終了コード ${LAST_STATUS}）。ログ: ${RUN_LOG_DIR}/blender.stdout.log"
+        fail "${EXIT_BLENDER}" "Blender の処理が失敗しました（run_blender_sample.sh の終了コード ${LAST_STATUS}。既存の成果物は変更していません）。ログ: ${RUN_LOG_DIR}/blender.stdout.log"
     fi
 
-    # FBX の検証（存在・サイズ・今回の実行で更新されたこと）
-    if [[ ! -f "${fbx}" ]]; then
-        add_row "${CURRENT_STEP}" "失敗" "${EXIT_FBX}"
-        fail "${EXIT_FBX}" "FBX が見つかりません: ${fbx}"
-    fi
-    local size mtime
-    size="$(stat -c %s "${fbx}")"; mtime="$(stat -c %Y "${fbx}")"
-    if (( size == 0 )); then
-        add_row "${CURRENT_STEP}" "失敗" "${EXIT_FBX}"
-        fail "${EXIT_FBX}" "FBX のサイズが 0 バイトです: ${fbx}"
-    fi
-    if (( mtime < start )); then
-        add_row "${CURRENT_STEP}" "失敗" "${EXIT_FBX}"
-        fail "${EXIT_FBX}" "FBX が今回の実行で更新されていません: ${fbx}"
-    fi
-    log "FBX: ${fbx}（${size} bytes）"
+    # 3 ファイルの検証（存在・通常のファイル・サイズ・今回の生成で作成されたこと）。すべて成功するまで既存の成果物は変更しない
+    verify_blender_staging "${start}"
+    # 3 ファイルを 1 つの世代として原子的に公開する
+    publish_blender_generation
+    test_hook after_blender_publish
+    log "FBX: ${BLENDER_OUTPUT_DIR}/${FBX_NAME}（SHA256 ${BLENDER_FBX_SHA256}）"
     add_row "${CURRENT_STEP}" "成功" 0
 }
 
@@ -2013,6 +2461,8 @@ step_scene() {
     section "${CURRENT_STEP}"
     show_memory "Unity 実行前"
 
+    # Unity に渡す FBX が、今回の生成回で検証・公開したものであることを確認する（STEP 10-3c）
+    verify_published_fbx
     run_unity scene \
         -executeMethod SampleHouseBuilder.Run \
         -sampleHouseFbx "${BLENDER_OUTPUT_DIR}/${FBX_NAME}"
