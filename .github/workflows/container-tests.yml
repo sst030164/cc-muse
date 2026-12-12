@@ -4,7 +4,7 @@
 #   - test_restore_unity_license.sh（期待 108 件成功）
 #   - test_restore_integration.sh（期待 23 件成功）
 #   - test_m0_isolation_check.sh（期待 26 件成功）
-#   - shellcheck scripts/run_pipeline.sh scripts/tests/test_run_pipeline_timeout.sh scripts/tests/test_run_pipeline_restore_lock.sh
+#   - shellcheck scripts/run_pipeline.sh scripts/tests/test_run_pipeline_timeout.sh scripts/tests/test_run_pipeline_restore_lock.sh scripts/tests/test_run_pipeline_history.sh
 #
 # 安全上の前提:
 #   - シークレットは使わない（permissions は contents: read のみ。checkout は認証情報を残さない）
@@ -51,7 +51,7 @@ jobs:
         if: always()
         run: |
           set +e
-          shellcheck scripts/run_pipeline.sh scripts/tests/test_run_pipeline_timeout.sh scripts/tests/test_run_pipeline_restore_lock.sh
+          shellcheck scripts/run_pipeline.sh scripts/tests/test_run_pipeline_timeout.sh scripts/tests/test_run_pipeline_restore_lock.sh scripts/tests/test_run_pipeline_history.sh
           rc=$?
           if (( rc == 0 )); then echo "::notice title=shellcheck::PASS（指摘なし）"; else echo "::error title=shellcheck::FAIL（終了コード ${rc}）"; fi
           exit "${rc}"

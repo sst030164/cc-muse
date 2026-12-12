@@ -1297,27 +1297,95 @@ private_file_ok() {
     return 0
 }
 
+# 読み取りに失敗した理由（エラーの文言）を得る（診断用。判定には使わない。ファイルを最後まで読み、成功した場合はその旨を返す）
+read_error_reason() {
+    local err
+    if err="$( { cat -- "$1" >/dev/null; } 2>&1 )"; then
+        echo "理由不明。再確認では読み取れたため、一時的な失敗の可能性があります"
+    else
+        err="${err%%$'\n'*}"; echo "${err##*: }"
+    fi
+}
+
+# 履歴の見出し行を確認する（判定の条件は従来どおり: 1 行目が改行で終わり、HISTORY_HEADER と一致すること）。
+# 開けない・読み取りエラー・シグナルによる中断は 2、空・改行の前に終わっている・内容が異なるは 1 を返し、理由を出力する。
+# 内容が異なる場合は、長さ・最初に異なる位置・CR・BOM の有無だけを出力する（行の内容そのものは出力しない）
+#   $1: 読むパス
+check_history_header() {
+    local f="$1" fd="" out err rest rc line size i n LC_ALL=C
+    local -r mark="@@cc-muse-history-read@@"
+    if ! { exec {fd}<"${f}"; } 2>/dev/null; then
+        echo "見出し行を読み取れません（開けません: $(read_error_reason "${f}")）"; return 2
+    fi
+    # 読み取りエラーの文言（read の標準エラー）・終了コード・読み取った内容を区切って受け取る（記述子は同じものを使う）
+    out="$( { IFS= read -r -u "${fd}" line; printf '\n%s\n%d\n%s.' "${mark}" "$?" "${line}"; } 2>&1 )"
+    exec {fd}<&-
+    err="${out%%$'\n'"${mark}"$'\n'*}"
+    rest="${out#*$'\n'"${mark}"$'\n'}"
+    rc="${rest%%$'\n'*}"; line="${rest#*$'\n'}"; line="${line%.}"
+    if [[ -n "${err}" ]]; then
+        err="${err%%$'\n'*}"; echo "見出し行を読み取れません（読み取りエラー: ${err##*: }）"; return 2
+    fi
+    if (( rc > 128 )); then
+        echo "見出し行を読み取れません（シグナルで中断されました。read の終了コード ${rc}）"; return 2
+    fi
+    if (( rc != 0 )); then
+        if [[ -n "${line}" ]]; then
+            echo "見出し行が改行で終わっていません（ファイルの終わり。${#line} バイト）"; return 1
+        fi
+        size="$(stat -c %s -- "${f}" 2>/dev/null || echo '?')"
+        if [[ "${size}" == 0 ]]; then
+            echo "履歴が空です（見出し行がありません）"; return 1
+        fi
+        echo "見出し行を読み取れません（read の終了コード ${rc}、ファイル ${size} バイト）"; return 2
+    fi
+    [[ "${line}" == "${HISTORY_HEADER}" ]] && return 0
+    n=${#line}; (( ${#HISTORY_HEADER} < n )) && n=${#HISTORY_HEADER}
+    for (( i = 0; i < n; i++ )); do [[ "${line:i:1}" == "${HISTORY_HEADER:i:1}" ]] || break; done
+    echo "見出し行（形式・バージョン）が想定と異なります（長さ ${#line} バイト、期待 ${#HISTORY_HEADER} バイト。最初に異なる位置: $(( i + 1 )) バイト目。CR: $([[ "${line}" == *$'\r'* ]] && echo あり || echo なし)、BOM: $([[ "${line}" == $'\xef\xbb\xbf'* ]] && echo あり || echo なし)）"
+    return 1
+}
+
 # 履歴ファイルの全体（見出し行と全レコード）を検証する（読み取りのみ）。
-#   問題があれば理由（行番号を含む）を表示して 1 を返す。ルールは README「実行履歴と中断の検知」を参照
+#   問題があれば理由（行番号を含む）を表示して、内容の不正は 1、読み取りの失敗は 2 を返す。ルールは README「実行履歴と中断の検知」を参照
 #   - 見出し行が HISTORY_HEADER と一致し、ファイルが改行で終わる。制御文字（タブ・改行以外）を含まない
 #   - 各レコード: 16 列、空の列がない、version=1、event・run_id・recorded_at・boot_id・git_sha・result・exit_code・
 #     elapsed_sec・メモリ・zip_sha256・detail の形式が event ごとに正しい
 #   - 同じ run_id: start・end・interrupted はそれぞれ 1 件まで。end・interrupted は start の後で、同じ boot_id。
 #     end と interrupted の両方はない。interrupted の detected_by は別の run_id
+#   - 読み取りの失敗（開けない・読み取りエラー・シグナルによる中断、tail・tr・awk の失敗）は、内容の不正と区別して報告する。
+#     読み取りに失敗した確認は通過させない（診断用の区別で、自動の再試行はせず、検証の条件・履歴の形式は変えない）
+#   $1: 確認の場面（ensure / start / end / interrupted。テスト用の失敗点の指定にだけ使う）
 validate_history() {
-    local f="${HISTORY_FILE}" first ctrl
-    IFS= read -r first <"${f}" 2>/dev/null || first=""
-    if [[ "${first}" != "${HISTORY_HEADER}" ]]; then
-        echo "見出し行（形式・バージョン）が想定と異なります"; return 1
+    local ctx="${1:-}" f="${HISTORY_FILE}" hf tf cf af out rc=0
+    hf="${f}"; tf="${f}"; cf="${f}"; af="${f}"
+    # テスト用の失敗点（CC_MUSE_PIPELINE_TEST_ROOT の指定時のみ）: 読むパスを差し替えて、実際の open・read の失敗を起こす
+    #   history_<種類>:<確認の場面（ensure / start / end / interrupted）>。判定の条件は変えない
+    if [[ -n "${TEST_ROOT}" && -n "${ctx}" ]]; then
+        if test_fault "history_open_fail:${ctx}"; then hf="${TEST_ROOT}/.cc-muse-no-such-history"; fi
+        if test_fault "history_read_eio:${ctx}"; then hf=/proc/self/mem; fi
+        if test_fault "history_read_isdir:${ctx}"; then hf="${TEST_ROOT}"; fi
+        if test_fault "history_tail_eio:${ctx}"; then tf=/proc/self/mem; fi
+        if test_fault "history_tr_fail:${ctx}"; then cf="${TEST_ROOT}"; fi   # tr は入力のリダイレクトで読むため、ディレクトリで実際の読み取りエラーを起こす
+        if test_fault "history_awk_eio:${ctx}"; then af=/proc/self/mem; fi
     fi
-    if [[ -n "$(tail -c 1 -- "${f}" 2>/dev/null)" ]]; then
+    check_history_header "${hf}" || return $?
+    # 最後の行が改行で終わること（読み取りに失敗した場合は、改行で終わっているとはみなさない）
+    if ! out="$(LC_ALL=C tail -c 1 -- "${tf}" 2>/dev/null)"; then
+        echo "最後の 1 バイトを読み取れません（tail: $(read_error_reason "${tf}")）"; return 2
+    fi
+    if [[ -n "${out}" ]]; then
         echo "最後の行が改行で終わっていません（書き込みが途中で終わった可能性があります）"; return 1
     fi
-    ctrl="$(LC_ALL=C tr -d '\t\n\040-\176\200-\377' <"${f}" 2>/dev/null | wc -c)"
-    if [[ "${ctrl}" != 0 ]]; then
+    # 制御文字（タブ・改行以外）を含まないこと（読み取りに失敗した場合は、含まないとはみなさない。
+    # 2>/dev/null を入力のリダイレクトより前に置き、開けない場合のエラーが標準エラーに出ないようにする）
+    if ! out="$(LC_ALL=C tr -d '\t\n\040-\176\200-\377' 2>/dev/null <"${cf}" | wc -c)"; then
+        echo "制御文字の確認でファイルを読み取れません（tr: $(read_error_reason "${cf}")）"; return 2
+    fi
+    if [[ "${out}" != 0 ]]; then
         echo "制御文字（タブ・改行以外）を含んでいます"; return 1
     fi
-    LC_ALL=C awk -F'\t' '
+    out="$(LC_ALL=C awk -F'\t' '
         function bad(msg) { printf "行 %d: %s\n", NR, msg; failed = 1; exit 1 }
         function isnum(v) { return v ~ /^[0-9]+$/ }
         function isrunid(v,  t) { t = v; gsub(/[0-9]/, "d", t); return t ~ /^dddddddd_dddddd_d+$/ }
@@ -1368,17 +1436,18 @@ validate_history() {
                 it[id] = NR
             }
         }
-    ' "${f}" 2>/dev/null || {
-        local rc=$?
-        (( rc == 1 )) || echo "読み取れません"
-        return 1
-    }
+    ' "${af}" 2>/dev/null)" || rc=$?
+    if (( rc == 1 )); then
+        printf '%s\n' "${out}"; return 1             # 内容の不正（行番号と理由）
+    elif (( rc != 0 )); then
+        echo "レコードの確認でファイルを読み取れません（awk の終了コード ${rc}: $(read_error_reason "${af}")）"; return 2
+    fi
     return 0
 }
 
 # 履歴ファイルを確認する（なければ 0600 で作成し、見出し行を書く）。不正なら停止する（自動では修復・削除・上書きしない）
 ensure_history_file() {
-    local why
+    local why rc
     if [[ ! -e "${HISTORY_FILE}" && ! -L "${HISTORY_FILE}" ]]; then
         if ! ( umask 077; set -o noclobber; printf '%s\n' "${HISTORY_HEADER}" >"${HISTORY_FILE}" ) 2>/dev/null; then
             fail_record "実行履歴を作成できません: ${HISTORY_FILE}"
@@ -1387,7 +1456,12 @@ ensure_history_file() {
         return 0
     fi
     why="$(private_file_ok "${HISTORY_FILE}" 0)" || fail_record "実行履歴を使用できません（${why}）: ${HISTORY_FILE}"
-    why="$(validate_history)" || fail_record "実行履歴の内容が不正です（${why//$'\n'/ }）: ${HISTORY_FILE}"
+    rc=0; why="$(validate_history ensure)" || rc=$?
+    if (( rc == 2 )); then
+        fail_record "実行履歴を読み取れません（${why//$'\n'/ }）: ${HISTORY_FILE}"
+    elif (( rc != 0 )); then
+        fail_record "実行履歴の内容が不正です（${why//$'\n'/ }）: ${HISTORY_FILE}"
+    fi
 }
 
 # 履歴に 1 行を追記する（失敗したら 1 を返す）。列は HISTORY_HEADER の順
@@ -1396,7 +1470,7 @@ ensure_history_file() {
 #   失敗した場合は、失敗した確認・処理と理由を HISTORY_ERROR に残す（診断用。履歴の内容・追記する行は含めない）
 HISTORY_ERROR=""
 append_history() {
-    local line i why
+    local line i why rc
     HISTORY_ERROR=""
     if [[ -n "${TEST_ROOT}" && "${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}" == "history_$1" ]]; then   # テスト用の失敗点
         HISTORY_ERROR="test_fault: テスト用の失敗点（history_$1）"; return 1
@@ -1409,8 +1483,15 @@ append_history() {
     if ! why="$(private_file_ok "${HISTORY_FILE}" 0)"; then
         HISTORY_ERROR="private_file_ok: ${why:-理由不明}"; return 1
     fi
-    if ! why="$(validate_history)"; then
-        why="${why//$'\n'/ }"; HISTORY_ERROR="validate_history: ${why:-理由不明}"; return 1
+    rc=0; why="$(validate_history "$1")" || rc=$?
+    if (( rc != 0 )); then
+        why="${why//$'\n'/ }"
+        if (( rc == 2 )); then
+            HISTORY_ERROR="validate_history（読み取りの失敗）: ${why:-理由不明}"
+        else
+            HISTORY_ERROR="validate_history: ${why:-理由不明}"   # 内容の不正（従来どおりの文言）
+        fi
+        return 1
     fi
     if ! why="$( { printf '%s\n' "${line}" >>"${HISTORY_FILE}"; } 2>&1 )"; then
         why="${why//$'\n'/ }"; HISTORY_ERROR="printf（追記）: ${why:-理由不明}"; return 1

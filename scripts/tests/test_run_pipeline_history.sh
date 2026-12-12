@@ -763,6 +763,113 @@ if selected no_record_before_lock; then
     case_end
 fi
 
+
+# ----------------------------------------------------------------------------
+# 履歴の読み取りの失敗と内容の不正の区別（診断）。読み取りに失敗した確認は通過させず、内容の不正とは別の理由として報告する。
+# 再試行はしない。end を記録できない場合の動作（終了コードは変えず、状態ファイルに finished を残し、次回は 60）は従来どおり
+# ----------------------------------------------------------------------------
+# end の記録の前の確認で、実際の open・read の失敗を起こす（テスト用の失敗点で、読むパスを存在しないパス・ディレクトリ・/proc/self/mem に差し替える）
+#   read_fail_end_case <名前> <失敗点> <理由の文言>
+read_fail_end_case() {
+    local name="$1" fault="$2" reason="$3" id
+    selected "${name}" || return 0
+    case_begin "${name}"
+    EXTRA_ENV=("CC_MUSE_PIPELINE_TEST_FAIL_AT=${fault}:end")
+    run_pipeline
+    EXTRA_ENV=()
+    rc_is 0
+    out_has "実行履歴に end を記録できませんでした"
+    out_has "end を記録できなかった理由: validate_history（読み取りの失敗）: ${reason}"
+    out_lacks "見出し行（形式・バージョン）が想定と異なります"
+    out_lacks "run_pipeline.sh: line"     # 開けない場合などのシェルのエラーが標準エラーに漏れない
+    id="$(last_run_id)"
+    [[ "$(hist_count "${id}" start)" == 1 && "$(hist_count "${id}" end)" == 0 ]] && ok "履歴は start だけ（end を追記していない）" || ng "履歴の記録: start $(hist_count "${id}" start)、end $(hist_count "${id}" end)"
+    [[ -f "${STATE}" ]] && grep -q $'^phase\tfinished$' "${STATE}" && grep -q $'^exit_code\t0$' "${STATE}" \
+        && ok "状態ファイルに終了（finished・終了コード 0）を残した" || ng "状態ファイルに終了が残っていない"
+    run_pipeline
+    rc_is 60
+    out_has "履歴に end を記録できていません"
+    case_end
+}
+read_fail_end_case history_read_fail_open history_open_fail "見出し行を読み取れません（開けません: No such file or directory）"
+read_fail_end_case history_read_fail_eio history_read_eio "見出し行を読み取れません（読み取りエラー: Input/output error）"
+read_fail_end_case history_read_fail_isdir history_read_isdir "見出し行を読み取れません（読み取りエラー: Is a directory）"
+read_fail_end_case history_read_fail_tail history_tail_eio "最後の 1 バイトを読み取れません（tail: Input/output error）"
+read_fail_end_case history_read_fail_tr history_tr_fail "制御文字の確認でファイルを読み取れません（tr: Is a directory）"
+read_fail_end_case history_read_fail_awk history_awk_eio "レコードの確認でファイルを読み取れません（awk の終了コード 2: Input/output error）"
+
+# 実行の開始時（既存の履歴の確認）に読み取りに失敗 → 60（「読み取れません」として報告し、「内容が不正」とは報告しない）。履歴は変更しない
+#   read_fail_ensure_case <名前> <失敗点> <理由の文言>
+read_fail_ensure_case() {
+    local name="$1" fault="$2" reason="$3" before
+    selected "${name}" || return 0
+    case_begin "${name}"
+    write_valid_history
+    before="$(fingerprint "${STATE}" "${HIST}")"
+    EXTRA_ENV=("CC_MUSE_PIPELINE_TEST_FAIL_AT=${fault}:ensure")
+    run_pipeline
+    EXTRA_ENV=()
+    expect_stop_unchanged "${before}" "実行履歴を読み取れません（${reason}）"
+    out_lacks "実行履歴の内容が不正です"
+    out_lacks "run_pipeline.sh: line"
+    case_end
+}
+read_fail_ensure_case history_ensure_read_eio history_read_eio "見出し行を読み取れません（読み取りエラー: Input/output error）"
+read_fail_ensure_case history_ensure_awk_eio history_awk_eio "レコードの確認でファイルを読み取れません（awk の終了コード 2: Input/output error）"
+
+# 実行中に履歴の内容が実際に変わった（見出し行の CR・BOM・バージョン、最後の改行の欠落）→ end を追記しない。
+# 理由は内容の不正として、長さ・最初に異なる位置・CR・BOM を示す（読み取りの失敗とは報告しない）
+#   content_end_case <名前> <変更する関数> <理由の文言>
+content_end_case() {
+    local name="$1" mutate="$2" reason="$3"
+    selected "${name}" || return 0
+    case_begin "${name}"
+    echo pause >"${R}/stub-unity-mode"
+    run_pipeline_bg
+    if wait_file "${R}/unity.paused"; then
+        "${mutate}"
+        cp -p "${HIST}" "${R}/hist-mutated"
+        : >"${R}/stub-unity-mode"
+        rm -f "${R}/unity.paused"
+        wait_bg
+        rc_is 0
+        out_has "実行履歴に end を記録できませんでした"
+        out_has "end を記録できなかった理由: validate_history: ${reason}"
+        out_lacks "読み取りの失敗"
+        cmp -s "${HIST}" "${R}/hist-mutated" && ok "履歴に追記・変更していない" || ng "履歴が変更された"
+        [[ -f "${STATE}" ]] && grep -q $'^phase\tfinished$' "${STATE}" && ok "状態ファイルに finished を残した" || ng "状態ファイルに finished がない"
+    else
+        ng "Unity の起動確認に到達しない"; wait_bg
+    fi
+    case_end
+}
+mut_crlf() { sed -i '1s/$/\r/' "${HIST}"; }
+mut_bom() { sed -i '1s/^/\xef\xbb\xbf/' "${HIST}"; }
+mut_version() { sed -i '1s/^#version/#version2/' "${HIST}"; }
+mut_no_newline() { truncate -s -1 "${HIST}"; }
+content_end_case history_end_header_crlf mut_crlf "見出し行（形式・バージョン）が想定と異なります（長さ 164 バイト、期待 163 バイト。最初に異なる位置: 164 バイト目。CR: あり、BOM: なし）"
+content_end_case history_end_header_bom mut_bom "見出し行（形式・バージョン）が想定と異なります（長さ 166 バイト、期待 163 バイト。最初に異なる位置: 1 バイト目。CR: なし、BOM: あり）"
+content_end_case history_end_header_version mut_version "見出し行（形式・バージョン）が想定と異なります（長さ 164 バイト、期待 163 バイト。最初に異なる位置: 9 バイト目。CR: なし、BOM: なし）"
+content_end_case history_end_no_newline mut_no_newline "最後の行が改行で終わっていません"
+
+# 実行の開始時: 見出し行だけで改行がない（EOF）・空の履歴 → 60（内容の不正）。履歴は変更しない
+#   eof_ensure_case <名前> <履歴の内容（printf の書式）> <理由の文言>
+eof_ensure_case() {
+    local name="$1" content="$2" reason="$3" before
+    selected "${name}" || return 0
+    case_begin "${name}"
+    mkdir -p "${SD}"; chmod 0700 "${SD}"
+    # shellcheck disable=SC2059
+    printf "${content}" >"${HIST}"; chmod 0600 "${HIST}"
+    before="$(fingerprint "${STATE}" "${HIST}")"
+    run_pipeline
+    expect_stop_unchanged "${before}" "実行履歴の内容が不正です（${reason}）"
+    out_lacks "読み取れません"
+    case_end
+}
+eof_ensure_case history_header_eof "${HEADER//%/%%}" "見出し行が改行で終わっていません（ファイルの終わり。163 バイト）"
+eof_ensure_case history_empty "" "履歴が空です（見出し行がありません）"
+
 echo
 echo "結果: ${PASSED} 件成功、${FAILED} 件失敗"
 if (( FAILED > 0 )); then
