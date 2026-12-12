@@ -821,7 +821,48 @@ cgroup のファイルが実行中に読めなくなった場合（`memory.curre
 
 #### 検証
 
-開発コンテナのスタブと擬似の `/proc`・`/sys/fs/cgroup`（`scripts/tests/test_run_pipeline_memory.sh`）のみ。**Muse 実機では未検証**。開発コンテナは cgroup v1 のため、cgroup v2 の統計は擬似のファイルでのみ確認している。
+**開発コンテナ・GitHub Actions**（スタブと擬似の `/proc`・`/sys/fs/cgroup`。Muse 実機ではない）:
+`scripts/tests/test_run_pipeline_memory.sh`（20 ケース）で次を確認した。
+- 取得元がある場合とない場合
+- 警告の発生、重複の抑制、再通知の間隔、解消。値を読めない間の保留を含む
+- スワップ・PSI・cgroup v2 の警告
+- 不正な値
+- OOM の疑いの診断
+- タイムアウト 67・SIGTERM 143 の動作に影響がないこと
+
+開発コンテナは cgroup v1 のため、cgroup v2 の統計は擬似のファイルでのみ確認している。
+
+#### Muse での検証結果（STEP 10-3d、PR #20 のコミット `240c77a`）
+
+**主要な正常系は合格**。Unity のライセンスを復旧してから、`scripts/run_pipeline.sh --skip-fetch` を既定の設定で 1 回実行した。
+
+| 項目 | 結果 |
+| --- | --- |
+| ライセンスの復旧 | Unity Personal（Assigned）。cleanup・verify に成功し、復旧の終了コード 0 |
+| パイプライン | 終了コード 0、全体 324 秒、WebGL ビルド 277 秒（BuildReport Succeeded、エラー・警告 0） |
+| メモリ（WebGL） | ピーク RSS 1,468 MiB、最小 MemAvailable 239 MiB、最大スワップ使用量 495 MiB。`計測値（KiB）` もログに記録 |
+| `memory-samples.tsv` | 0600、9 列、276 サンプル（約 1 秒間隔）。cgroup の列は取得できないことを示す `-` |
+| PSI | 取得できた。some avg10 の最大 3.35%、full avg10 の最大 3.17% |
+| MemAvailable の警告 | WebGL ビルド中に「MemAvailable が 256 MiB 未満」の警告が 3 回出て、それぞれ数秒で解消。処理は継続した。同じ警告の抑制は 0 回 |
+| cgroup v2 | メモリのコントローラーが無効のため「取得できません」と記録し、処理を継続 |
+| OOM killer の記録 | `/proc/vmstat` の `oom_kill` は 0 |
+| Blender | 新しい世代を公開。以前の世代と `legacy-*` は保持 |
+| ZIP | 4,011,901 バイト、17 ファイル、testzip 正常、SHA256 `b2e4aa5294403b75eccfd9c11ccd62e5f183ad167c61e2c19ac0e1fe158622cf` |
+| 履歴 | `start`・`end` が各 1 件、`success`・終了コード 0。過去の履歴は保持（全 10 行） |
+| 最終確認 | `pipeline-current.state` は削除済み。両方のロックを解放、残留プロセスなし、Git はクリーン |
+
+**Muse 実機で未確認の項目**:
+- PSI の警告（some avg10 が 10% 以上）。最大 3.35% のため発生していない
+- 条件が続く間の 60 秒ごとの再通知。警告はいずれも数秒で解消し、抑制は 0 回だった
+- スワップの増加の警告
+- cgroup v2 の統計と警告。Muse ではメモリのコントローラーが無効
+- OOM の疑いの診断。異常終了は試験していない
+- 値を読めない場合の保留
+- タイムアウト・中断時の動作
+
+これらはスタブでのみ確認している。
+
+既定の閾値（MemAvailable 256 MiB）では、通常の WebGL ビルドでも警告が出る（最小 239 MiB）。警告は診断のみで処理には影響しないため、閾値は変更していない。
 
 ### Blender 成果物の保護（STEP 10-3c）
 

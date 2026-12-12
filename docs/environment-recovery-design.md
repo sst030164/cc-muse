@@ -1491,7 +1491,16 @@ STEP 10-3 の詳細設計の 2 番目の PR。詳細は README「タイムアウ
   137 で記録が増えていなければ「OOM 以外の SIGKILL の可能性」、記録を読めなければ「判断できない」。137 だけでは断定しない。`/proc/vmstat` はシステム全体の値のため、他のプロセスの OOM でも増える
 - 記録: `pipeline.log`（警告・解消・ステップの終了時の KiB の値・PSI の最大・cgroup の要約・警告の回数・診断）、`summary.txt` の備考、`memory-samples.tsv`（ログディレクトリ、0600、1 秒ごと）
 - 丸め: ログ・`summary.txt` は四捨五入（整数演算 `(KiB + 512) / 1024`。従来の awk `%.0f` の偶数丸めを解消）、履歴は従来どおり切り捨て。差は最大 1 MiB で、正確な値は `計測値（KiB）`
-- 検証: 開発コンテナのスタブと擬似の `/proc`・`/sys/fs/cgroup` によるテスト（`scripts/tests/test_run_pipeline_memory.sh`）のみ。**Muse 実機では未検証**。Muse の PSI・cgroup v2 の有無は未確認
+- 検証（開発コンテナ・GitHub Actions）: スタブと擬似の `/proc`・`/sys/fs/cgroup` によるテスト（`scripts/tests/test_run_pipeline_memory.sh`、20 ケース）
+- Muse 実機での検証（PR #20 のコミット `240c77a`）: **主要な正常系は合格**
+  - 実行条件: ライセンスの復旧の後に、既定の設定・`--skip-fetch` で 1 回実行した
+  - 結果: 終了コード 0、全体 324 秒、WebGL ビルド 277 秒。WebGL のピーク RSS は 1,468 MiB、最小 MemAvailable は 239 MiB、最大スワップは 495 MiB
+  - PSI: 取得できた。some avg10 の最大は 3.35%、full avg10 の最大は 3.17%
+  - cgroup v2: メモリのコントローラーが無効のため「取得できません」と記録し、処理を継続した。`/proc/vmstat` の `oom_kill` は 0
+  - 警告: 「MemAvailable が 256 MiB 未満」が WebGL ビルド中に 3 回出て、それぞれ数秒で解消した（抑制は 0 回）
+  - `memory-samples.tsv`: 0600、276 サンプル
+  - 履歴・状態・ロック・成果物: 正常（詳細は README）
+- 実機で未確認の項目: PSI の 10% の警告、条件が続く間の 60 秒ごとの再通知、スワップの増加の警告、cgroup v2 の統計と警告、OOM の疑いの診断、値を読めない場合の保留、タイムアウト・中断時の動作。これらはスタブでのみ確認している
 
 ## 13. 実装・運用上の補足
 

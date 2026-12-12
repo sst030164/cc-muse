@@ -179,6 +179,20 @@ Muse 上で Unity Editor を実行する場合は、`/home/hatch/bin/unity` を�
 
 パイプライン全体（Unity 起動確認、Blender、シーン生成、WebGL ビルド、ZIP 作成）の処理時間は 351 秒でした（README の「Muse での検証結果（STEP 7-5）」を参照）。
 
+Muse でのメモリの統計の取得可否（STEP 10-3d の検証、2026-12-12）は次のとおりです（README の「メモリの診断（STEP 10-3d）」を参照）。
+
+| 統計 | 取得可否 |
+| --- | --- |
+| PSI（`/proc/pressure/memory`） | 取得できる |
+| cgroup v2 のメモリの統計 | 取得できない（メモリのコントローラーが無効） |
+| `/proc/vmstat` の `oom_kill` | 取得できる |
+
+この検証での WebGL ビルドの値は次のとおりです。
+- ピーク RSS 1,468 MiB
+- 最小 MemAvailable 239 MiB
+- 最大スワップ 495 MiB
+- PSI some avg10 の最大 3.35%
+
 ### 成果物の確認方法
 
 Muse は外部から接続できず、ポート公開もできないため、成果物はユーザーの PC で確認します。
