@@ -1,0 +1,115 @@
+# 開発コンテナ用テスト（Muse では実行しない）の一部を GitHub Actions の使い捨て Ubuntu runner で実行する。
+#
+# 対象: gnome-keyring-daemon が必要な 3 スイートと ShellCheck。
+#   - test_restore_unity_license.sh（期待 108 件成功）
+#   - test_restore_integration.sh（期待 23 件成功）
+#   - test_m0_isolation_check.sh（期待 26 件成功）
+#   - shellcheck scripts/run_pipeline.sh scripts/tests/test_run_pipeline_timeout.sh scripts/tests/test_run_pipeline_restore_lock.sh
+#
+# 安全上の前提:
+#   - シークレットは使わない（permissions は contents: read のみ。checkout は認証情報を残さない）
+#   - Muse・実際の Unity ID 認証・ライセンス有効化には一切アクセスしない（テストは apt・Unity CLI・Unity Editor をスタブに置き換え、
+#     dbus-daemon・gnome-keyring-daemon をテスト用の作業ディレクトリの中で隔離して起動する）
+#   - テストがシグナルを送るのは、テスト自身が起動して記録したプロセスだけ（runner は実行ごとに破棄される）
+#   - テストスクリプト・検証条件は変更しない。成功件数が期待値と一致しない場合も失敗にする
+name: container-tests
+
+on:
+  pull_request:
+    paths:
+      - "scripts/**"
+      - ".github/workflows/container-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install test dependencies (dbus, gnome-keyring, secret-tool, shellcheck)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends dbus gnome-keyring libsecret-tools shellcheck
+          for t in dbus-daemon dbus-send gnome-keyring-daemon secret-tool shellcheck python3 git flock setsid setpriv; do
+            printf '%-22s %s\n' "${t}" "$(command -v "${t}" || echo MISSING)"
+          done
+          shellcheck --version | sed -n 2p
+          bash --version | head -n 1
+
+      - name: ShellCheck
+        if: always()
+        run: |
+          set +e
+          shellcheck scripts/run_pipeline.sh scripts/tests/test_run_pipeline_timeout.sh scripts/tests/test_run_pipeline_restore_lock.sh
+          rc=$?
+          if (( rc == 0 )); then echo "::notice title=shellcheck::PASS（指摘なし）"; else echo "::error title=shellcheck::FAIL（終了コード ${rc}）"; fi
+          exit "${rc}"
+
+      # 各スイートを root で実行し、終了コードと結果行（成功件数・失敗件数）が期待値と完全に一致することを確認する
+      - name: test_restore_unity_license.sh (expect 108 passed)
+        if: always()
+        timeout-minutes: 25
+        run: |
+          set +e
+          sudo bash scripts/tests/test_restore_unity_license.sh 2>&1 | tee "${RUNNER_TEMP}/unity_license.out"
+          rc=${PIPESTATUS[0]}
+          line="$(grep -E '^passed: [0-9]+, failed: [0-9]+$' "${RUNNER_TEMP}/unity_license.out" | tail -n 1)"
+          if (( rc == 0 )) && [[ "${line}" == "passed: 108, failed: 0" ]]; then
+            echo "::notice title=test_restore_unity_license::PASS（${line}）"
+          else
+            echo "::error title=test_restore_unity_license::FAIL（終了コード ${rc}、結果: ${line:-結果行なし}）"
+            grep -E '^\s*NG:|^failed:' "${RUNNER_TEMP}/unity_license.out" | head -n 40
+            exit 1
+          fi
+
+      - name: test_restore_integration.sh (expect 23 passed)
+        if: always()
+        timeout-minutes: 25
+        run: |
+          set +e
+          sudo bash scripts/tests/test_restore_integration.sh 2>&1 | tee "${RUNNER_TEMP}/integration.out"
+          rc=${PIPESTATUS[0]}
+          line="$(grep -E '^PASSED: [0-9]+  FAILED: [0-9]+$' "${RUNNER_TEMP}/integration.out" | tail -n 1)"
+          if (( rc == 0 )) && [[ "${line}" == "PASSED: 23  FAILED: 0" ]]; then
+            echo "::notice title=test_restore_integration::PASS（${line}）"
+          else
+            echo "::error title=test_restore_integration::FAIL（終了コード ${rc}、結果: ${line:-結果行なし}）"
+            grep -E '^\s*NG:|^失敗したケース' "${RUNNER_TEMP}/integration.out" | head -n 40
+            exit 1
+          fi
+
+      - name: test_m0_isolation_check.sh (expect 26 passed)
+        if: always()
+        timeout-minutes: 20
+        run: |
+          set +e
+          sudo bash scripts/tests/test_m0_isolation_check.sh 2>&1 | tee "${RUNNER_TEMP}/m0.out"
+          rc=${PIPESTATUS[0]}
+          line="$(grep -E '^passed: [0-9]+, failed: [0-9]+' "${RUNNER_TEMP}/m0.out" | tail -n 1 | sed 's/ *$//')"
+          if (( rc == 0 )) && [[ "${line}" == "passed: 26, failed: 0" ]]; then
+            echo "::notice title=test_m0_isolation_check::PASS（${line}）"
+          else
+            echo "::error title=test_m0_isolation_check::FAIL（終了コード ${rc}、結果: ${line:-結果行なし}）"
+            grep -E '^\s*NG:' "${RUNNER_TEMP}/m0.out" | head -n 40
+            exit 1
+          fi
+
+      # テスト後に、テストが起動し得るプロセス（dbus-daemon・gnome-keyring-daemon・sleep など）の残りを一覧にする（シグナルは送らない）
+      - name: Leftover processes (report only)
+        if: always()
+        run: |
+          left="$(ps -eo pid,ppid,pgid,stat,etimes,user,comm | awk 'NR == 1 || $7 ~ /^(dbus-daemon|gnome-keyring-d|sleep|python3|secret-tool|unity|Unity)$/')"
+          printf '%s\n' "${left}"
+          n="$(( $(printf '%s\n' "${left}" | wc -l) - 1 ))"
+          echo "::notice title=leftover processes::${n} 件（runner 既存の dbus-daemon などを含む。一覧はログを参照）"
