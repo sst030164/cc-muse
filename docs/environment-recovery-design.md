@@ -1474,6 +1474,23 @@ STEP 10-3 の詳細設計の 2 番目の PR。詳細は README「タイムアウ
   テスト用の失敗点で、起動直後の SIGTERM で子孫までグループごと停止すること、同一性を確認できない場合（識別情報を読めない・PID の再利用）はシグナルを送らないことを確認した
 - 検証: 開発コンテナのスタブによるテスト（`scripts/tests/test_run_pipeline_blender_publish.sh`）のみ。**Muse 実機では未検証**
 
+### 12.6 メモリの診断（STEP 10-3d）
+
+詳細は README「メモリの診断（STEP 10-3d）」。メモリ不足の兆候を記録する診断機能で、パイプラインの動作（停止の条件・タイムアウト 67・終了コード・履歴と状態ファイルの形式・Blender・Unity・ZIP の生成と公開）は変えない。
+
+- 計測: `run_monitored` の 1 秒間隔のサンプリングに相乗りする。従来のピーク RSS・最小 MemAvailable・最大スワップは維持し、`/proc/meminfo` の読み取りを awk からシェルの組み込みの読み取りに変更（値は同じ）。
+  PSI（`/proc/pressure/memory`）、cgroup v2（`/proc/self/cgroup` の `0::` の行のパスの `memory.current`・`memory.peak`・`memory.max`・`memory.swap.current`・`memory.events`）、
+  `/proc/vmstat` の `oom_kill` を、読める場合だけ記録する。追加の読み取りはすべて組み込みの `read` で行い、1 秒ごとのプロセスの起動を増やさない
+- 取得元の判定: 事前確認で 1 回だけ行い、取得できない取得元は以降読まない（「取得できません（理由）」を記録して続行）。実行中の不正な値は使わず、ステップごとに 1 回だけ警告する。
+  末尾の改行がない最終行も読む。テストでは `CC_MUSE_PIPELINE_TEST_ROOT` の下の擬似のファイルを使う（`/proc/meminfo` は擬似のファイルがある場合だけ）
+- 警告: MemAvailable < 256 MiB、スワップのステップ内の増加 ≥ 256 MiB、PSI some avg10 ≥ 10%、cgroup の `memory.events` の `max`・`oom_kill` の増加。
+  種類ごとに、成立時に 1 回、継続中は 60 秒に 1 回まで（`CC_MUSE_MEM_WARN_REPEAT_SEC`）、解消時に 1 回。閾値は環境変数で変更でき、0 で無効、不正な値は既定値
+- OOM の診断: 異常終了（タイムアウト・中断を除く）の場合だけ。`/proc/vmstat`・cgroup の `oom_kill` がステップ内で増えていれば「OOM の疑い（断定ではない）」。
+  137 で記録が増えていなければ「OOM 以外の SIGKILL の可能性」、記録を読めなければ「判断できない」。137 だけでは断定しない。`/proc/vmstat` はシステム全体の値のため、他のプロセスの OOM でも増える
+- 記録: `pipeline.log`（警告・解消・ステップの終了時の KiB の値・PSI の最大・cgroup の要約・警告の回数・診断）、`summary.txt` の備考、`memory-samples.tsv`（ログディレクトリ、0600、1 秒ごと）
+- 丸め: ログ・`summary.txt` は四捨五入（整数演算 `(KiB + 512) / 1024`。従来の awk `%.0f` の偶数丸めを解消）、履歴は従来どおり切り捨て。差は最大 1 MiB で、正確な値は `計測値（KiB）`
+- 検証: 開発コンテナのスタブと擬似の `/proc`・`/sys/fs/cgroup` によるテスト（`scripts/tests/test_run_pipeline_memory.sh`）のみ。**Muse 実機では未検証**。Muse の PSI・cgroup v2 の有無は未確認
+
 ## 13. 実装・運用上の補足
 
 ### 13.1 ファイル構成案
@@ -1556,6 +1573,7 @@ STEP 10-3 の詳細設計の 2 番目の PR。詳細は README「タイムアウ
 | 冪等性・多重起動 | 各フェーズの再実行、ロック中の起動、パイプラインのロック中の起動 |
 | 状態ファイル | boot_id 不一致の記録で何もしないこと、壊れた状態ファイルで 80 になること、`cleanup_pending` からの `prepare` が拒否されること |
 | 統合（5.8） | `scripts/tests/test_restore_integration.sh`: 有効時のスキップ、無効時の復旧開始・ユーザー操作待ち（77・78）、別のセッションからの再開と完了、各フェーズの異常、VM 交換、ロックの競合・引き継ぎ（デッドロックしないこと）、監視プロセスの消失、後片付けの失敗、中断と再開、自動再試行をしないこと、冪等な再実行、単独実行の回帰 |
+| パイプラインのメモリの診断（12.6） | `scripts/tests/test_run_pipeline_memory.sh`: 擬似の `/proc/meminfo`・`/proc/pressure/memory`・`/proc/vmstat`・`/proc/self/cgroup`・`/sys/fs/cgroup` で、既存の計測の維持、取得元がある場合・ない場合、警告の発生・重複の抑制・再通知の間隔・解消、スワップ・PSI・cgroup の警告、不正な統計値・不正な設定、OOM の疑いの診断（137 と記録の増加・137 で増加なし・137 で記録を読めない・137 以外で増加・増加なしの失敗）、タイムアウト 67・SIGTERM 143 の動作に影響がないこと、MiB の丸め（summary 四捨五入・履歴切り捨て） |
 
 ### 14.2 Muse での実機テスト
 

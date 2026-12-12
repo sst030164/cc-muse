@@ -714,6 +714,7 @@ Unity は各ステップで次の形式で実行する（`-executeMethod` 以降
 ```
 
 各ステップの前にメモリとスワップの状況をログに出力する（MemAvailable が 600 MiB 未満の場合は警告するが、処理は継続する）。Blender・Unity の実行中は 1 秒間隔で、子プロセスを含むメモリ使用量（RSS の合計）、最小 MemAvailable、最大スワップ使用量を計測する。計測に失敗しても本体の処理は止めない。
+Blender・Unity の実行中は、メモリ不足の兆候（MemAvailable の低下・スワップの増加・PSI・cgroup の OOM の記録）を警告として記録し、異常終了時は OOM の疑いを診断する（「メモリの診断（STEP 10-3d）」を参照）。
 
 ### 出力先
 
@@ -746,6 +747,79 @@ ZIP の内容:
 - シンボリックリンク、ライセンスファイル（`*.ulf` `*.alf`）、認証情報（`.env*` `*.pem` `*.key` `id_rsa*` `id_ed25519*` `credentials*` `secrets*`）、ログ（`*.log`）は含めない
 - 一時ファイルに作成して整合性（CRC）と `index.html` の存在を確認してから置き換えるため、失敗時に既存の ZIP は壊れない
 - ZIP を Muse の外へ公開する処理や外部トンネルの作成は行わない。ZIP は手動でユーザーの PC に転送し、ローカル HTTP サーバーで確認する
+
+### メモリの診断（STEP 10-3d）
+
+Blender・Unity の実行中のメモリの状況を、**診断のためだけに**記録する。メモリ不足を理由にパイプラインを停止することはない（自動停止なし。SIGTERM・SIGKILL による停止の条件、タイムアウト 67、履歴・状態ファイルの形式は STEP 10-3c から変更なし）。
+
+#### 計測項目
+
+| 項目 | 取得元 | 記録先 |
+| --- | --- | --- |
+| ピークメモリ（監視対象のプロセスと子孫の RSS の合計） | `ps`（従来どおり） | ログ・`summary.txt`・履歴（WebGL） |
+| 最小 MemAvailable・最大スワップ使用量（SwapTotal − SwapFree） | `/proc/meminfo`（従来どおり。読み方だけ、プロセスを起動しない方式に変更） | ログ・`summary.txt`・履歴（WebGL） |
+| PSI（メモリ）の some・full の avg10・avg60 | `/proc/pressure/memory`（読める場合だけ） | ログ・`memory-samples.tsv` |
+| cgroup v2 の `memory.current`・`memory.peak`・`memory.max`・`memory.swap.current`・`memory.events`（oom・oom_kill・max・high） | `/proc/self/cgroup` の `0::` の行が示す `/sys/fs/cgroup/<パス>`（`memory.current` がある場合だけ。各ファイルはあるものだけ） | ログ・`memory-samples.tsv`（memory.current） |
+| システム全体の OOM killer の記録 | `/proc/vmstat` の `oom_kill`（ある場合だけ） | OOM の診断 |
+
+計測は既存の 1 秒間隔のサンプリングに相乗りし、追加分はシェルの組み込みの読み取りだけで行う（1 秒ごとのプロセスの起動は増やさない）。
+
+#### 警告の条件
+
+各ステップ（Blender・Unity の起動確認・シーン生成・WebGL ビルド）の実行中に、次の条件で `WARNING: メモリ警告（理由）` を出す（処理は継続する）。
+
+| 種類 | 条件（既定値） | 変更する環境変数（0 で無効） |
+| --- | --- | --- |
+| MemAvailable の低下 | MemAvailable < 256 MiB | `CC_MUSE_MEM_LOW_AVAIL_MIB` |
+| スワップの増加 | スワップ使用量がステップの開始から 256 MiB 以上増加 | `CC_MUSE_MEM_SWAP_GROWTH_MIB` |
+| PSI | some avg10 ≥ 10% | `CC_MUSE_MEM_PSI_SOME_AVG10_PCT` |
+| cgroup の上限 | `memory.events` の `max` が増加 | （無効にする設定なし） |
+| cgroup の OOM killer | `memory.events` の `oom_kill` が増加 | （無効にする設定なし） |
+
+- 重複の抑制: 同じ種類の警告は、条件が成り立った最初の 1 回だけ出し、条件が続く間は `CC_MUSE_MEM_WARN_REPEAT_SEC`（既定 60 秒。0 は再通知しない）に 1 回まで再通知する。毎秒は出さない。条件が解消したら「メモリ警告の解消（理由）」を 1 回記録する。抑制した回数はステップの終了時に記録する
+- 警告の内容: ステップの開始からの経過秒、MemAvailable、スワップ使用量（とステップの開始からの増加）、監視対象の RSS、PSI、cgroup の統計（取得できない項目は「取得できません」）
+- 環境変数が整数でない・範囲外の場合は警告して既定値を使う（処理は継続する）
+- 事前確認の「MemAvailable が 600 MiB 未満」の警告（各ステップの前）は従来どおり
+
+#### ログの見方
+
+- `pipeline.log`
+  - 事前確認: `メモリの警告の条件（診断のみ。0 は無効）: …`、`PSI（メモリ）: … を記録します` / `取得できません（理由）`、`cgroup v2（メモリ）: …`、`OOM killer の記録（…/proc/vmstat の oom_kill）: …`
+  - 実行中: `WARNING: メモリ警告（理由）: <ステップ> の開始から N 秒。…（処理は継続します）`、`メモリ警告の解消（理由）`
+  - ステップの終了時: 従来の「終了コード …、ピークメモリ …」の行に続けて、`計測値（KiB）: ピークメモリ …、最小 MemAvailable …、最大スワップ使用量 …`（丸める前の正確な値）、PSI の最大値、cgroup の要約、`メモリ警告: N 回（同じ警告の抑制 M 回）`、OOM の診断
+- `summary.txt`: 警告があったステップは `<ステップ>: メモリ警告 N 回（…）`、OOM の診断は `<ステップ>: OOM の疑い（断定ではありません。…）` などを備考に記録する
+- `memory-samples.tsv`（ログディレクトリ、0600）: 1 秒ごとの記録。列は `epoch`・`step`・`elapsed_sec`・`rss_kib`・`mem_available_kib`・`swap_used_kib`・`psi_some_avg10_pct`・`psi_full_avg10_pct`・`cgroup_current_kib`（取得できない値は空）。1 行は 100 バイト程度で、WebGL ビルド 300 秒でも 30 KiB 程度
+
+#### OOM の疑いの診断
+
+ステップが異常終了した場合（タイムアウト 67 はこのスクリプトが停止したため対象外。SIGINT・SIGTERM による中断も対象外）に、終了コードと OOM killer の記録の増加から診断する。**終了コード 137 だけでは OOM と断定しない**。
+
+| 状況 | 記録 |
+| --- | --- |
+| `/proc/vmstat` または cgroup の `oom_kill` がステップの開始から増加 | `WARNING: OOM の疑いがあります（断定ではありません）: …`（137 の場合は「SIGKILL による終了の可能性」を併記。`/proc/vmstat` はシステム全体の記録のため、他のプロセスの可能性も併記）と、最小 MemAvailable・最大スワップ・ピークメモリ・PSI の最大 |
+| 137 で、OOM killer の記録を読めたが増えていない | 「OOM killer の記録は増えていません（OOM 以外の SIGKILL の可能性があります。OOM とは断定しません）」 |
+| 137 で、OOM killer の記録を読めない | 「OOM killer の記録を読めない環境のため、OOM かどうかは判断できません」 |
+| 上記以外（137 以外で記録の増加なし） | 診断は出さない |
+
+終了コード（パイプラインの終了コード・履歴の `exit_code`）は診断によって変わらない。
+
+#### 取得できない環境での扱い
+
+PSI・cgroup v2・`/proc/vmstat` は、ない・読めない場合は事前確認で「取得できません（理由）。記録せずに続けます」と 1 回記録し、以降は読まない（パイプラインは失敗しない）。
+cgroup v1 だけの環境（`0::` の行がない）、パスに `..` を含む、`memory.current` がない場合も同様。
+実行中に値が不正になった場合（数値でない・形式が異なる）は、その値を使わずに続け、ステップごとに 1 回だけ `メモリの診断: …。この値は使わずに続けます` と警告する。
+`/proc/meminfo` の MemAvailable が読めない・不正な場合も同様（従来の計測は 0 として扱う）。
+
+#### MiB の単位と丸め
+
+- 内部の計測値はすべて KiB。MiB は 1 MiB = 1024 KiB
+- ログ・`summary.txt` の MiB は四捨五入（`(KiB + 512) / 1024` の整数演算）。STEP 10-3c までは awk の `%.0f` を使っており、ちょうど 0.5 MiB の端数が偶数側に丸められることがあった（例: 2560 KiB が 2 MiB）。STEP 10-3d で常に切り上げ側（3 MiB）に統一した
+- 履歴（`pipeline-history.tsv`）の MiB は従来どおり切り捨て（形式・換算は変更なし）
+- このため、同じ値でも端数が 0.5 MiB 以上の場合は、履歴の MiB が `summary.txt` より 1 MiB 小さくなる（STEP 10-3a・10-3b の検証で観察した 1 MiB の差はこの仕様による）。正確な値は `pipeline.log` の `計測値（KiB）` で確認する
+
+#### 検証
+
+開発コンテナのスタブと擬似の `/proc`・`/sys/fs/cgroup`（`scripts/tests/test_run_pipeline_memory.sh`）のみ。**Muse 実機では未検証**。開発コンテナは cgroup v1 のため、cgroup v2 の統計は擬似のファイルでのみ確認している。
 
 ### Blender 成果物の保護（STEP 10-3c）
 
@@ -906,7 +980,7 @@ Blender・Unity・ZIP 作成の処理ごとに上限時間を設け、ハング�
 
 **メモリ値の差（1 MiB）について**: 最小 MemAvailable と最大スワップは、`summary.txt`（173・536 MiB）と履歴（172・535 MiB）で 1 MiB 異なり、ピークメモリは一致した（1,457 MiB）。
 STEP 10-3a の検証結果と同じく、`summary.txt` は四捨五入（`fmt_mib`）、履歴は切り捨て（`kib_to_mib`）で同じ KiB の値から換算しており、端数が 0.5 MiB 以上の場合だけ 1 MiB 異なる。
-今回の差はこの丸め方の違いと整合する（元の KiB の値は記録していないため、断定はしていない）。
+今回の差はこの丸め方の違いと整合する（元の KiB の値は記録していないため、断定はしていない）。STEP 10-3d から、元の KiB の値を `pipeline.log` の `計測値（KiB）` に記録する（「メモリの診断（STEP 10-3d）」の「MiB の単位と丸め」）。
 
 **開発コンテナ・GitHub Actions での確認**（Muse 実機ではない）:
 
