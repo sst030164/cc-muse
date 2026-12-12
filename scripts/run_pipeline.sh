@@ -967,11 +967,11 @@ mem_step_sample() {
     fi
     # 毎秒の記録（調査用。書けない場合は記録をやめて続ける）
     if [[ -n "${MEM_SAMPLES_FILE}" ]]; then
-        local ps="-" pf="-"
-        [[ -n "${MS_PSI_SOME}" ]] && printf -v ps '%d.%02d' "$(( MS_PSI_SOME / 100 ))" "$(( MS_PSI_SOME % 100 ))"
-        [[ -n "${MS_PSI_FULL}" ]] && printf -v pf '%d.%02d' "$(( MS_PSI_FULL / 100 ))" "$(( MS_PSI_FULL % 100 ))"
+        local psi_s="-" psi_f="-"
+        [[ -n "${MS_PSI_SOME}" ]] && printf -v psi_s '%d.%02d' "$(( MS_PSI_SOME / 100 ))" "$(( MS_PSI_SOME % 100 ))"
+        [[ -n "${MS_PSI_FULL}" ]] && printf -v psi_f '%d.%02d' "$(( MS_PSI_FULL / 100 ))" "$(( MS_PSI_FULL % 100 ))"
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${EPOCHSECONDS:-0}" "${CURRENT_STEP%%.*}" "${elapsed}" "${rss:--}" "${MS_AVAIL:--}" "${MS_SWAP_USED:--}" \
-            "${ps}" "${pf}" "${MS_CG_CURRENT:--}" >>"${MEM_SAMPLES_FILE}" 2>/dev/null || MEM_SAMPLES_FILE=""
+            "${psi_s}" "${psi_f}" "${MS_CG_CURRENT:--}" >>"${MEM_SAMPLES_FILE}" 2>/dev/null || MEM_SAMPLES_FILE=""
     fi
 }
 

@@ -788,7 +788,7 @@ Blender・Unity の実行中のメモリの状況を、**診断のためだけ�
   - 実行中: `WARNING: メモリ警告（理由）: <ステップ> の開始から N 秒。…（処理は継続します）`、`メモリ警告の解消（理由）`
   - ステップの終了時: 従来の「終了コード …、ピークメモリ …」の行に続けて、`計測値（KiB）: ピークメモリ …、最小 MemAvailable …、最大スワップ使用量 …`（丸める前の正確な値）、PSI の最大値、cgroup の要約、`メモリ警告: N 回（同じ警告の抑制 M 回）`、OOM の診断
 - `summary.txt`: 警告があったステップは `<ステップ>: メモリ警告 N 回（…）`、OOM の診断は `<ステップ>: OOM の疑い（断定ではありません。…）` などを備考に記録する
-- `memory-samples.tsv`（ログディレクトリ、0600）: 1 秒ごとの記録。列は `epoch`・`step`・`elapsed_sec`・`rss_kib`・`mem_available_kib`・`swap_used_kib`・`psi_some_avg10_pct`・`psi_full_avg10_pct`・`cgroup_current_kib`（取得できない値は空）。1 行は 100 バイト程度で、WebGL ビルド 300 秒でも 30 KiB 程度
+- `memory-samples.tsv`（ログディレクトリ、0600）: 1 秒ごとの記録。列は `epoch`・`step`・`elapsed_sec`・`rss_kib`・`mem_available_kib`・`swap_used_kib`・`psi_some_avg10_pct`・`psi_full_avg10_pct`・`cgroup_current_kib`（取得できない値は `-`）。1 行は 100 バイト程度で、WebGL ビルド 300 秒でも 30 KiB 程度
 
 #### OOM の疑いの診断
 
