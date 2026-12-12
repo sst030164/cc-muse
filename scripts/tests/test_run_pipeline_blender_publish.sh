@@ -357,29 +357,49 @@ if selected replace_legacy; then
     case_end
 fi
 
-# 以前の世代の整理: 目印があり 3 ファイルと目印だけを含む世代を新しいものから 3 つ残す。目印のないもの・想定外の内容は削除しない
+# 以前の世代の整理: 削除の条件をすべて満たす世代（3 ファイルと目印がちょうど揃い、所有者が実行ユーザー、ハードリンクでなく、
+# SHA256 が目印の記載と一致）を新しいものから 3 つ残す。目印のないもの・改変・不完全な世代は、古くても削除しない
 if selected prune_generations; then
     case_begin prune_generations
-    mk_gen() {  # mk_gen <ディレクトリ> <実行 ID>
+    mk_gen() {  # mk_gen <ディレクトリ> <実行 ID>: 削除の条件をすべて満たす世代（目印に SHA256 を記載）
         local f; mkdir -p "$1"
         for f in sample_house.blend sample_house.fbx sample_house.png; do echo "$2 ${f}" >"$1/${f}"; done
-        printf 'format_version\t1\nrun_id\t%s\n' "$2" >"$1/.cc-muse-blender-generation"
+        { printf 'format_version\t1\nrun_id\t%s\n' "$2"
+          for f in sample_house.blend sample_house.fbx sample_house.png; do printf 'sha256.%s\t%s\n' "${f}" "$(sha256sum <"$1/${f}" | awk '{print $1}')"; done
+        } >"$1/.cc-muse-blender-generation"
     }
     mk_gen "${OUTD}" 20990101_000000_5
     for g in 20200101_000000_1 20200102_000000_2 20200103_000000_3 20200104_000000_4 20200105_000000_9; do mk_gen "${GENS}/${g}" "${g}"; done
-    echo user >"${GENS}/20200105_000000_9/extra.txt"
-    mkdir -p "${GENS}/legacy-20200101_000000"; echo legacy >"${GENS}/legacy-20200101_000000/sample_house.fbx"
-    keep_fp="$(fp_dir "${GENS}/20200105_000000_9")$(fp_dir "${GENS}/legacy-20200101_000000")$(fp_dir "${GENS}/20200104_000000_4")"
+    echo user >"${GENS}/20200105_000000_9/extra.txt"                                   # 想定外のファイル
+    mkdir -p "${GENS}/legacy-20200101_000000"; echo legacy >"${GENS}/legacy-20200101_000000/sample_house.fbx"   # 目印なし
+    # 改変・不完全な世代（いずれも有効な世代より古い。削除の対象と判定されれば整理されてしまう）
+    bad=(20190101_000000_11 20190102_000000_12 20190103_000000_13 20190104_000000_14 20190106_000000_16)
+    for g in "${bad[@]}"; do mk_gen "${GENS}/${g}" "${g}"; done
+    rm -f "${GENS}/20190101_000000_11/sample_house.png"                                  # 3 ファイルが揃っていない
+    echo modified >>"${GENS}/20190102_000000_12/sample_house.fbx"                         # SHA256 が目印と一致しない
+    rm -f "${GENS}/20190103_000000_13/sample_house.fbx"; echo hl >"${R}/hl.fbx"            # ハードリンク
+    ln "${R}/hl.fbx" "${GENS}/20190103_000000_13/sample_house.fbx"
+    sed -i '/^sha256\./d' "${GENS}/20190104_000000_14/.cc-muse-blender-generation"       # 目印に SHA256 がない
+    sed -i '/^format_version/d' "${GENS}/20190106_000000_16/.cc-muse-blender-generation"  # 目印の形式が不明
+    if (( EUID == 0 )); then                                                               # 所有者が実行ユーザーではない
+        bad+=(20190105_000000_15); mk_gen "${GENS}/20190105_000000_15" 20190105_000000_15
+        chown 12345 "${GENS}/20190105_000000_15/sample_house.blend"
+    fi
+    keep_fp=""
+    for g in 20200105_000000_9 legacy-20200101_000000 20200104_000000_4 "${bad[@]}"; do keep_fp+="$(fp_dir "${GENS}/${g}")"; done
     run_pipeline
     rc_is 0
-    for g in 20990101_000000_5 20200104_000000_4 20200103_000000_3 20200105_000000_9 legacy-20200101_000000; do
+    for g in 20990101_000000_5 20200104_000000_4 20200103_000000_3 20200105_000000_9 legacy-20200101_000000 "${bad[@]}"; do
         [[ -d "${GENS}/${g}" ]] && ok "保持: ${g}" || ng "削除された: ${g}"
     done
     for g in 20200102_000000_2 20200101_000000_1; do
         [[ ! -e "${GENS}/${g}" ]] && ok "整理: ${g}" || ng "整理されていない: ${g}"
     done
-    [[ "$(fp_dir "${GENS}/20200105_000000_9")$(fp_dir "${GENS}/legacy-20200101_000000")$(fp_dir "${GENS}/20200104_000000_4")" == "${keep_fp}" ]] \
-        && ok "保持した世代の内容は変更されていない" || ng "保持した世代の内容が変わった"
+    now_fp=""
+    for g in 20200105_000000_9 legacy-20200101_000000 20200104_000000_4 "${bad[@]}"; do now_fp+="$(fp_dir "${GENS}/${g}")"; done
+    [[ "${now_fp}" == "${keep_fp}" ]] && ok "保持した世代（改変・不完全なものを含む）の内容は変更されていない" || ng "保持した世代の内容が変わった"
+    [[ "$(cat "${R}/hl.fbx")" == hl ]] && ok "ハードリンクの相手のファイルは変更されていない" || ng "ハードリンクの相手が変わった"
+    [[ "$(cat "${LOGP}"/*/blender_publish.log | grep -c '^pruned')" == 2 ]] && ok "整理したのは 2 世代だけ" || ng "整理した世代の数が想定と異なる"
     out_has "古い世代を整理しました（保持数 3）"
     case_end
 fi
@@ -425,7 +445,7 @@ fail_case staging_create_fault ok 63 "Blender の一時領域を作成できま�
 fail_case verify_fault ok 63 "テスト用の失敗点（sample_house.png の検証）" "CC_MUSE_PIPELINE_TEST_FAIL_AT=blender_verify:sample_house.png"
 fail_case publish_verify_fault ok 63 "Blender の成果物を公開できませんでした（テスト用の失敗点（blender_publish_verify））" CC_MUSE_PIPELINE_TEST_FAIL_AT=blender_publish_verify
 fail_case publish_before_fault ok 63 "Blender の成果物を公開できませんでした（テスト用の失敗点（blender_publish_before））" CC_MUSE_PIPELINE_TEST_FAIL_AT=blender_publish_before
-fail_case publish_second_rename_fault ok 63 "以前の世代を出力先に戻しました" CC_MUSE_PIPELINE_TEST_FAIL_AT=blender_publish_second_rename
+fail_case no_exchange_refused ok 63 "renameat2(RENAME_EXCHANGE) が使えないため公開しません（既存の成果物は維持します" CC_MUSE_PIPELINE_TEST_FAIL_AT=blender_no_exchange
 fail_case blender_timeout hang 67 "タイムアウト: 3. Blender（FBX 生成） が上限 2 秒を超えました" CC_MUSE_TIMEOUT_BLENDER_SEC=2
 
 # 一時領域の作成の失敗では Blender を起動しない
@@ -537,10 +557,6 @@ crash_case() {
             blender_after_exchange)
                 published_by "${crashed_id}"
                 [[ -n "${left}" && "$(fp_dir "${left}")" == "${LEGACY_FP}" ]] && ok "入れ替え後: 既存の成果物は一時領域のパスにそのまま残る（失われない）" || ng "既存の成果物が見つからない: ${left:-なし}" ;;
-            blender_between_renames)
-                [[ ! -e "${OUTD}" ]] && ok "2 段階の間: 出力先は一時的に存在しない" || ng "出力先がある"
-                prev="$(compgen -G "${GENS}/legacy-*" | head -n 1)"
-                [[ -n "${prev}" && "$(fp_dir "${prev}")" == "${LEGACY_FP}" ]] && ok "2 段階の間: 既存の成果物は以前の世代の置き場にそのまま残る" || ng "既存の成果物が見つからない" ;;
         esac
         left_fp="$(fp_dir "${left}")"
         # 次回の実行: 正常に公開する。残った一時領域は削除しない
@@ -549,7 +565,6 @@ crash_case() {
         published_by "$(last_run_id)"
         out_has "以前の実行で残った Blender の一時領域があります（自動では削除しません"
         [[ -d "${left}" && "$(fp_dir "${left}")" == "${left_fp}" ]] && ok "残った一時領域は削除・変更していない" || ng "残った一時領域が変わった"
-        [[ "${point}" == blender_between_renames ]] && out_has "公開中の Blender の成果物がありません"
         unity_got_published_fbx
     else
         ng "停止点 ${point} に到達しない"; wait_bg
@@ -558,23 +573,110 @@ crash_case() {
 }
 crash_case crash_before_rename blender_before_rename
 crash_case crash_after_exchange blender_after_exchange
-crash_case crash_between_renames blender_between_renames CC_MUSE_PIPELINE_TEST_FAIL_AT=blender_no_exchange
+# 初回（出力先がない）で renameat2(RENAME_NOREPLACE) が使えない → 公開しない（存在の確認と rename の 2 段階には頼らない）
+if selected no_noreplace_refused; then
+    case_begin no_noreplace_refused
+    EXTRA_ENV=(CC_MUSE_PIPELINE_TEST_FAIL_AT=blender_no_new)
+    run_pipeline
+    EXTRA_ENV=()
+    rc_is 63
+    out_has "renameat2(RENAME_NOREPLACE) が使えないため公開しません"
+    out_has "既存の成果物は変更していません"
+    [[ ! -e "${OUTD}" ]] && ok "出力先は作成していない" || ng "出力先が作成された"
+    no_staging
+    unity_scene_not_called
+    history_end failure 63
+    case_end
+fi
 
-# renameat2(RENAME_EXCHANGE) が使えない場合の 2 段階の公開
-if selected two_step_publish; then
-    case_begin two_step_publish
+# ----------------------------------------------------------------------------
+# 公開の確定（renameat2 の成功）の後の失敗: 「既存の成果物は変更していない」と報告せず、公開済みとして報告する。
+# 一時領域のパス（入れ替え後は以前の成果物が入っている）を削除しない
+# ----------------------------------------------------------------------------
+#   post_commit_case <名前> <失敗点> <既存の成果物を用意するか（1/0）>
+post_commit_case() {
+    local name="$1" point="$2" seed="$3" id left prev
+    selected "${name}" || return 0
+    case_begin "${name}"
+    (( seed == 1 )) && seed_legacy
+    EXTRA_ENV=("CC_MUSE_PIPELINE_TEST_FAIL_AT=${point}")
+    run_pipeline
+    EXTRA_ENV=()
+    rc_is 63
+    out_has "Blender の成果物の公開は確定済み（出力先 ${OUTD} は今回の世代に更新済み）ですが、後続の処理に失敗しました"
+    out_lacks "既存の成果物は変更していません"
+    out_lacks "Blender の一時領域を削除しました"
+    id="$(last_run_id)"
+    published_by "${id}"
+    unity_scene_not_called
+    history_end failure 63
+    if (( seed == 1 )); then
+        left="$(staging_dirs)"
+        prev="$(compgen -G "${GENS}/legacy-*" | head -n 1 || true)"
+        if [[ "${point}" == blender_after_commit ]]; then
+            # 以前の成果物を移す前に失敗: 一時領域のパスにそのまま残り、削除されない
+            [[ -n "${left}" && "$(fp_dir "${left}")" == "${LEGACY_FP}" ]] && ok "既存の成果物は一時領域のパスにそのまま残る（削除しない）" || ng "既存の成果物が見つからない: ${left:-なし}"
+        else
+            # 以前の成果物を移した後に失敗: 以前の世代の置き場に残る
+            [[ -n "${prev}" && "$(fp_dir "${prev}")" == "${LEGACY_FP}" ]] && ok "既存の成果物は以前の世代の置き場に残る" || ng "既存の成果物が見つからない"
+            [[ -z "${left}" ]] && ok "一時領域のパスは残っていない（移動済み）" || ng "一時領域のパスが残っている: ${left}"
+        fi
+    else
+        no_staging
+    fi
+    case_end
+}
+post_commit_case post_commit_fault_exchange blender_after_commit 1
+post_commit_case post_commit_fault_new blender_after_commit 0
+post_commit_case post_commit_verify_fault blender_post_verify 1
+
+# 以前の成果物を以前の世代の置き場へ移せない（確定後）: 公開は有効（出力先は検証済み）。警告し、以前の成果物は一時領域のパスに残して削除しない
+if selected previous_move_fault; then
+    case_begin previous_move_fault
     seed_legacy
-    EXTRA_ENV=(CC_MUSE_PIPELINE_TEST_FAIL_AT=blender_no_exchange)
+    EXTRA_ENV=(CC_MUSE_PIPELINE_TEST_FAIL_AT=blender_previous_move)
     run_pipeline
     EXTRA_ENV=()
     rc_is 0
-    out_has "Blender の成果物を公開しました（方式: two-step）"
+    out_has "以前の成果物を以前の世代の置き場に移せず、一時領域のパスに残しました（自動では削除しません）"
     published_by "$(last_run_id)"
-    prev="$(compgen -G "${GENS}/legacy-*" | head -n 1)"
-    [[ -n "${prev}" && "$(fp_dir "${prev}")" == "${LEGACY_FP}" ]] && ok "既存の成果物を以前の世代として保持" || ng "既存の成果物が保持されていない"
-    no_staging
+    left="$(staging_dirs)"
+    [[ -n "${left}" && "$(fp_dir "${left}")" == "${LEGACY_FP}" ]] && ok "既存の成果物は一時領域のパスにそのまま残る（削除しない）" || ng "既存の成果物が見つからない: ${left:-なし}"
+    unity_got_published_fbx
+    history_end success 0
     case_end
 fi
+
+# SIGTERM（Blender の起動直後・グループの確定前）で、停止対象の同一性を確認できない → シグナルを送らない（停止を拒否する）
+#   stop_refused_case <名前> <同一性の失敗点>
+stop_refused_case() {
+    local name="$1" point="$2" bpid
+    selected "${name}" || return 0
+    case_begin "${name}"
+    seed_legacy
+    echo hang >"${R}/blender-mode"
+    EXTRA_ENV=("CC_MUSE_PIPELINE_TEST_FAIL_AT=pgid_pending_once:3,${point}" "CC_MUSE_PIPELINE_TEST_PAUSE_AT=pgid_pending:3")
+    run_pipeline_bg
+    EXTRA_ENV=()
+    if wait_file "${R}/pause.pgid_pending:3" && wait_file "${R}/hanging-blender"; then
+        kill -TERM "$(cat "${R}/pl.pid")"
+        wait_bg
+        rc_is 143
+        out_has "シグナルを送りません"
+        out_has "停止の診断:"
+        out_lacks "のプロセスを停止します"
+        out_lacks "直接停止します"
+        bpid="$(cat "${R}/pid-blender" 2>/dev/null)"
+        [[ -n "${bpid}" ]] && ! proc_gone "${bpid}" && ok "Blender（スタブ）にシグナルを送っていない（動作中のまま）" || ng "Blender（スタブ）が停止された"
+        unchanged
+        kill_own_stub_group "${R}/pid-blender"   # このテストのスタブを後片付けする（パイプラインは停止を拒否した）
+    else
+        ng "グループの確定前の停止点に到達しない"; wait_bg
+    fi
+    case_end
+}
+stop_refused_case stop_refused_unreadable stop_identity_unreadable
+stop_refused_case stop_refused_reused leader_reused_before_stop
 
 # ----------------------------------------------------------------------------
 # Unity が参照する FBX・シンボリックリンク

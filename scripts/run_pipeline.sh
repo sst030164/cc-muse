@@ -257,7 +257,8 @@ STOP_RESULT=""            # none / term / kill / unsafe / refused / refused_kill
 STOP_REMAINING=""         # 停止できなかった（残っている）プロセス
 
 # テスト用の失敗点（CC_MUSE_PIPELINE_TEST_ROOT の指定時のみ）
-test_fault() { [[ -n "${TEST_ROOT}" && "${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}" == "$1" ]]; }
+#   カンマ区切りで複数指定できる（例: pgid_pending_once:3,stop_identity_unreadable）
+test_fault() { [[ -n "${TEST_ROOT}" && ",${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}," == *",$1,"* ]]; }
 
 # /proc/PID/stat・status から識別情報を読む（外部コマンドを使わない）。読めなければ 1
 #   結果: PI_STATE PI_PPID PI_PGRP PI_SID PI_START PI_UID（実効 UID）
@@ -1917,9 +1918,12 @@ BLENDER_STAGING=""        # 今回作成した一時領域（公開前の失敗�
 BLENDER_FBX_SHA256=""     # 今回検証・公開した FBX の SHA256（Unity に渡す前に照合する）
 
 # 公開処理（python3 標準ライブラリのみ。引数: 一時領域 出力先 以前の世代の置き場 実行 ID 保持数 [テスト用のルート 失敗点 停止点]）
-#   終了コード: 0 = 公開した / 2 = 検証に失敗（何も変更していない） / 3 = 公開に失敗（何も変更していない）
-#               4 = 公開が途中で失敗（出力先が存在しない可能性。以前の世代の場所を出力する）
-#   出力（キー<TAB>値）: published（exchange / two-step / new）、previous（以前の世代の移動先）、previous_left、fbx_sha256、pruned、warning
+#   公開の確定点は renameat2 の成功（出力先の入れ替え、または出力先がない場合の移動）。確定の直後に published を出力する
+#   終了コード: 0 = 公開した
+#               2 = 検証に失敗（確定前。出力先は変更していない）
+#               3 = 公開に失敗（確定前。出力先は変更していない。RENAME_EXCHANGE・RENAME_NOREPLACE が使えない場合を含む）
+#               5 = 確定後の処理（fsync・公開後の確認など）に失敗（出力先は今回の世代に更新済み。以前の世代は previous / previous_left の場所）
+#   出力（キー<TAB>値）: published（exchange / new。確定の記録）、previous（以前の世代の移動先）、previous_left、fbx_sha256、pruned、warning、error
 BLENDER_PUBLISH_PY='
 import ctypes, errno, hashlib, os, re, signal, stat, sys, time
 
@@ -1933,8 +1937,10 @@ test_root, test_fault, test_pause = (sys.argv[6:9] + ["", "", ""])[:3]
 FILES = ["sample_house.blend", "sample_house.fbx", "sample_house.png"]
 MARKER = ".cc-muse-blender-generation"
 RUN_ID_RE = re.compile(r"^[0-9]{8}_[0-9]{6}_[0-9]+$")
+SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 AT_FDCWD, RENAME_NOREPLACE, RENAME_EXCHANGE = -100, 1, 2
 UNSUPPORTED = {errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)}
+EUID = os.geteuid()
 libc = ctypes.CDLL(None, use_errno=True)
 
 def out(key, value):
@@ -1945,7 +1951,8 @@ def fail(code, msg):
     sys.exit(code)
 
 def fault(name):
-    return bool(test_root) and test_fault == name
+    # テスト用の失敗点（カンマ区切りで複数指定できる）
+    return bool(test_root) and name in test_fault.split(",")
 
 def pause(name):
     if test_root and test_pause == name:
@@ -1955,23 +1962,13 @@ def pause(name):
             time.sleep(0.1)
 
 def renameat2(src, dst, flags):
+    # 代替の実装は使わない（存在を確認してから rename する方法は、確認と rename の間に作られたものを置き換え得るため）
     fn = getattr(libc, "renameat2", None)
     if fn is None:
         raise OSError(errno.ENOSYS, "renameat2 is not available")
     if fn(AT_FDCWD, os.fsencode(src), AT_FDCWD, os.fsencode(dst), flags) != 0:
         e = ctypes.get_errno()
         raise OSError(e, os.strerror(e), src)
-
-def rename_noreplace(src, dst):
-    # 移動先が存在しない場合だけ移動する（renameat2 が使えなければ、存在を確認してから rename）
-    try:
-        renameat2(src, dst, RENAME_NOREPLACE)
-    except OSError as e:
-        if e.errno not in UNSUPPORTED:
-            raise
-        if os.path.lexists(dst):
-            raise FileExistsError(errno.EEXIST, "destination exists", dst)
-        os.rename(src, dst)
 
 def fsync_path(path, directory=False):
     fd = os.open(path, os.O_RDONLY | (os.O_DIRECTORY if directory else 0) | os.O_NOFOLLOW)
@@ -2010,75 +2007,6 @@ def sha256_file(p):
             h.update(chunk)
     return h.hexdigest()
 
-# ---- 1. 一時領域の再検証（通常のディレクトリ・目印・3 ファイルのみ・通常のファイル） ----
-st = real_dir(staging)
-if not st or st.st_uid != os.geteuid():
-    fail(2, f"一時領域が通常のディレクトリではないか、所有者が異なります: {staging}")
-m = read_marker(staging)
-if not m or m.get("run_id") != run_id:
-    fail(2, f"一時領域の目印が今回の実行のものではありません: {staging}")
-entries = sorted(os.listdir(staging))
-unexpected = [e for e in entries if e not in FILES and e != MARKER]
-if unexpected:
-    fail(2, "一時領域に想定外のものがあります: " + ", ".join(unexpected))
-hashes = {}
-for name in FILES:
-    p = os.path.join(staging, name)
-    try:
-        fst = os.lstat(p)
-    except FileNotFoundError:
-        fail(2, f"{name} がありません")
-    if not stat.S_ISREG(fst.st_mode) or fst.st_size == 0 or fst.st_nlink != 1 or fst.st_uid != os.geteuid():
-        fail(2, f"{name} が通常のファイルでないか、空・ハードリンク・所有者が異なります")
-    hashes[name] = sha256_file(p)
-    fsync_path(p)
-if fault("blender_publish_verify"):
-    fail(2, "テスト用の失敗点（blender_publish_verify）")
-
-# 目印を、実行 ID と各ファイルの SHA256 を含む内容に置き換える（一時ファイルに書いてから rename）
-tmp = os.path.join(staging, MARKER + ".tmp")
-created_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-with open(tmp, "w", encoding="utf-8") as f:
-    f.write(f"format_version\t1\nrun_id\t{run_id}\ncreated_at\t{created_at}\n")
-    for name in FILES:
-        f.write(f"sha256.{name}\t{hashes[name]}\n")
-    f.flush()
-    os.fsync(f.fileno())
-os.chmod(tmp, 0o644)
-os.rename(tmp, os.path.join(staging, MARKER))
-
-# ---- 2. 出力先・以前の世代の置き場の確認（同じファイルシステム・通常のディレクトリ） ----
-parent = os.path.dirname(final)
-pst = os.stat(parent)
-if pst.st_dev != st.st_dev:
-    fail(3, "一時領域が出力先と同じファイルシステムにありません")
-fst = real_dir(final)
-if fst is False:
-    fail(3, f"出力先が通常のディレクトリではありません（シンボリックリンクなど）: {final}")
-if fst and fst.st_dev != st.st_dev:
-    fail(3, f"出力先が別のファイルシステム（マウントポイント）です: {final}")
-gst = real_dir(gens)
-if gst is False:
-    fail(3, f"以前の世代の置き場が通常のディレクトリではありません: {gens}")
-if gst is None:
-    os.mkdir(gens, 0o755)
-    fsync_path(parent, True)
-elif gst.st_dev != st.st_dev:
-    fail(3, f"以前の世代の置き場が別のファイルシステムです: {gens}")
-
-# 公開するディレクトリの権限・グループを、既存の出力先に合わせる（ない場合は umask に従う）
-if fst:
-    os.chmod(staging, stat.S_IMODE(fst.st_mode))
-    if fst.st_gid != st.st_gid:
-        try:
-            os.chown(staging, -1, fst.st_gid)
-        except OSError as e:
-            out("warning", f"出力先のグループを引き継げませんでした: {e}")
-else:
-    um = os.umask(0); os.umask(um)
-    os.chmod(staging, 0o777 & ~um)
-fsync_path(staging, True)
-
 def previous_name(d):
     pm = read_marker(d)
     base = pm.get("run_id") if pm and RUN_ID_RE.match(pm.get("run_id", "")) else "legacy-" + time.strftime("%Y%m%d_%H%M%S")
@@ -2088,94 +2016,163 @@ def previous_name(d):
         name = f"{base}.{n}"
     return os.path.join(gens, name)
 
-if fault("blender_publish_before"):
-    fail(3, "テスト用の失敗点（blender_publish_before）")
-pause("blender_before_rename")
+# ======== 確定前（ここでの失敗では出力先を変更していない。終了コード 2・3） ========
+try:
+    # ---- 1. 一時領域の再検証（通常のディレクトリ・目印・3 ファイルのみ・通常のファイル） ----
+    st = real_dir(staging)
+    if not st or st.st_uid != EUID:
+        fail(2, f"一時領域が通常のディレクトリではないか、所有者が異なります: {staging}")
+    m = read_marker(staging)
+    if not m or m.get("run_id") != run_id:
+        fail(2, f"一時領域の目印が今回の実行のものではありません: {staging}")
+    unexpected = [e for e in sorted(os.listdir(staging)) if e not in FILES and e != MARKER]
+    if unexpected:
+        fail(2, "一時領域に想定外のものがあります: " + ", ".join(unexpected))
+    hashes = {}
+    for name in FILES:
+        p = os.path.join(staging, name)
+        try:
+            fst = os.lstat(p)
+        except FileNotFoundError:
+            fail(2, f"{name} がありません")
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size == 0 or fst.st_nlink != 1 or fst.st_uid != EUID:
+            fail(2, f"{name} が通常のファイルでないか、空・ハードリンク・所有者が異なります")
+        hashes[name] = sha256_file(p)
+        fsync_path(p)
+    if fault("blender_publish_verify"):
+        fail(2, "テスト用の失敗点（blender_publish_verify）")
 
-# ---- 3. 公開 ----
-if not fst:
-    # 出力先がない（初回）: 一時領域をそのまま出力先にする（出力先が現れていれば失敗する）
-    try:
-        rename_noreplace(staging, final)
-    except OSError as e:
-        fail(3, f"出力先に移動できません: {e}")
-    fsync_path(parent, True)
-    out("published", "new")
-else:
-    dest = previous_name(final)
-    exchanged = False
-    # テスト用: 2 段階の経路を通す（blender_publish_second_rename は 2 段階の 2 回目の失敗）
-    if not fault("blender_no_exchange") and not fault("blender_publish_second_rename"):
-        try:
-            renameat2(staging, final, RENAME_EXCHANGE)
-            exchanged = True
-        except OSError as e:
-            if e.errno not in UNSUPPORTED:
-                fail(3, f"出力先と一時領域を入れ替えられません: {e}")
-            out("warning", f"renameat2(RENAME_EXCHANGE) が使えないため、2 段階の rename で公開します: {e}")
-    if exchanged:
+    # 目印を、実行 ID と各ファイルの SHA256 を含む内容に置き換える（一時ファイルに書いてから rename）
+    tmp = os.path.join(staging, MARKER + ".tmp")
+    created_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"format_version\t1\nrun_id\t{run_id}\ncreated_at\t{created_at}\n")
+        for name in FILES:
+            f.write(f"sha256.{name}\t{hashes[name]}\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o644)
+    os.rename(tmp, os.path.join(staging, MARKER))
+
+    # ---- 2. 出力先・以前の世代の置き場の確認（同じファイルシステム・通常のディレクトリ） ----
+    parent = os.path.dirname(final)
+    if os.stat(parent).st_dev != st.st_dev:
+        fail(3, "一時領域が出力先と同じファイルシステムにありません")
+    fst = real_dir(final)
+    if fst is False:
+        fail(3, f"出力先が通常のディレクトリではありません（シンボリックリンクなど）: {final}")
+    if fst and fst.st_dev != st.st_dev:
+        fail(3, f"出力先が別のファイルシステム（マウントポイント）です: {final}")
+    gst = real_dir(gens)
+    if gst is False:
+        fail(3, f"以前の世代の置き場が通常のディレクトリではありません: {gens}")
+    if gst is None:
+        os.mkdir(gens, 0o755)
         fsync_path(parent, True)
-        out("published", "exchange")
-        pause("blender_after_exchange")
-        # 一時領域のパスには以前の世代が入っている。以前の世代の置き場へ移して保持する
+    elif gst.st_dev != st.st_dev:
+        fail(3, f"以前の世代の置き場が別のファイルシステムです: {gens}")
+
+    # 公開するディレクトリの権限・グループを、既存の出力先に合わせる（ない場合は umask に従う）
+    if fst:
+        os.chmod(staging, stat.S_IMODE(fst.st_mode))
+        if fst.st_gid != st.st_gid:
+            try:
+                os.chown(staging, -1, fst.st_gid)
+            except OSError as e:
+                out("warning", f"出力先のグループを引き継げませんでした: {e}")
+    else:
+        um = os.umask(0); os.umask(um)
+        os.chmod(staging, 0o777 & ~um)
+    fsync_path(staging, True)
+    dest = previous_name(final) if fst else ""
+
+    if fault("blender_publish_before"):
+        fail(3, "テスト用の失敗点（blender_publish_before）")
+    pause("blender_before_rename")
+
+    # ---- 3. 公開（確定点）: 1 回の renameat2。対応していない場合は公開せずに失敗する ----
+    if fst:
+        method, flags, what = "exchange", RENAME_EXCHANGE, "RENAME_EXCHANGE"
+    else:
+        method, flags, what = "new", RENAME_NOREPLACE, "RENAME_NOREPLACE"
+    try:
+        if fault("blender_no_" + method):
+            raise OSError(errno.EINVAL, f"テスト用の失敗点（blender_no_{method}）")
+        renameat2(staging, final, flags)
+    except OSError as e:
+        if e.errno in UNSUPPORTED:
+            fail(3, f"renameat2({what}) が使えないため公開しません（既存の成果物は維持します。ファイルシステム・カーネルの対応を確認してください）: {e}")
+        fail(3, f"出力先に公開できません（renameat2({what})）: {e}")
+except SystemExit:
+    raise
+except Exception as e:
+    fail(3, f"公開前の処理で予期しないエラーが発生しました: {e!r}")
+
+# ======== 確定後（ここからの失敗は、出力先は今回の世代に更新済み。終了コード 5） ========
+out("published", method)
+try:
+    if fault("blender_after_commit"):
+        raise OSError(errno.EIO, "テスト用の失敗点（blender_after_commit）")
+    fsync_path(parent, True)
+    pause("blender_after_exchange")
+    if method == "exchange":
+        # 一時領域のパスには以前の世代が入っている。以前の世代の置き場へ移して保持する（移せなければ一時領域のパスに残す）
         try:
-            rename_noreplace(staging, dest)
+            if fault("blender_previous_move"):
+                raise OSError(errno.EIO, "テスト用の失敗点（blender_previous_move）")
+            renameat2(staging, dest, RENAME_NOREPLACE)
             fsync_path(gens, True)
             fsync_path(parent, True)
             out("previous", dest)
         except OSError as e:
             out("previous_left", staging)
-            out("warning", f"以前の世代を {gens} に移せませんでした（{staging} に残しています）: {e}")
-    else:
-        # 2 段階: 以前の世代を置き場へ移してから、一時領域を出力先にする（間で強制終了すると出力先が一時的に存在しない）
-        try:
-            rename_noreplace(final, dest)
-        except OSError as e:
-            fail(3, f"以前の世代を移せません: {e}")
-        fsync_path(gens, True)
-        fsync_path(parent, True)
-        out("previous", dest)
-        pause("blender_between_renames")
-        try:
-            if fault("blender_publish_second_rename"):
-                raise OSError(errno.EIO, "テスト用の失敗点（blender_publish_second_rename）")
-            rename_noreplace(staging, final)
-        except OSError as e:
-            # 以前の世代を出力先に戻す
-            try:
-                rename_noreplace(dest, final)
-                fsync_path(parent, True)
-                fail(3, f"出力先に移動できないため、以前の世代を出力先に戻しました: {e}")
-            except OSError as e2:
-                fail(4, f"出力先に移動できず、以前の世代も戻せません（以前の世代: {dest}）: {e}; {e2}")
-        fsync_path(parent, True)
-        out("published", "two-step")
+            out("warning", f"以前の世代を {gens} に移せませんでした（{staging} に残しています。自動では削除しません）: {e}")
 
-# ---- 4. 公開後の確認（出力先が今回の世代であること） ----
-pm = read_marker(final)
-if not pm or pm.get("run_id") != run_id:
-    fail(4, "公開後の出力先の目印が今回の実行のものではありません")
-for name in FILES:
-    p = os.path.join(final, name)
-    fst2 = os.lstat(p)
-    if not stat.S_ISREG(fst2.st_mode) or sha256_file(p) != hashes[name]:
-        fail(4, f"公開後の {name} が検証したものと一致しません")
-out("fbx_sha256", hashes["sample_house.fbx"])
+    # ---- 4. 公開後の確認（出力先が今回の世代であること） ----
+    pm = read_marker(final)
+    if not pm or pm.get("run_id") != run_id:
+        fail(5, "公開後の出力先の目印が今回の実行のものではありません")
+    for name in FILES:
+        p = os.path.join(final, name)
+        fst2 = os.lstat(p)
+        if fault("blender_post_verify") or not stat.S_ISREG(fst2.st_mode) or sha256_file(p) != hashes[name]:
+            fail(5, f"公開後の {name} が検証したものと一致しません")
+    out("fbx_sha256", hashes["sample_house.fbx"])
+except SystemExit:
+    raise
+except Exception as e:
+    fail(5, f"公開後の処理で失敗しました: {e!r}")
 
-# ---- 5. 以前の世代の整理（目印があり、3 ファイルと目印だけを含む世代を、新しいものから keep 個残す） ----
+# ---- 5. 以前の世代の整理（公開には影響しない。失敗は警告） ----
+#   削除してよい世代: 置き場の直下の通常のディレクトリで、名前が実行 ID の形式、所有者が実行ユーザー。目印が通常のファイル・実行ユーザーの所有・
+#   リンク数 1 で、format_version 1・run_id がディレクトリ名と一致。中身がちょうど 3 ファイルと目印で、各ファイルが通常のファイル・
+#   実行ユーザーの所有・リンク数 1・空でなく、SHA256 が目印の記載と一致する。1 つでも満たさなければ削除しない（改変・不完全な世代を残す）
 def prunable(d, name):
-    dst = real_dir(d)
-    if not dst or not RUN_ID_RE.match(name):
-        return False
-    pm2 = read_marker(d)
-    if not pm2 or pm2.get("run_id") != name:
-        return False
-    for e in os.listdir(d):
-        if e not in FILES and e != MARKER:
+    try:
+        if not RUN_ID_RE.match(name):
             return False
-        if not stat.S_ISREG(os.lstat(os.path.join(d, e)).st_mode):
+        dst = os.lstat(d)
+        if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != EUID:
             return False
-    return True
+        if sorted(os.listdir(d)) != sorted(FILES + [MARKER]):
+            return False
+        mst = os.lstat(os.path.join(d, MARKER))
+        if not stat.S_ISREG(mst.st_mode) or mst.st_uid != EUID or mst.st_nlink != 1:
+            return False
+        pm2 = read_marker(d)
+        if not pm2 or pm2.get("format_version") != "1" or pm2.get("run_id") != name:
+            return False
+        for f in FILES:
+            p = os.path.join(d, f)
+            fs = os.lstat(p)
+            if not stat.S_ISREG(fs.st_mode) or fs.st_uid != EUID or fs.st_nlink != 1 or fs.st_size == 0:
+                return False
+            expected = pm2.get("sha256." + f, "")
+            if not SHA_RE.match(expected) or sha256_file(p) != expected:
+                return False
+        return True
+    except OSError:
+        return False
 
 def run_id_key(n):
     a, b, c = n.split("_")
@@ -2185,7 +2182,8 @@ try:
     cands = sorted((n for n in os.listdir(gens) if prunable(os.path.join(gens, n), n)), key=run_id_key, reverse=True)
     for n in cands[keep:]:
         d = os.path.join(gens, n)
-        for e in os.listdir(d):
+        # 確認した名前だけを削除する（確認の後に増えたものがあれば rmdir が失敗し、その世代は残る）
+        for e in FILES + [MARKER]:
             os.unlink(os.path.join(d, e))
         os.rmdir(d)
         out("pruned", d)
@@ -2322,7 +2320,7 @@ verify_blender_staging() {
 
 # 検証した 3 ファイルを 1 つの世代として公開する（失敗した場合、出力先は変更していないか、以前の世代に戻している）
 publish_blender_generation() {
-    local log_file="${RUN_LOG_DIR}/blender_publish.log" rc=0 method previous left pruned warning error
+    local log_file="${RUN_LOG_DIR}/blender_publish.log" rc=0 method previous left pruned warning error final_id committed=0
     local -a args=("${BLENDER_STAGING}" "${BLENDER_OUTPUT_DIR}" "${BLENDER_GENERATIONS_DIR}" "${RUN_ID}" "${BLENDER_KEEP_GENERATIONS}")
     [[ -z "${TEST_ROOT}" ]] || args+=("${TEST_ROOT}" "${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}" "${CC_MUSE_PIPELINE_TEST_PAUSE_AT:-}")
     ( umask 077; : >>"${log_file}" ) 2>/dev/null || true
@@ -2332,18 +2330,26 @@ publish_blender_generation() {
     previous="$(awk -F'\t' '$1 == "previous" {print $2}' "${log_file}" 2>/dev/null | tail -n 1)"
     left="$(awk -F'\t' '$1 == "previous_left" {print $2}' "${log_file}" 2>/dev/null | tail -n 1)"
     error="$(awk -F'\t' '$1 == "error" {print $2}' "${log_file}" 2>/dev/null | tail -n 1)"
+    # 公開が確定したか: 確定の記録（published）があるか、出力先の目印が今回の実行のものになっている
+    # （確定の直後に公開処理が強制終了された場合も、出力先の状態で判定する）。確定後は、一時領域のパスを削除の対象にしない
+    final_id="$(blender_marker_run_id "${BLENDER_OUTPUT_DIR}")" || final_id=""
+    if [[ -n "${method}" || "${final_id}" == "${RUN_ID}" ]]; then committed=1; BLENDER_STAGING=""; fi
     if (( rc != 0 )); then
         add_row "${CURRENT_STEP}" "失敗" "${EXIT_BLENDER}"
+        if (( committed == 1 )); then
+            add_note "Blender: 成果物の公開は確定済みです（出力先は今回の世代に更新済み）が、後続の処理に失敗しました。以前の世代: ${previous:-${left:-不明}}"
+            fail "${EXIT_BLENDER}" "Blender の成果物の公開は確定済み（出力先 ${BLENDER_OUTPUT_DIR} は今回の世代に更新済み）ですが、後続の処理に失敗しました（${error:-終了コード ${rc}}）。以前の世代: ${previous:-${left:-不明}}（自動では削除しません。ログ: ${log_file}）"
+        fi
         case "${rc}" in
             2|3) fail "${EXIT_BLENDER}" "Blender の成果物を公開できませんでした（${error:-詳細はログ}）。既存の成果物は変更していません: ${BLENDER_OUTPUT_DIR}（ログ: ${log_file}）" ;;
-            4) add_note "Blender の成果物の公開が途中で失敗しました。以前の世代: ${previous:-不明}（${BLENDER_GENERATIONS_DIR}）"
-               fail "${EXIT_BLENDER}" "Blender の成果物の公開が途中で失敗しました（${error:-詳細はログ}）。出力先 ${BLENDER_OUTPUT_DIR} を確認してください。以前の世代: ${previous:-不明}（ログ: ${log_file}）" ;;
-            *) fail "${EXIT_BLENDER}" "Blender の成果物の公開処理が異常終了しました（終了コード ${rc}）。出力先 ${BLENDER_OUTPUT_DIR} と ${BLENDER_GENERATIONS_DIR} を確認してください（ログ: ${log_file}）" ;;
+            *) fail "${EXIT_BLENDER}" "Blender の成果物の公開処理が、公開の確定前に異常終了しました（終了コード ${rc}。出力先の目印は今回の実行のものではありません）。既存の成果物は変更していません: ${BLENDER_OUTPUT_DIR}（ログ: ${log_file}）" ;;
         esac
     fi
     BLENDER_FBX_SHA256="$(awk -F'\t' '$1 == "fbx_sha256" {print $2}' "${log_file}" 2>/dev/null | tail -n 1)"
-    [[ "${BLENDER_FBX_SHA256}" =~ ^[0-9a-f]{64}$ ]] || { add_row "${CURRENT_STEP}" "失敗" "${EXIT_FBX}"; fail "${EXIT_FBX}" "公開した FBX の SHA256 を取得できません（ログ: ${log_file}）"; }
-    BLENDER_STAGING=""   # 一時領域は出力先になった（または以前の世代が入った）。以降は削除の対象にしない
+    if (( committed == 0 )) || [[ ! "${BLENDER_FBX_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_FBX}"
+        fail "${EXIT_FBX}" "公開した FBX の SHA256 を取得できません。出力先 ${BLENDER_OUTPUT_DIR} を確認してください（ログ: ${log_file}）"
+    fi
     log "Blender の成果物を公開しました（方式: ${method}）: ${BLENDER_OUTPUT_DIR}"
     if [[ -n "${previous}" ]]; then
         log "以前の成果物を保持しました: ${previous}"
