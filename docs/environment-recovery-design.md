@@ -1420,7 +1420,21 @@ STEP 10-3 の詳細設計の 2 番目の PR。詳細は README「タイムアウ
     pidfd によるプロセスグループへの送信（`PIDFD_SIGNAL_PROCESS_GROUP`）は Linux 6.9 以降が必要で、Muse のカーネルでの可否を確認していないため採用しない
 - 履歴: 通常の終了として `end`（failure・67・ステップ）を記録し、状態ファイルを削除する（12.3 の形式・検証規則は変更なし）。
   SIGINT・SIGTERM（interrupted）や、VM 交換・SIGKILL による突然の終了（次回の実行が interrupted を記録）とは区別できる
-- 検証: 開発コンテナのスタブによるテスト（`scripts/tests/test_run_pipeline_timeout.sh`）のみ。PID・PGID の再利用・識別情報を読めない場合は、テスト用の失敗点で模擬した。**Muse 実機では未検証**
+- 診断（レビュー対応）: 停止の結果（`STOP_RESULT`・`STOP_REMAINING`）、停止を拒否した場合の識別情報（記録と現在の PID・親・PGID・SID・状態・starttime・UID）、
+  履歴に記録できなかった場合の失敗した確認と理由をログに出す（判定・シグナルの送信には影響しない。コマンドライン引数・履歴の内容は出さない）。
+  終了済みで未回収のリーダー（starttime・親が一致するゾンビ）や確認中に回収されたリーダーは、残留として扱わない（シグナルは送らない。送信の条件は変更なし）
+- 検証（Muse 実機、2026-12-12、コミット `72f9fc3`）: **主要な正常系の実機検証は合格**。
+  - 第 1 段階（不正値の拒否）: `CC_MUSE_TIMEOUT_ZIP_SEC=0` で終了コード 60、事前確認で 0 秒で停止。Blender・Unity・WebGL ビルドは未起動、
+    履歴は変更なし、`pipeline-current.state` は未作成、既存の ZIP は変更なし、両方のロックを解放、残留プロセスなし
+  - 第 2 段階（正常系の回帰）: 既定のタイムアウトで終了コード 0、全体 322 秒（Unity 起動確認 26 秒・Blender 5 秒・シーン生成 10 秒・WebGL ビルド 278 秒・ZIP 1 秒）。
+    タイムアウト（67）の誤検知・タイムアウトによる停止はなし。履歴は `start`・`end` 各 1 件（16 列、success・0、ZIP の SHA256・WebGL のメモリ値を記録）、
+    状態ファイルは削除、両方のロックを解放、残留プロセスなし、boot_id は不変。詳細は README「Muse での検証結果（STEP 10-3b）」
+- 検証（開発コンテナ・GitHub Actions）: `scripts/tests/test_run_pipeline_timeout.sh`（28 ケース）。PID・PGID の再利用・識別情報を読めない場合は、テスト用の失敗点で模擬した。
+  GitHub Actions（run 48920880840）で `test_restore_unity_license.sh` 108/108・`test_restore_integration.sh` 23/23・`test_m0_isolation_check.sh` 26/26・ShellCheck 成功
+- **Muse 実機で未検証**（強制タイムアウトの実機検証は未実施）: Unity・Blender・ZIP 作成の強制タイムアウト、終了コード 67 とプロセスの停止、
+  実際の Unity の SIGTERM・SIGKILL に対する挙動、PID・PGID の再利用が実際に起きた場合の停止の拒否
+- 既知の制約: 開発コンテナの ZIP 作成のタイムアウトのスタブテストで、end の記録の失敗と残留が間欠的に 2 回発生した。根本原因は未特定。
+  診断ログを追加したため、再発時に調査する
 
 ## 13. 実装・運用上の補足
 
@@ -1550,3 +1564,5 @@ STEP 9-3b-4 の Muse 実機検証（2026-12-11、5.9）で、`restore_environmen
 - 最小プロジェクトでのライセンス確認の妥当性と所要時間（U12・U13）
 - WebGL Build Support の配置（U14）、VM 交換後も `dbus-daemon` が常に存在するか（U9）、`/tmp` の扱い（U15）
 - Git の global 設定が VM 交換後も維持されるか（environment.md の既存の未検証事項）
+- **パイプラインの強制タイムアウト**（STEP 10-3b、12.4）: 不正値の拒否と既定値での正常系（誤検知なし）は 2026-12-12 に Muse で確認した。
+  実際にタイムアウトさせた場合の終了コード 67・プロセスの停止、実際の Unity の SIGTERM・SIGKILL に対する挙動、PID・PGID の再利用が実際に起きた場合の停止の拒否は未検証
