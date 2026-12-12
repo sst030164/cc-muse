@@ -674,6 +674,9 @@ if selected atomic_state; then
     run_pipeline_bg
     if wait_file "${R}/unity.paused"; then
         i1="$(stat -c %i "${STATE}")"
+        # 確認が終わるまでステップ 2b の状態ファイルへのハードリンクを保持し、inode の番号が解放・再利用されないようにする
+        # （置き換えが 2 回続くと、解放された番号が次の一時ファイルに再利用されることがあり、置き換えていても同じ番号になる）
+        ln -- "${STATE}" "${R}/state-2b.hold"
         grep -q $'^step\t2b. Unity 起動確認・ライセンスエラー検知$' "${STATE}" && ok "ステップ 2b に更新" || ng "ステップ: $(grep '^step' "${STATE}")"
         rm -f "${R}/unity.paused"
         echo pause_scene >"${R}/stub-unity-mode"
@@ -681,6 +684,7 @@ if selected atomic_state; then
             [[ "$(stat -c %i "${STATE}")" != "${i1}" ]] && ok "rename による置き換え（inode が変わる）" || ng "inode が同じ"
             rm -f "${R}/unity.paused"
         fi
+        rm -f -- "${R}/state-2b.hold"
         wait_bg
     else
         ng "起動確認に到達しない"; wait_bg
