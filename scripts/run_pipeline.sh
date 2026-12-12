@@ -112,6 +112,26 @@ FBX_NAME="sample_house.fbx"
 FETCH_TIMEOUT_SEC=120
 MEM_WARN_MIB=600          # 実行前の MemAvailable がこれを下回ると警告（処理は継続）
 MONITOR_INTERVAL_SEC=1
+
+# 実行中のメモリの警告（STEP 10-3d）。診断のみで、処理は止めない（メモリ不足による自動停止はしない）。
+# 環境変数で変更できる（0〜上限の整数。0 はその警告を無効にする。不正な値は警告して既定値を使い、処理は続ける）
+#   変数名                               既定値  条件
+#   CC_MUSE_MEM_LOW_AVAIL_MIB             256    MemAvailable がこの値（MiB）未満
+#   CC_MUSE_MEM_SWAP_GROWTH_MIB           256    スワップ使用量が、ステップの開始時からこの値（MiB）以上増えた
+#   CC_MUSE_MEM_PSI_SOME_AVG10_PCT        10     PSI（/proc/pressure/memory）の some avg10 がこの値（%）以上
+#   CC_MUSE_MEM_WARN_REPEAT_SEC           60     条件が続く間、同じ種類の警告を再び出すまでの最短間隔（0 は再通知しない）
+#   cgroup v2 の memory.events の oom_kill・max の増加は、常に警告する（取得できる場合）
+MEM_LOW_AVAIL_MIB=256
+MEM_SWAP_GROWTH_MIB=256
+MEM_PSI_SOME_AVG10_PCT=10
+MEM_WARN_REPEAT_SEC=60
+# メモリの統計の読み取り元（テスト用ルートの指定時は mem_sources_init がその下の擬似ファイルに切り替える）
+MEMINFO_FILE=/proc/meminfo
+VMSTAT_FILE=/proc/vmstat
+PSI_MEM_FILE=/proc/pressure/memory
+CGROUP_MEM_DIR=""         # cgroup v2 のメモリの統計のディレクトリ（取得できない場合は空）
+CGROUP_MEM_REASON=""
+PSI_AVAILABLE=0
 KILL_GRACE_SEC=15         # 中断時、SIGTERM から SIGKILL までの猶予
 
 # 処理ごとのタイムアウト（秒。STEP 10-3b）。環境変数で上書きできる（正の整数のみ。不正な値は 60）
@@ -594,13 +614,18 @@ trap on_exit EXIT
 
 meminfo_kib() {
     # $1: MemAvailable / SwapTotal / SwapFree など
-    awk -v key="$1:" '$1 == key {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0
+    awk -v key="$1:" '$1 == key {print $2; exit}' "${MEMINFO_FILE}" 2>/dev/null || echo 0
 }
 
 swap_used_kib() {
     local total free
     total="$(meminfo_kib SwapTotal)"; free="$(meminfo_kib SwapFree)"
-    echo $(( ${total:-0} - ${free:-0} ))
+    # 数値でない値は算術式に入れない（set -u で未定義の変数として扱われ、スクリプトが止まるため）。取得できない場合は 0
+    if [[ "${total}" =~ ^[0-9]{1,18}$ && "${free}" =~ ^[0-9]{1,18}$ ]] && (( 10#${free} <= 10#${total} )); then
+        echo $(( 10#${total} - 10#${free} ))
+    else
+        echo 0
+    fi
 }
 
 # 指定 PID の子孫と、指定プロセスグループに属するプロセスの RSS 合計（KiB）。
@@ -622,7 +647,14 @@ tree_rss_kib() {
         }' 2>/dev/null || echo 0
 }
 
-fmt_mib() { awk -v k="${1:-0}" 'BEGIN { printf "%.0f MiB", k / 1024 }'; }
+# KiB を MiB（1 MiB = 1024 KiB）に四捨五入して表示する（整数演算。端数がちょうど 0.5 MiB の場合は切り上げ）。
+# summary・pipeline.log の表示に使う。履歴（kib_to_mib）は切り捨てのため、同じ KiB の値でも最大 1 MiB 小さくなる。
+# 数値でない値は 0 として表示する
+fmt_mib() {
+    local k="${1:-0}"
+    [[ "${k}" =~ ^[0-9]{1,18}$ ]] || k=0
+    echo "$(( (10#${k} + 512) / 1024 )) MiB"
+}
 
 show_memory() {
     log "メモリ状況（$1）:"
@@ -631,10 +663,393 @@ show_memory() {
     fi
     local avail
     avail="$(meminfo_kib MemAvailable)"
+    if ! is_uint "${avail}"; then
+        log "MemAvailable: 取得できません（${MEMINFO_FILE} の値がないか不正です）、スワップ使用量: $(fmt_mib "$(swap_used_kib)")"
+        return 0
+    fi
     log "MemAvailable: $(fmt_mib "${avail}")、スワップ使用量: $(fmt_mib "$(swap_used_kib)")"
-    if (( ${avail:-0} / 1024 < MEM_WARN_MIB )); then
+    if (( PSI_AVAILABLE == 1 )) && mem_read_psi; then log "PSI（メモリ）: ${MS_PSI_TEXT}"; fi
+    if [[ -n "${CGROUP_MEM_DIR}" ]]; then mem_read_cgroup || true; log "cgroup v2（メモリ）: $(mem_cgroup_text)"; fi
+    if (( 10#${avail} / 1024 < MEM_WARN_MIB )); then
         warn "空きメモリが ${MEM_WARN_MIB} MiB 未満です。他のプロセスを停止してから実行することを推奨します（処理は継続します）"
     fi
+}
+
+# ============================================================================
+# メモリの診断（STEP 10-3d）。診断の記録だけで、処理の継続・停止・終了コードには影響しない。
+#   統計を読めない・値が不正な場合も、パイプラインを失敗させない（その値を使わずに続ける）。
+#   毎秒の読み取りは bash の組み込みの read だけで行い、外部コマンドを起動しない（計測の負荷を増やさない）
+# ============================================================================
+is_uint() { [[ "${1:-}" =~ ^[0-9]{1,18}$ ]]; }
+
+# KiB の値を「N MiB（K KiB）」で表示する（取得できない場合は「取得できません」）
+fmt_kib() { if is_uint "${1:-}"; then echo "$(fmt_mib "$1")（$1 KiB）"; else echo "取得できません"; fi; }
+
+# /proc/meminfo の MemAvailable とスワップ使用量（SwapTotal - SwapFree）を読む（KiB。欠落・不正は空）
+MS_AVAIL=""; MS_SWAP_USED=""
+mem_read_meminfo() {
+    local k v avail="" total="" free=""
+    MS_AVAIL=""; MS_SWAP_USED=""
+    while read -r k v _ || [[ -n "${k}" ]]; do
+        case "${k}" in
+            MemAvailable:) avail="${v}" ;;
+            SwapTotal:) total="${v}" ;;
+            SwapFree:) free="${v}" ;;
+        esac
+    done 2>/dev/null <"${MEMINFO_FILE}" || true
+    is_uint "${avail}" && MS_AVAIL="$(( 10#${avail} ))"
+    if is_uint "${total}" && is_uint "${free}" && (( 10#${free} <= 10#${total} )); then
+        MS_SWAP_USED="$(( 10#${total} - 10#${free} ))"
+    fi
+    [[ -n "${MS_AVAIL}" && -n "${MS_SWAP_USED}" ]]
+}
+
+# PSI（/proc/pressure/memory）を読む。some・full の avg10 を 0.01% 単位の整数で MS_PSI_SOME・MS_PSI_FULL に入れる
+#   戻り値: 0 = 読めた / 1 = ない・読めない / 2 = 値が不正（MS_PSI_REASON に理由）
+MS_PSI_SOME=""; MS_PSI_FULL=""; MS_PSI_TEXT=""; MS_PSI_REASON=""
+mem_read_psi() {
+    local kind a10 a60 _rest some="" full="" st="" ft=""
+    MS_PSI_SOME=""; MS_PSI_FULL=""; MS_PSI_TEXT=""; MS_PSI_REASON=""
+    if [[ ! -r "${PSI_MEM_FILE}" ]]; then
+        MS_PSI_REASON="${PSI_MEM_FILE} がありません（カーネルが PSI に対応していない、または無効）"; return 1
+    fi
+    while read -r kind a10 a60 _rest || [[ -n "${kind}" ]]; do
+        [[ "${kind}" == some || "${kind}" == full ]] || continue
+        a10="${a10#avg10=}"; a60="${a60#avg60=}"
+        if [[ ! "${a10}" =~ ^[0-9]{1,3}\.[0-9]{2}$ || ! "${a60}" =~ ^[0-9]{1,3}\.[0-9]{2}$ ]]; then
+            MS_PSI_REASON="${PSI_MEM_FILE} の ${kind} の値が不正です"; return 2
+        fi
+        if [[ "${kind}" == some ]]; then
+            some="$(( 10#${a10/./} ))"; st="some avg10=${a10}% avg60=${a60}%"
+        else
+            full="$(( 10#${a10/./} ))"; ft="full avg10=${a10}% avg60=${a60}%"
+        fi
+    done 2>/dev/null <"${PSI_MEM_FILE}" || true
+    if [[ -z "${some}" ]]; then
+        MS_PSI_REASON="${PSI_MEM_FILE} に some の行がありません"; return 2
+    fi
+    MS_PSI_SOME="${some}"; MS_PSI_FULL="${full}"
+    MS_PSI_TEXT="${st}${ft:+、${ft}}"
+    return 0
+}
+
+# 0.01% 単位の整数を「12.34%」で表示する
+fmt_pct100() { if is_uint "${1:-}"; then printf '%d.%02d%%' "$(( $1 / 100 ))" "$(( $1 % 100 ))"; else echo "記録なし"; fi; }
+
+# cgroup v2 のメモリの統計を読む（CGROUP_MEM_DIR がある場合だけ。KiB・件数）
+#   memory.current・memory.peak（ない版もある）・memory.max（max は上限なし）・memory.swap.current・memory.events（oom・oom_kill・max・high）
+#   戻り値: 0 = 読めた / 1 = 取得できない環境 / 2 = 値が不正、または読めないファイルがある（MS_CG_REASON に理由。読めた値は使う）
+#   事前確認の時点であったファイル（CG_PRESENT）が実行中に読めなくなった場合（cgroup の削除・移動など）は、「値が不正」と分けて「読めません」と報告する
+declare -A CG_PRESENT=()
+MS_CG_CURRENT=""; MS_CG_PEAK=""; MS_CG_MAX=""; MS_CG_SWAP=""; MS_CG_OOM=""; MS_CG_OOM_KILL=""; MS_CG_EV_MAX=""; MS_CG_EV_HIGH=""; MS_CG_REASON=""
+mem_read_cgroup() {
+    local d="${CGROUP_MEM_DIR}" v k n f bad="" gone=""
+    MS_CG_CURRENT=""; MS_CG_PEAK=""; MS_CG_MAX=""; MS_CG_SWAP=""; MS_CG_OOM=""; MS_CG_OOM_KILL=""; MS_CG_EV_MAX=""; MS_CG_EV_HIGH=""; MS_CG_REASON=""
+    [[ -n "${d}" ]] || return 1
+    # memory.current は必須。ほかは、あるものだけ読む（事前確認の時点であったものが読めなければ報告する）
+    for f in memory.current memory.peak memory.max memory.swap.current memory.events; do
+        if [[ ! -r "${d}/${f}" ]]; then
+            [[ "${f}" == memory.current || -n "${CG_PRESENT[${f}]:-}" ]] && gone+=" ${f}"
+        fi
+    done
+    v=""; { IFS= read -r v <"${d}/memory.current"; } 2>/dev/null || true
+    if is_uint "${v}"; then MS_CG_CURRENT="$(( 10#${v} / 1024 ))"; elif [[ -r "${d}/memory.current" ]]; then bad+=" memory.current"; fi
+    if [[ -r "${d}/memory.peak" ]]; then
+        v=""; { IFS= read -r v <"${d}/memory.peak"; } 2>/dev/null || true
+        if is_uint "${v}"; then MS_CG_PEAK="$(( 10#${v} / 1024 ))"; else bad+=" memory.peak"; fi
+    fi
+    if [[ -r "${d}/memory.max" ]]; then
+        v=""; { IFS= read -r v <"${d}/memory.max"; } 2>/dev/null || true
+        if [[ "${v}" == max ]]; then MS_CG_MAX="上限なし"
+        elif is_uint "${v}"; then MS_CG_MAX="$(fmt_kib "$(( 10#${v} / 1024 ))")"
+        else bad+=" memory.max"; fi
+    fi
+    if [[ -r "${d}/memory.swap.current" ]]; then
+        v=""; { IFS= read -r v <"${d}/memory.swap.current"; } 2>/dev/null || true
+        if is_uint "${v}"; then MS_CG_SWAP="$(( 10#${v} / 1024 ))"; else bad+=" memory.swap.current"; fi
+    fi
+    if [[ -r "${d}/memory.events" ]]; then
+        while read -r k n _ || [[ -n "${k}" ]]; do
+            case "${k}" in
+                oom|oom_kill|max|high)
+                    if ! is_uint "${n}"; then bad+=" memory.events(${k})"; continue; fi
+                    case "${k}" in
+                        oom) MS_CG_OOM="$(( 10#${n} ))" ;;
+                        oom_kill) MS_CG_OOM_KILL="$(( 10#${n} ))" ;;
+                        max) MS_CG_EV_MAX="$(( 10#${n} ))" ;;
+                        high) MS_CG_EV_HIGH="$(( 10#${n} ))" ;;
+                    esac ;;
+            esac
+        done 2>/dev/null <"${d}/memory.events" || true
+    fi
+    if [[ -n "${gone}" ]]; then MS_CG_REASON="読めません:${gone}（実行中に cgroup が削除・移動された可能性があります）"; fi
+    if [[ -n "${bad}" ]]; then MS_CG_REASON+="${MS_CG_REASON:+。}値が不正:${bad}"; fi
+    [[ -z "${MS_CG_REASON}" ]] || return 2
+    return 0
+}
+
+# cgroup の統計の表示（直前の mem_read_cgroup の値）
+mem_cgroup_text() {
+    echo "memory.current $(fmt_kib "${MS_CG_CURRENT}")、memory.peak $(fmt_kib "${MS_CG_PEAK}")、memory.max ${MS_CG_MAX:-取得できません}、memory.swap.current $(fmt_kib "${MS_CG_SWAP}")、memory.events oom ${MS_CG_OOM:--}・oom_kill ${MS_CG_OOM_KILL:--}・max ${MS_CG_EV_MAX:--}・high ${MS_CG_EV_HIGH:--}"
+}
+
+# /proc/vmstat の oom_kill（システム全体の OOM killer の発動回数。Linux 4.13 以降）を MS_VM_OOM に入れる（読めなければ 1）
+MS_VM_OOM=""
+mem_read_vmstat_oom() {
+    local k v
+    MS_VM_OOM=""
+    [[ -r "${VMSTAT_FILE}" ]] || return 1
+    while read -r k v _ || [[ -n "${k}" ]]; do
+        if [[ "${k}" == oom_kill ]]; then is_uint "${v}" && MS_VM_OOM="$(( 10#${v} ))"; break; fi
+    done 2>/dev/null <"${VMSTAT_FILE}" || true
+    [[ -n "${MS_VM_OOM}" ]]
+}
+
+# 統計の読み取り元を決め、取得できるかを記録する（事前確認で 1 回。取得できなくても続ける）
+mem_sources_init() {
+    local cgfile cgroot line path="" rc
+    if [[ -n "${TEST_ROOT}" ]]; then
+        # テスト用: 擬似の /proc・/sys/fs/cgroup を使う（/proc/meminfo は擬似のものがある場合だけ）
+        [[ -e "${TEST_ROOT}/proc/meminfo" ]] && MEMINFO_FILE="${TEST_ROOT}/proc/meminfo"
+        VMSTAT_FILE="${TEST_ROOT}/proc/vmstat"
+        PSI_MEM_FILE="${TEST_ROOT}/proc/pressure/memory"
+        cgfile="${TEST_ROOT}/proc/self/cgroup"; cgroot="${TEST_ROOT}/sys/fs/cgroup"
+    else
+        cgfile=/proc/self/cgroup; cgroot=/sys/fs/cgroup
+    fi
+    rc=0; mem_read_psi || rc=$?
+    case "${rc}" in
+        0) PSI_AVAILABLE=1; log "PSI（メモリ）: ${PSI_MEM_FILE} を記録します（${MS_PSI_TEXT}）" ;;
+        2) PSI_AVAILABLE=1; warn "PSI（メモリ）: ${MS_PSI_REASON}。不正な値は使わずに続けます" ;;
+        *) PSI_AVAILABLE=0; log "PSI（メモリ）: 取得できません（${MS_PSI_REASON}）。記録せずに続けます" ;;
+    esac
+    CGROUP_MEM_DIR=""; CGROUP_MEM_REASON=""
+    if [[ -r "${cgfile}" ]]; then
+        while IFS= read -r line; do
+            [[ "${line}" == 0::* ]] && path="${line#0::}"
+        done 2>/dev/null <"${cgfile}" || true
+        if [[ -z "${path}" ]]; then
+            CGROUP_MEM_REASON="cgroup v2 の統一階層ではありません（${cgfile} に 0:: の行がありません）"
+        elif [[ "${path}" != /* || "${path}" == *..* ]]; then
+            CGROUP_MEM_REASON="cgroup のパスが不正です"
+        else
+            path="${path%/}"
+            if [[ -f "${cgroot}${path}/memory.current" ]]; then
+                CGROUP_MEM_DIR="${cgroot}${path}"
+            else
+                CGROUP_MEM_REASON="${cgroot}${path}/memory.current がありません（ルートの cgroup、またはメモリのコントローラーが無効）"
+            fi
+        fi
+    else
+        CGROUP_MEM_REASON="${cgfile} を読めません"
+    fi
+    CG_PRESENT=()
+    if [[ -n "${CGROUP_MEM_DIR}" ]]; then
+        for line in memory.peak memory.max memory.swap.current memory.events; do
+            [[ -r "${CGROUP_MEM_DIR}/${line}" ]] && CG_PRESENT[${line}]=1
+        done
+        rc=0; mem_read_cgroup || rc=$?
+        log "cgroup v2（メモリ）: ${CGROUP_MEM_DIR} を記録します（$(mem_cgroup_text)）"
+        (( rc != 2 )) || warn "cgroup v2（メモリ）: ${MS_CG_REASON}。不正な値は使わずに続けます"
+    else
+        log "cgroup v2（メモリ）: 取得できません（${CGROUP_MEM_REASON}）。記録せずに続けます"
+    fi
+    if mem_read_vmstat_oom; then
+        log "OOM killer の記録（${VMSTAT_FILE} の oom_kill）: ${MS_VM_OOM}"
+    else
+        log "OOM killer の記録（${VMSTAT_FILE} の oom_kill）: 取得できません（OOM の疑いは、cgroup の記録がある場合だけ判断します）"
+    fi
+}
+
+# メモリの警告の条件を環境変数から読み込む（不正な値は警告して既定値を使う。処理は止めない）
+load_mem_settings() {
+    local spec var target max val
+    for spec in CC_MUSE_MEM_LOW_AVAIL_MIB:MEM_LOW_AVAIL_MIB:1048576 CC_MUSE_MEM_SWAP_GROWTH_MIB:MEM_SWAP_GROWTH_MIB:1048576 \
+                CC_MUSE_MEM_PSI_SOME_AVG10_PCT:MEM_PSI_SOME_AVG10_PCT:100 CC_MUSE_MEM_WARN_REPEAT_SEC:MEM_WARN_REPEAT_SEC:86400; do
+        IFS=: read -r var target max <<<"${spec}"
+        [[ -n "${!var+x}" ]] || continue
+        val="${!var}"
+        if [[ "${val}" =~ ^[0-9]{1,7}$ ]] && (( 10#${val} <= max )); then
+            printf -v "${target}" '%d' "$(( 10#${val} ))"
+        else
+            warn "環境変数 ${var} の値が不正なため、既定値 ${!target} を使います（0〜${max} の整数。メモリの警告は診断のみで、処理は止めません）"
+        fi
+    done
+    log "メモリの警告の条件（診断のみ。0 は無効）: MemAvailable < ${MEM_LOW_AVAIL_MIB} MiB、スワップ使用量の増加 >= ${MEM_SWAP_GROWTH_MIB} MiB、PSI some avg10 >= ${MEM_PSI_SOME_AVG10_PCT}%、cgroup の oom_kill・max の増加。同じ警告の間隔 ${MEM_WARN_REPEAT_SEC} 秒"
+}
+
+# ---- ステップ（run_monitored）ごとの状態 ----
+declare -A MEMW_ACTIVE=() MEMW_LAST=() MEMW_INVALID=()
+MEMW_COUNT=0; MEMW_SUPPRESSED=0
+MEMW_SWAP_START=""; MEMW_VM_OOM_START=""; MEMW_CG_OOM_KILL_START=""; MEMW_CG_MAX_START=""
+MEMW_CG_OOM_KILL_SEEN=""; MEMW_CG_MAX_SEEN=""
+MEMW_PSI_SOME_MAX=""; MEMW_PSI_FULL_MAX=""; MEMW_CG_CURRENT_MAX=""
+MEM_SAMPLES_FILE=""
+
+mem_step_begin() {
+    MEMW_ACTIVE=(); MEMW_LAST=(); MEMW_INVALID=()
+    MEMW_COUNT=0; MEMW_SUPPRESSED=0
+    MEMW_PSI_SOME_MAX=""; MEMW_PSI_FULL_MAX=""; MEMW_CG_CURRENT_MAX=""
+    mem_read_meminfo || true
+    MEMW_SWAP_START="${MS_SWAP_USED}"
+    MEMW_VM_OOM_START=""; mem_read_vmstat_oom && MEMW_VM_OOM_START="${MS_VM_OOM}"
+    MEMW_CG_OOM_KILL_START=""; MEMW_CG_MAX_START=""
+    if [[ -n "${CGROUP_MEM_DIR}" ]]; then
+        mem_read_cgroup || true
+        MEMW_CG_OOM_KILL_START="${MS_CG_OOM_KILL}"; MEMW_CG_MAX_START="${MS_CG_EV_MAX}"
+    fi
+    MEMW_CG_OOM_KILL_SEEN="${MEMW_CG_OOM_KILL_START}"; MEMW_CG_MAX_SEEN="${MEMW_CG_MAX_START}"
+    if [[ -n "${RUN_LOG_DIR}" && -d "${RUN_LOG_DIR}" ]]; then
+        MEM_SAMPLES_FILE="${RUN_LOG_DIR}/memory-samples.tsv"
+        if [[ ! -e "${MEM_SAMPLES_FILE}" ]]; then
+            ( umask 077; printf 'epoch\tstep\telapsed_sec\trss_kib\tmem_available_kib\tswap_used_kib\tpsi_some_avg10_pct\tpsi_full_avg10_pct\tcgroup_current_kib\n' >"${MEM_SAMPLES_FILE}" ) 2>/dev/null || MEM_SAMPLES_FILE=""
+        fi
+    else
+        MEM_SAMPLES_FILE=""
+    fi
+}
+
+# 不正な値を、ステップごとに 1 回だけ警告する
+mem_invalid_once() {
+    [[ -n "${MEMW_INVALID[$1]:-}" ]] && return 0
+    MEMW_INVALID[$1]=1
+    warn "メモリの診断: $2。この値は使わずに続けます（この値による警告の判定は、正常な値を読めるまで保留します。処理は継続します）"
+}
+
+# 警告を出すか（同じ種類は、条件が続く間 MEM_WARN_REPEAT_SEC 秒に 1 回まで。0 は再通知しない）
+#   $1: 種類 $2: 条件の判定（1 = 成り立つ / 0 = 正常な値で成り立たない / 2 = 値が不明（読めない・不正）） $3: 警告の理由 $4: 経過秒 $5: 監視対象の RSS（KiB）
+#   値が不明の場合は判定を保留する（発生中の警告を解消とせず、新しい警告も出さない）。解消は、正常な値で条件が成り立たない場合だけ
+mem_warn_eval() {
+    local kind="$1" cond="$2" reason="$3" elapsed="$4" rss="$5" now="${EPOCHSECONDS:-0}" last
+    (( cond != 2 )) || return 0
+    if (( cond == 0 )); then
+        if [[ -n "${MEMW_ACTIVE[${kind}]:-}" ]]; then
+            unset "MEMW_ACTIVE[${kind}]"
+            log "メモリ警告の解消（${reason}）: ${CURRENT_STEP} の開始から ${elapsed} 秒。MemAvailable $(fmt_kib "${MS_AVAIL}")、スワップ使用量 $(fmt_kib "${MS_SWAP_USED}")"
+        fi
+        return 0
+    fi
+    last="${MEMW_LAST[${kind}]:-}"
+    if [[ -n "${MEMW_ACTIVE[${kind}]:-}" ]] && { (( MEM_WARN_REPEAT_SEC == 0 )) || (( now - last < MEM_WARN_REPEAT_SEC )); }; then
+        MEMW_SUPPRESSED=$(( MEMW_SUPPRESSED + 1 )); return 0
+    fi
+    MEMW_ACTIVE[${kind}]=1; MEMW_LAST[${kind}]="${now}"; MEMW_COUNT=$(( MEMW_COUNT + 1 ))
+    local swap_delta="取得できません" psi="取得できません" cg="取得できません"
+    if [[ -n "${MS_SWAP_USED}" && -n "${MEMW_SWAP_START}" ]]; then swap_delta="$(( (MS_SWAP_USED - MEMW_SWAP_START) / 1024 )) MiB"; fi
+    [[ -n "${MS_PSI_SOME}" ]] && psi="${MS_PSI_TEXT}"
+    [[ -n "${CGROUP_MEM_DIR}" ]] && cg="$(mem_cgroup_text)"
+    warn "メモリ警告（${reason}）: ${CURRENT_STEP} の開始から ${elapsed} 秒。MemAvailable $(fmt_kib "${MS_AVAIL}")、スワップ使用量 $(fmt_kib "${MS_SWAP_USED}")（ステップの開始から ${swap_delta} 増加）、監視対象の RSS $(fmt_kib "${rss}")、PSI ${psi}、cgroup ${cg}（処理は継続します）"
+}
+
+# 1 回のサンプリング（run_monitored の毎秒の処理から呼ぶ。MS_AVAIL・MS_SWAP_USED は読み取り済み）
+#   $1: 経過秒 $2: 監視対象の RSS（KiB）
+mem_step_sample() {
+    local elapsed="$1" rss="$2" rc cond cg_rc=1
+    [[ -n "${MS_AVAIL}" ]] || mem_invalid_once meminfo "${MEMINFO_FILE} の MemAvailable を読めないか、値が不正です"
+    [[ -n "${MS_SWAP_USED}" ]] || mem_invalid_once swap "${MEMINFO_FILE} の SwapTotal・SwapFree を読めないか、値が不正です"
+    if (( PSI_AVAILABLE == 1 )); then
+        rc=0; mem_read_psi || rc=$?
+        if (( rc == 0 )); then
+            if [[ -z "${MEMW_PSI_SOME_MAX}" ]] || (( MS_PSI_SOME > MEMW_PSI_SOME_MAX )); then MEMW_PSI_SOME_MAX="${MS_PSI_SOME}"; fi
+            if [[ -n "${MS_PSI_FULL}" ]] && { [[ -z "${MEMW_PSI_FULL_MAX}" ]] || (( MS_PSI_FULL > MEMW_PSI_FULL_MAX )); }; then MEMW_PSI_FULL_MAX="${MS_PSI_FULL}"; fi
+        else
+            mem_invalid_once psi "PSI（メモリ）: ${MS_PSI_REASON}"
+        fi
+    fi
+    if [[ -n "${CGROUP_MEM_DIR}" ]]; then
+        cg_rc=0; mem_read_cgroup || cg_rc=$?
+        (( cg_rc != 2 )) || mem_invalid_once cgroup "cgroup v2（メモリ）: ${MS_CG_REASON}"
+        if [[ -n "${MS_CG_CURRENT}" ]] && { [[ -z "${MEMW_CG_CURRENT_MAX}" ]] || (( MS_CG_CURRENT > MEMW_CG_CURRENT_MAX )); }; then MEMW_CG_CURRENT_MAX="${MS_CG_CURRENT}"; fi
+    fi
+    # 警告の判定（値が不明なら 2 = 保留。無効にした警告は 0）
+    cond=0
+    if (( MEM_LOW_AVAIL_MIB > 0 )); then
+        if [[ -z "${MS_AVAIL}" ]]; then cond=2; elif (( MS_AVAIL < MEM_LOW_AVAIL_MIB * 1024 )); then cond=1; fi
+    fi
+    mem_warn_eval low_avail "${cond}" "MemAvailable が ${MEM_LOW_AVAIL_MIB} MiB 未満" "${elapsed}" "${rss}"
+    cond=0
+    if (( MEM_SWAP_GROWTH_MIB > 0 )); then
+        # ステップの開始時に読めなかった場合は、最初に読めた値を基準にする
+        [[ -n "${MEMW_SWAP_START}" ]] || MEMW_SWAP_START="${MS_SWAP_USED}"
+        if [[ -z "${MS_SWAP_USED}" ]]; then cond=2; elif (( MS_SWAP_USED - MEMW_SWAP_START >= MEM_SWAP_GROWTH_MIB * 1024 )); then cond=1; fi
+    fi
+    mem_warn_eval swap_growth "${cond}" "スワップ使用量がステップの開始から ${MEM_SWAP_GROWTH_MIB} MiB 以上増加" "${elapsed}" "${rss}"
+    cond=0
+    if (( MEM_PSI_SOME_AVG10_PCT > 0 && PSI_AVAILABLE == 1 )); then
+        if [[ -z "${MS_PSI_SOME}" ]]; then cond=2; elif (( MS_PSI_SOME >= MEM_PSI_SOME_AVG10_PCT * 100 )); then cond=1; fi
+    fi
+    mem_warn_eval psi "${cond}" "PSI some avg10 が ${MEM_PSI_SOME_AVG10_PCT}% 以上" "${elapsed}" "${rss}"
+    # cgroup の oom_kill・max は、前回の確認から増えた場合に警告する（増えるたびに 1 回。間隔の制限も同じ）
+    #   読めない場合は保留（前回の値を保ち、解消としない）。基準がない場合は最初に読めた値を基準にする
+    cond=0
+    if [[ -n "${CGROUP_MEM_DIR}" ]]; then
+        if [[ -z "${MS_CG_OOM_KILL}" ]]; then cond=2
+        elif [[ -z "${MEMW_CG_OOM_KILL_SEEN}" ]]; then MEMW_CG_OOM_KILL_SEEN="${MS_CG_OOM_KILL}"
+        elif (( MS_CG_OOM_KILL > MEMW_CG_OOM_KILL_SEEN )); then cond=1; MEMW_CG_OOM_KILL_SEEN="${MS_CG_OOM_KILL}"; fi
+    fi
+    if (( cond == 1 )) || [[ -n "${MEMW_ACTIVE[cgroup_oom_kill]:-}" ]]; then
+        mem_warn_eval cgroup_oom_kill "${cond}" "cgroup の OOM killer の記録（memory.events oom_kill）が増加" "${elapsed}" "${rss}"
+    fi
+    cond=0
+    if [[ -n "${CGROUP_MEM_DIR}" ]]; then
+        if [[ -z "${MS_CG_EV_MAX}" ]]; then cond=2
+        elif [[ -z "${MEMW_CG_MAX_SEEN}" ]]; then MEMW_CG_MAX_SEEN="${MS_CG_EV_MAX}"
+        elif (( MS_CG_EV_MAX > MEMW_CG_MAX_SEEN )); then cond=1; MEMW_CG_MAX_SEEN="${MS_CG_EV_MAX}"; fi
+    fi
+    if (( cond == 1 )) || [[ -n "${MEMW_ACTIVE[cgroup_max]:-}" ]]; then
+        mem_warn_eval cgroup_max "${cond}" "cgroup のメモリの上限に到達（memory.events max が増加）" "${elapsed}" "${rss}"
+    fi
+    # 毎秒の記録（調査用。書けない場合は記録をやめて続ける）
+    if [[ -n "${MEM_SAMPLES_FILE}" ]]; then
+        local psi_s="-" psi_f="-"
+        [[ -n "${MS_PSI_SOME}" ]] && printf -v psi_s '%d.%02d' "$(( MS_PSI_SOME / 100 ))" "$(( MS_PSI_SOME % 100 ))"
+        [[ -n "${MS_PSI_FULL}" ]] && printf -v psi_f '%d.%02d' "$(( MS_PSI_FULL / 100 ))" "$(( MS_PSI_FULL % 100 ))"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${EPOCHSECONDS:-0}" "${CURRENT_STEP%%.*}" "${elapsed}" "${rss:--}" "${MS_AVAIL:--}" "${MS_SWAP_USED:--}" \
+            "${psi_s}" "${psi_f}" "${MS_CG_CURRENT:--}" >>"${MEM_SAMPLES_FILE}" 2>/dev/null || MEM_SAMPLES_FILE=""
+    fi
+}
+
+# ステップの終了時の記録（KiB の正確な値、PSI・cgroup の要約、警告の回数、OOM の疑いの診断）
+#   $1: 終了コード（LAST_STATUS） $2: タイムアウトしたか（1/0。タイムアウトはこのスクリプトが停止したため、OOM の診断をしない）
+mem_step_end() {
+    local status="$1" timed_out="$2" vm_end="" vm_delta="" cg_delta="" counters=0 suspect=0 reasons="" detail
+    log "計測値（KiB）: ピークメモリ ${LAST_PEAK_KIB}、最小 MemAvailable ${LAST_MIN_AVAIL_KIB}、最大スワップ使用量 ${LAST_MAX_SWAP_KIB}（summary・ログの MiB は四捨五入、履歴の MiB は切り捨て）"
+    if (( PSI_AVAILABLE == 1 )); then
+        log "PSI（メモリ）: このステップの some avg10 の最大 $(fmt_pct100 "${MEMW_PSI_SOME_MAX}")、full avg10 の最大 $(fmt_pct100 "${MEMW_PSI_FULL_MAX}")"
+    fi
+    if [[ -n "${CGROUP_MEM_DIR}" ]]; then
+        mem_read_cgroup || true
+        if [[ -n "${MS_CG_OOM_KILL}" && -n "${MEMW_CG_OOM_KILL_START}" ]]; then cg_delta="$(( MS_CG_OOM_KILL - MEMW_CG_OOM_KILL_START ))"; counters=1; fi
+        log "cgroup v2（メモリ）: このステップの memory.current の最大 $(fmt_kib "${MEMW_CG_CURRENT_MAX}")、終了時 $(mem_cgroup_text)、oom_kill の増加 ${cg_delta:-取得できません}"
+    fi
+    if [[ -n "${MEMW_VM_OOM_START}" ]] && mem_read_vmstat_oom; then
+        vm_end="${MS_VM_OOM}"; vm_delta="$(( vm_end - MEMW_VM_OOM_START ))"; counters=1
+    fi
+    if (( MEMW_COUNT > 0 || MEMW_SUPPRESSED > 0 )); then
+        log "メモリ警告: ${MEMW_COUNT} 回（同じ警告の抑制 ${MEMW_SUPPRESSED} 回）"
+        add_note "${CURRENT_STEP}: メモリ警告 ${MEMW_COUNT} 回（最小 MemAvailable $(fmt_mib "${LAST_MIN_AVAIL_KIB}")、最大スワップ使用量 $(fmt_mib "${LAST_MAX_SWAP_KIB}")。詳細は pipeline.log・memory-samples.tsv）"
+    fi
+    # OOM の疑いの診断（正常終了・タイムアウトでは行わない）。終了コード 137 だけでは OOM と断定しない
+    (( status != 0 && timed_out == 0 )) || return 0
+    if [[ -n "${vm_delta}" ]] && (( vm_delta > 0 )); then suspect=1; reasons+="、システム全体の OOM killer の記録（/proc/vmstat oom_kill）が ${vm_delta} 件増加（他のプロセスの可能性もあります）"; fi
+    if [[ -n "${cg_delta}" ]] && (( cg_delta > 0 )); then suspect=1; reasons+="、cgroup の OOM killer の記録（memory.events oom_kill）が ${cg_delta} 件増加"; fi
+    detail="最小 MemAvailable $(fmt_kib "${LAST_MIN_AVAIL_KIB}")、最大スワップ使用量 $(fmt_kib "${LAST_MAX_SWAP_KIB}")、ピークメモリ $(fmt_kib "${LAST_PEAK_KIB}")"
+    (( PSI_AVAILABLE == 1 )) && detail+="、PSI some avg10 の最大 $(fmt_pct100 "${MEMW_PSI_SOME_MAX}")"
+    [[ -n "${CGROUP_MEM_DIR}" ]] && detail+="、cgroup memory.current の最大 $(fmt_kib "${MEMW_CG_CURRENT_MAX}")、memory.peak $(fmt_kib "${MS_CG_PEAK}")"
+    if (( suspect == 1 )); then
+        (( status == 137 )) && reasons="、終了コード 137（SIGKILL による終了の可能性）${reasons}"
+        warn "OOM の疑いがあります（断定ではありません）: ${CURRENT_STEP} が終了コード ${status} で終了${reasons}。${detail}"
+        add_note "${CURRENT_STEP}: OOM の疑い（断定ではありません。終了コード ${status}${reasons}）。詳細は pipeline.log"
+    elif (( status == 137 )); then
+        if (( counters == 1 )); then
+            warn "終了コード 137（SIGKILL による終了の可能性）ですが、OOM killer の記録は増えていません（OOM 以外の SIGKILL の可能性があります。OOM とは断定しません）。${detail}"
+            add_note "${CURRENT_STEP}: 終了コード 137。OOM killer の記録は増えていません（OOM とは断定しません）"
+        else
+            warn "終了コード 137（SIGKILL による終了の可能性）です。OOM killer の記録を読めない環境のため、OOM かどうかは判断できません。${detail}"
+            add_note "${CURRENT_STEP}: 終了コード 137。OOM killer の記録を読めないため、OOM かどうかは判断できません"
+        fi
+    fi
+    return 0
 }
 
 # コマンドを独立したプロセスグループで実行し、終了まで子孫プロセス込みのメモリを監視する。
@@ -656,10 +1071,11 @@ run_monitored() {
     LAST_TIMED_OUT=0; LAST_TIMEOUT_SEC="${limit}"; LAST_TIMEOUT_ELAPSED=0; LAST_STOP_RESULT=""; LAST_STOP_REMAINING=""
     # 標準出力のログはログディレクトリ（0700）の中に 0600 で作る（既存のファイルの権限は変えない）
     ( umask 077; : >>"${out_file}" ) 2>/dev/null || true
-    local start peak=0 min_avail max_swap rss avail swap
+    local start peak=0 min_avail="" max_swap=0 rss
     start="$(date +%s)"
-    min_avail="$(meminfo_kib MemAvailable)"
-    max_swap="$(swap_used_kib)"
+    mem_read_meminfo || true
+    min_avail="${MS_AVAIL}"; max_swap="${MS_SWAP_USED:-0}"
+    mem_step_begin || true   # メモリの診断（STEP 10-3d。失敗しても続ける）
 
     # setsid: 独立したプロセスグループで実行し、中断時にグループごと停止できるようにする
     # 8>&- 9>&- : 復旧・パイプラインのロック用ファイル記述子を子プロセスに引き継がない
@@ -693,11 +1109,13 @@ run_monitored() {
     while child_running; do
         record_group_members
         rss="$(tree_rss_kib "${CHILD_PID}" "${CHILD_PGID}")" || rss=0
-        avail="$(meminfo_kib MemAvailable)" || avail="${min_avail}"
-        swap="$(swap_used_kib)" || swap="${max_swap}"
         (( ${rss:-0} > peak )) && peak="${rss}"
-        (( ${avail:-0} > 0 && ${avail:-0} < min_avail )) && min_avail="${avail}"
-        (( ${swap:-0} > max_swap )) && max_swap="${swap}"
+        # MemAvailable・スワップ使用量（/proc/meminfo を組み込みの read で読む。読めない・不正な値は使わない）
+        mem_read_meminfo || true
+        if [[ -n "${MS_AVAIL}" ]] && (( MS_AVAIL > 0 )) && { [[ -z "${min_avail}" ]] || (( MS_AVAIL < min_avail )); }; then min_avail="${MS_AVAIL}"; fi
+        if [[ -n "${MS_SWAP_USED}" ]] && (( MS_SWAP_USED > max_swap )); then max_swap="${MS_SWAP_USED}"; fi
+        # メモリの診断（警告・PSI・cgroup・毎秒の記録。診断のみで、停止の判定には使わない）
+        mem_step_sample "$(( ${EPOCHSECONDS:-${start}} - start ))" "${rss:-0}" || true
         # タイムアウトの判定（経過時間が上限に達しても終了していない）
         if (( limit > 0 )) && (( $(date +%s) - start >= limit )); then
             LAST_TIMED_OUT=1
@@ -733,9 +1151,10 @@ run_monitored() {
     fi
     LAST_DURATION=$(( $(date +%s) - start ))
     LAST_PEAK_KIB="${peak}"
-    LAST_MIN_AVAIL_KIB="${min_avail}"
+    LAST_MIN_AVAIL_KIB="${min_avail:-0}"
     LAST_MAX_SWAP_KIB="${max_swap}"
-    log "終了コード ${LAST_STATUS}、処理時間 ${LAST_DURATION} 秒、ピークメモリ（子プロセス込み、${MONITOR_INTERVAL_SEC} 秒間隔のサンプリング）$(fmt_mib "${peak}")、最小 MemAvailable $(fmt_mib "${min_avail}")、最大スワップ使用量 $(fmt_mib "${max_swap}")"
+    log "終了コード ${LAST_STATUS}、処理時間 ${LAST_DURATION} 秒、ピークメモリ（子プロセス込み、${MONITOR_INTERVAL_SEC} 秒間隔のサンプリング）$(fmt_mib "${peak}")、最小 MemAvailable $(fmt_mib "${LAST_MIN_AVAIL_KIB}")、最大スワップ使用量 $(fmt_mib "${max_swap}")"
+    mem_step_end "${LAST_STATUS}" "${LAST_TIMED_OUT}" || true
 }
 
 # 停止の結果（STOP_RESULT）を表示用の文に変換する
@@ -814,6 +1233,7 @@ print_summary() {
         for row in "${SUMMARY_ROWS[@]+"${SUMMARY_ROWS[@]}"}"; do
             echo "${row//|/ | }"
         done
+        echo "（メモリは MiB = KiB / 1024 を四捨五入。実行履歴の MiB は切り捨てのため最大 1 MiB 小さい。正確な値は pipeline.log の「計測値（KiB）」）"
         echo
         for row in "${SUMMARY_NOTES[@]+"${SUMMARY_NOTES[@]}"}"; do
             echo "- ${row}"
@@ -1767,6 +2187,8 @@ step_precheck() {
         fail_env "必要なコマンドがありません: ${missing[*]}"
     fi
     load_timeouts
+    load_mem_settings          # メモリの警告の条件（不正な値は既定値。処理は止めない）
+    mem_sources_init || true   # PSI・cgroup v2・/proc/vmstat を取得できるか（取得できなくても続ける）
 
     [[ -x "${UNITY_RUN}" ]] || fail_env "unity-run が見つからないか実行できません: ${UNITY_RUN}"
     [[ -x "${BLENDER_BIN}" ]] || fail_env "Blender が見つからないか実行できません: ${BLENDER_BIN}"
