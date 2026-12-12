@@ -113,6 +113,20 @@ MEM_WARN_MIB=600          # 実行前の MemAvailable がこれを下回ると�
 MONITOR_INTERVAL_SEC=1
 KILL_GRACE_SEC=15         # 中断時、SIGTERM から SIGKILL までの猶予
 
+# 処理ごとのタイムアウト（秒。STEP 10-3b）。環境変数で上書きできる（正の整数のみ。不正な値は 60）
+#   変数名                               既定値  対象
+#   CC_MUSE_TIMEOUT_UNITY_STARTUP_SEC     900    2b. Unity 起動確認・ライセンスエラー検知
+#   CC_MUSE_TIMEOUT_BLENDER_SEC           600    3. Blender（FBX 生成）
+#   CC_MUSE_TIMEOUT_UNITY_SCENE_SEC       900    4. Unity（シーン生成）
+#   CC_MUSE_TIMEOUT_WEBGL_SEC            3600    5. Unity（WebGL ビルド）
+#   CC_MUSE_TIMEOUT_ZIP_SEC               300    7. ZIP 作成
+TIMEOUT_UNITY_STARTUP_SEC=900
+TIMEOUT_BLENDER_SEC=600
+TIMEOUT_UNITY_SCENE_SEC=900
+TIMEOUT_WEBGL_SEC=3600
+TIMEOUT_ZIP_SEC=300
+readonly TIMEOUT_MAX_SEC=604800   # 受け付ける上限（7 日）。桁あふれ・誤入力の防止
+
 # ============================================================================
 # 終了コード
 # ============================================================================
@@ -125,6 +139,7 @@ EXIT_BLENDER=63
 EXIT_FBX=64
 EXIT_WEBGL_VERIFY=65
 EXIT_ZIP=66
+EXIT_TIMEOUT=67           # 処理が上限時間を超えたため停止した（STEP 10-3b）
 
 # ============================================================================
 # 状態
@@ -205,7 +220,8 @@ fail() {
     exit "${code}"
 }
 
-# プロセスグループ ID が停止対象として安全か（パイプライン自身・init・不正な値には送らない）
+# プロセスグループ ID が停止対象として安全か（パイプライン自身・init・不正な値には送らない）。
+# 数値の確認だけであり、これだけでは停止を許可しない（verify_group で起動したグループとの同一性も確認する）
 is_safe_pgid() {
     local pgid="$1"
     [[ "${pgid}" =~ ^[0-9]+$ ]] || return 1
@@ -221,27 +237,192 @@ group_members() {
         | awk -v g="$1" '$2 == g && $3 !~ /^Z/ {print $1 " " $4}' 2>/dev/null || true
 }
 
-# プロセスグループを停止する。リーダーが先に終了していても、同じグループに残ったプロセスを停止する。
-# SIGTERM を送り、KILL_GRACE_SEC 秒以内に終了しなければ SIGKILL を送る。
+# ----------------------------------------------------------------------------
+# 停止対象の同一性（STEP 10-3b）
+#   PID・PGID の数値の一致だけでは停止を許可しない。起動時に記録した識別情報と照合する:
+#   - リーダー: PID・/proc/PID/stat の starttime（CHILD_START）・親が このスクリプト（$$）
+#   - グループ: CHILD_PGID（起動したリーダーの PID）と一致し、メンバーのうち少なくとも 1 つが、リーダーの生存を確認した間に
+#     記録したプロセス（PID と starttime。CHILD_KNOWN）または起動したリーダー自身であること。所有者（実効 UID）が同じであること。
+#     Linux では、グループに属するプロセスが 1 つでも残っている間は、その PGID の番号は再利用されない。
+#     記録済みのメンバーが同じグループに残っていれば、そのグループは起動したグループである。
+#   - 同一性を確認できない場合はシグナルを送らず、残っているプロセスを記録する（安全側）
+# ----------------------------------------------------------------------------
+CHILD_START=""            # 起動したリーダーの starttime（/proc/PID/stat の 22 番目）
+declare -A CHILD_KNOWN=() # リーダーの生存を確認した間に記録した、グループのメンバー（PID → starttime）
+STOPPING=0                # 停止処理の中（テスト用の失敗点の判定に使う）
+STOP_PHASE=""             # before_term / after_term
+STOP_RESULT=""            # none / term / kill / unsafe / refused / refused_kill
+STOP_REMAINING=""         # 停止できなかった（残っている）プロセス
+
+# テスト用の失敗点（CC_MUSE_PIPELINE_TEST_ROOT の指定時のみ）
+test_fault() { [[ -n "${TEST_ROOT}" && "${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}" == "$1" ]]; }
+
+# /proc/PID/stat・status から識別情報を読む（外部コマンドを使わない）。読めなければ 1
+#   結果: PI_STATE PI_PPID PI_PGRP PI_SID PI_START PI_UID（実効 UID）
+proc_info() {
+    local pid="$1" line rest k ruid euid
+    local -a pf=()
+    PI_STATE=""; PI_PPID=""; PI_PGRP=""; PI_SID=""; PI_START=""; PI_UID=""
+    [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 1
+    if (( STOPPING == 1 )) && test_fault stop_identity_unreadable; then return 1; fi
+    { IFS= read -r line <"/proc/${pid}/stat"; } 2>/dev/null || return 1
+    rest="${line##*) }"
+    read -r -a pf <<<"${rest}"
+    (( ${#pf[@]} >= 20 )) || return 1
+    PI_STATE="${pf[0]}"; PI_PPID="${pf[1]}"; PI_PGRP="${pf[2]}"; PI_SID="${pf[3]}"; PI_START="${pf[19]}"
+    while IFS=$' \t' read -r k ruid euid _; do
+        if [[ "${k}" == Uid: ]]; then PI_UID="${euid}"; : "${ruid}"; break; fi
+    done 2>/dev/null <"/proc/${pid}/status" || true
+    [[ "${PI_PPID}" =~ ^[0-9]+$ && "${PI_PGRP}" =~ ^[0-9]+$ && "${PI_SID}" =~ ^[0-9]+$ && "${PI_START}" =~ ^[0-9]+$ && "${PI_UID}" =~ ^[0-9]+$ ]] || return 1
+    return 0
+}
+
+# 停止処理の中で、テスト用に同一性の不一致（PID・PGID の再利用）を模擬する
+stop_identity_fault() {
+    (( STOPPING == 1 )) || return 1
+    test_fault leader_reused_before_stop && return 0
+    test_fault pgid_reuse && return 0
+    [[ "${STOP_PHASE}" == after_term ]] && test_fault leader_reused_after_term && return 0
+    return 1
+}
+
+# 起動したリーダーの状態（PID・starttime・親で同一性を確認する）
+#   0 = 同じプロセスとして動いている
+#   2 = 同じプロセスだが終了済み（ゾンビ。bash がまだ回収していない。シグナルの対象ではない）
+#   1 = 同一性を確認できない（識別情報を読めない・starttime や親が異なる・回収済み）
+leader_state() {
+    [[ -n "${CHILD_PID}" && -n "${CHILD_START}" ]] || return 1
+    stop_identity_fault && return 1
+    proc_info "${CHILD_PID}" || return 1
+    [[ "${PI_START}" == "${CHILD_START}" && "${PI_PPID}" == "$$" ]] || return 1
+    [[ "${PI_STATE}" != Z* ]] || return 2
+    return 0
+}
+
+# 起動したリーダーが、同じプロセスとして動いているか（PID・starttime・親・ゾンビでない）
+leader_is_ours() {
+    local rc=0
+    leader_state || rc=$?
+    (( rc == 0 ))
+}
+
+# 監視中のコマンドが動いているか（識別情報を記録できた場合は同一性で判定する）
+child_running() {
+    if [[ -n "${CHILD_START}" ]]; then
+        leader_is_ours
+    else
+        [[ -n "${CHILD_PID}" ]] && kill -0 "${CHILD_PID}" 2>/dev/null
+    fi
+}
+
+# リーダーの生存を確認している間に、グループのメンバー（PID・starttime）を記録する（監視ループから呼ぶ）
+record_group_members() {
+    local p
+    local -A seen=()
+    [[ -n "${CHILD_PGID}" && "${CHILD_PGID}" == "${CHILD_PID}" ]] || return 0
+    leader_is_ours || return 0
+    while read -r p _; do
+        [[ -n "${p}" ]] || continue
+        if proc_info "${p}" && [[ "${PI_PGRP}" == "${CHILD_PGID}" && "${PI_STATE}" != Z* ]]; then
+            seen[${p}]="${PI_START}"
+        fi
+    done <<<"$(group_members "${CHILD_PGID}")"
+    # 一覧の取得の後もリーダーが同じグループで動いていれば、一覧はこのグループのもの
+    leader_is_ours || return 0
+    for p in "${!seen[@]}"; do CHILD_KNOWN[${p}]="${seen[${p}]}"; done
+}
+
+# 指定したグループが、起動したグループと同一か（数値の一致だけでは許可しない）。理由は VERIFY_REASON
+verify_group() {
+    local pgid="$1" p
+    VERIFY_REASON=""
+    if [[ -z "${pgid}" || "${pgid}" != "${CHILD_PGID}" ]]; then VERIFY_REASON="起動したプロセスグループではありません"; return 1; fi
+    if stop_identity_fault; then VERIFY_REASON="記録した識別情報（starttime）と一致するメンバーがいません（PID・PGID の再利用の可能性）"; return 1; fi
+    while read -r p _; do
+        [[ -n "${p}" ]] || continue
+        proc_info "${p}" || continue
+        [[ "${PI_STATE}" != Z* && "${PI_PGRP}" == "${pgid}" && "${PI_SID}" == "${pgid}" && "${PI_UID}" == "${EUID}" ]] || continue
+        if [[ "${p}" == "${CHILD_PID}" && -n "${CHILD_START}" && "${PI_START}" == "${CHILD_START}" ]]; then return 0; fi
+        if [[ -n "${CHILD_KNOWN[${p}]:-}" && "${CHILD_KNOWN[${p}]}" == "${PI_START}" ]]; then return 0; fi
+    done <<<"$(group_members "${pgid}")"
+    VERIFY_REASON="記録した識別情報（PID・starttime・所有者）と一致するメンバーがいないか、識別情報を読めません"
+    return 1
+}
+
+members_text() { group_members "$1" | tr '\n' ' ' | sed 's/ *$//'; }
+
+# 停止を拒否した場合の診断（判定の後に呼ぶ。判定・シグナルの送信には影響しない）。
+#   起動時の記録（PID・PGID・starttime・親）と、対象の現在の識別情報をログに残す。コマンドライン引数は出力しない
+log_stop_diag() {
+    local pgid="${1:-}" p job=no known
+    child_job_running "${CHILD_PID:-}" && job=yes
+    err "停止の診断: 段階 ${STOP_PHASE:-不明}、このスクリプト PID $$（PGID ${SELF_PGID:-不明}）、記録: リーダー PID ${CHILD_PID:-なし}・starttime ${CHILD_START:-なし}・PGID ${CHILD_PGID:-なし}・記録済みメンバー ${#CHILD_KNOWN[@]} 件、リーダーは未回収の子プロセス: ${job}"
+    if [[ -n "${CHILD_PID:-}" ]]; then
+        if proc_info "${CHILD_PID}"; then
+            err "停止の診断: リーダー PID ${CHILD_PID}: 状態 ${PI_STATE}、親 ${PI_PPID}、PGID ${PI_PGRP}、SID ${PI_SID}、starttime ${PI_START}（記録 ${CHILD_START:-なし}）、UID ${PI_UID}"
+        else
+            err "停止の診断: リーダー PID ${CHILD_PID}: 識別情報を読めません（終了・回収済み、またはテスト用の失敗点）"
+        fi
+    fi
+    [[ -n "${pgid}" ]] || return 0
+    while read -r p _; do
+        [[ -n "${p}" ]] || continue
+        known="${CHILD_KNOWN[${p}]:-なし}"
+        if proc_info "${p}"; then
+            err "停止の診断: メンバー PID ${p}（$(cat -- "/proc/${p}/comm" 2>/dev/null || echo '?')）: 状態 ${PI_STATE}、親 ${PI_PPID}、PGID ${PI_PGRP}、SID ${PI_SID}、starttime ${PI_START}（記録 ${known}）、UID ${PI_UID}"
+        else
+            err "停止の診断: メンバー PID ${p}: 識別情報を読めません（記録 ${known}）"
+        fi
+    done <<<"$(group_members "${pgid}")"
+}
+
+# プロセスグループを停止する。リーダーが先に終了していても、同じグループに残った（記録済みのメンバーで同一性を確認できる）
+# プロセスを停止する。SIGTERM を送り、KILL_GRACE_SEC 秒以内に終了しなければ、同一性を再確認してから SIGKILL を送る。
+# 同一性を確認できない場合はシグナルを送らない。結果は STOP_RESULT・STOP_REMAINING
 stop_group() {
+    local prev="${STOPPING}"
+    STOPPING=1
+    stop_group_impl "$1"
+    STOPPING="${prev}"
+    STOP_PHASE=""
+}
+stop_group_impl() {
     local pgid="$1" members waited=0
+    STOP_RESULT="none"; STOP_REMAINING=""; STOP_PHASE="before_term"
     [[ -n "${pgid}" ]] || return 0
     if ! is_safe_pgid "${pgid}"; then
         warn "プロセスグループ ID ${pgid} はパイプライン自身または不正な値のため、シグナルを送りません"
+        STOP_RESULT="unsafe"
+        STOP_REMAINING="$(members_text "${pgid}")"
         return 0
     fi
-    members="$(group_members "${pgid}")"
+    members="$(members_text "${pgid}")"
     [[ -n "${members}" ]] || return 0
+    if ! verify_group "${pgid}"; then
+        err "プロセスグループ ${pgid} は起動したグループと同一であることを確認できないため、シグナルを送りません（${VERIFY_REASON}）。残っているプロセス: ${members}"
+        STOP_RESULT="refused"; STOP_REMAINING="${members}"
+        log_stop_diag "${pgid}"
+        return 0
+    fi
 
-    warn "プロセスグループ ${pgid} のプロセスを停止します: $(echo "${members}" | tr '\n' ' ')"
+    warn "プロセスグループ ${pgid} のプロセスを停止します: ${members}"
+    STOP_RESULT="term"
     kill -TERM -- "-${pgid}" 2>/dev/null || true
+    STOP_PHASE="after_term"
     while [[ -n "$(group_members "${pgid}")" ]] && (( waited < KILL_GRACE_SEC )); do
         sleep 1
         waited=$((waited + 1))
     done
-    members="$(group_members "${pgid}")"
+    members="$(members_text "${pgid}")"
     if [[ -n "${members}" ]]; then
-        warn "SIGTERM から ${KILL_GRACE_SEC} 秒以内に停止しなかったため SIGKILL を送ります: $(echo "${members}" | tr '\n' ' ')"
+        if ! verify_group "${pgid}"; then
+            err "SIGTERM の後に残っているプロセスを、起動したグループと同一であると確認できないため、SIGKILL を送りません（${VERIFY_REASON}）: ${members}"
+            STOP_RESULT="refused_kill"; STOP_REMAINING="${members}"
+            log_stop_diag "${pgid}"
+            return 0
+        fi
+        warn "SIGTERM から ${KILL_GRACE_SEC} 秒以内に停止しなかったため SIGKILL を送ります: ${members}"
+        STOP_RESULT="kill"
         kill -KILL -- "-${pgid}" 2>/dev/null || true
         waited=0
         while [[ -n "$(group_members "${pgid}")" ]] && (( waited < 5 )); do
@@ -249,26 +430,103 @@ stop_group() {
             waited=$((waited + 1))
         done
     fi
-    members="$(group_members "${pgid}")"
+    members="$(members_text "${pgid}")"
     if [[ -n "${members}" ]]; then
-        err "プロセスグループ ${pgid} のプロセスが残っています: $(echo "${members}" | tr '\n' ' ')"
+        err "プロセスグループ ${pgid} のプロセスが残っています: ${members}"
+        STOP_REMAINING="${members}"
     fi
 }
 
-# 監視中の子プロセスとそのプロセスグループを停止する（バックグラウンドプロセスを残さない）
+# 監視中の子プロセスとそのプロセスグループを停止する（バックグラウンドプロセスを残さない）。
+# プロセスグループを確認できなかった場合などに、リーダーが残っていれば、同一性（PID・starttime・親）を確認できる場合だけ直接停止する
 stop_child() {
-    local pid="${CHILD_PID}" pgid="${CHILD_PGID}"
-    [[ -n "${pid}" || -n "${pgid}" ]] || return 0
-    stop_group "${pgid}"
-    # プロセスグループの特定に失敗した場合など、リーダーだけが残っている場合は直接停止する
-    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
-        kill -TERM "${pid}" 2>/dev/null || true
-        sleep 1
-        kill -KILL "${pid}" 2>/dev/null || true
+    local prev="${STOPPING}"
+    STOPPING=1
+    stop_child_impl
+    STOPPING="${prev}"
+    STOP_PHASE=""
+}
+# bash がこの PID の子プロセスをまだ回収していない（実行中）か。回収前の PID は再利用されない
+child_job_running() {
+    local j
+    for j in $(jobs -rp); do [[ "${j}" == "$1" ]] && return 0; done
+    return 1
+}
+# 起動した子プロセスの識別情報を確認・記録する（1 回）。bash がまだ回収していない子プロセス（PID は再利用されない）について、
+# 親がこのスクリプトであることを確認して starttime を記録し、setsid 済み（PGID・SID が自身の PID）ならグループも確定する。
+# 戻り値: 0 = グループを確定、2 = リーダーの識別情報だけ記録（setsid の前）、1 = 確認できない
+confirm_child() {
+    child_job_running "${CHILD_PID}" || return 1
+    proc_info "${CHILD_PID}" || return 1
+    [[ "${PI_STATE}" != Z* && "${PI_PPID}" == "$$" ]] || return 1
+    [[ -n "${CHILD_START}" ]] || CHILD_START="${PI_START}"
+    [[ "${PI_START}" == "${CHILD_START}" ]] || return 1
+    test_fault pgid_unconfirmed && return 2   # テスト用: グループを確定できない場合（リーダーの直接停止）を模擬する
+    if [[ "${PI_PGRP}" == "${CHILD_PID}" && "${PI_SID}" == "${CHILD_PID}" ]] && is_safe_pgid "${PI_PGRP}"; then
+        CHILD_PGID="${PI_PGRP}"
+        CHILD_KNOWN[${CHILD_PID}]="${PI_START}"
+        return 0
     fi
-    if [[ -n "${pid}" ]]; then wait "${pid}" 2>/dev/null || true; fi
+    return 2
+}
+stop_child_impl() {
+    local pid="${CHILD_PID}" pgid="${CHILD_PGID}" n skip_wait=0 lrc=0
+    [[ -n "${pid}" || -n "${pgid}" ]] || return 0
+    STOP_RESULT="none"; STOP_REMAINING=""
+    # 起動直後（グループの確認の前）に中断された場合は、ここで確認する（回収前の子プロセスに限る）
+    if [[ -n "${pid}" && -z "${CHILD_START}" ]]; then
+        confirm_child && pgid="${CHILD_PGID}"
+    fi
+    if [[ -n "${pgid}" ]]; then stop_group_impl "${pgid}"; fi
+    STOP_PHASE="before_term"
+    if [[ -n "${pid}" ]] && child_job_running "${pid}"; then
+        # リーダーがまだ回収されていない（グループの停止で終了しなかった、終了直後で回収前、またはグループを確認できなかった）
+        lrc=0; leader_state || lrc=$?
+        # 確認の間に bash が回収した（終了した）場合は、識別情報を読めなくても残留ではない（その PID にはシグナルを送らない）
+        if (( lrc == 1 )) && ! child_job_running "${pid}"; then lrc=3; fi
+        if (( lrc == 2 || lrc == 3 )); then
+            # 終了済み（ゾンビで starttime・親が一致、または回収済み）。シグナルは送らず、下の wait で回収する
+            log "リーダー（PID ${pid}）は終了済みです（$( (( lrc == 2 )) && echo 回収前 || echo 回収済み)）。シグナルは送りません"
+        elif [[ "${STOP_RESULT}" == refused* || "${STOP_RESULT}" == unsafe ]] || (( lrc != 0 )); then
+            if [[ "${STOP_RESULT}" != refused* ]]; then
+                err "PID ${pid} を起動した子プロセスと同一であると確認できないため、シグナルを送りません"
+                STOP_RESULT="refused"
+                log_stop_diag "${pgid}"
+            fi
+            STOP_REMAINING="${STOP_REMAINING:-${pid}}"
+            skip_wait=1
+        else
+            warn "リーダー（PID ${pid}）が残っているため、直接停止します"
+            kill -TERM "${pid}" 2>/dev/null || true
+            STOP_PHASE="after_term"
+            [[ "${STOP_RESULT}" == none ]] && STOP_RESULT="term"
+            for (( n = 0; n < 10; n++ )); do
+                child_job_running "${pid}" || break
+                sleep 0.1
+            done
+            if child_job_running "${pid}"; then
+                lrc=0; leader_state || lrc=$?
+                if (( lrc == 1 )) && ! child_job_running "${pid}"; then lrc=3; fi
+                if (( lrc == 0 )); then
+                    warn "リーダー（PID ${pid}）が SIGTERM で終了しないため SIGKILL を送ります"
+                    kill -KILL "${pid}" 2>/dev/null || true
+                    STOP_RESULT="kill"
+                elif (( lrc == 2 || lrc == 3 )); then
+                    log "リーダー（PID ${pid}）は SIGTERM で終了しました。SIGKILL は送りません"
+                else
+                    err "SIGTERM の後、PID ${pid} を起動した子プロセスと同一であると確認できないため、SIGKILL を送りません"
+                    STOP_RESULT="refused_kill"; STOP_REMAINING="${pid}"; skip_wait=1
+                    log_stop_diag "${pgid}"
+                fi
+            fi
+        fi
+    fi
+    # 終了を確認できない（同一性を確認できず停止しなかった）プロセスは待たない
+    if [[ -n "${pid}" ]] && (( skip_wait == 0 )); then wait "${pid}" 2>/dev/null || true; fi
     CHILD_PID=""
     CHILD_PGID=""
+    CHILD_START=""
+    CHILD_KNOWN=()
 }
 
 # 作成途中の一時ファイル・一時ディレクトリを削除する（パイプラインが作成した固定パターンのものだけ）
@@ -369,10 +627,21 @@ show_memory() {
 
 # コマンドを独立したプロセスグループで実行し、終了まで子孫プロセス込みのメモリを監視する。
 # 結果は LAST_* に格納する。コマンドの終了コードはそのまま LAST_STATUS に入れる（このスクリプトは止めない）。
+#   [--timeout <秒>]: 上限時間。経過時間がこれに達してもコマンドが終了していなければ、
+#                     自分が起動したプロセスグループを stop_child（stop_group）で停止し、LAST_TIMED_OUT=1 にする
+#                     （LAST_STATUS は EXIT_TIMEOUT。コマンドの終了コード・ログの内容より優先する）
 #   $1: 標準出力・標準エラーの保存先
 #   $2...: コマンド
+LAST_TIMED_OUT=0
+LAST_TIMEOUT_SEC=0
+LAST_TIMEOUT_ELAPSED=0
+LAST_STOP_RESULT=""
+LAST_STOP_REMAINING=""
 run_monitored() {
+    local limit=0
+    if [[ "${1:-}" == --timeout ]]; then limit="$2"; shift 2; fi
     local out_file="$1"; shift
+    LAST_TIMED_OUT=0; LAST_TIMEOUT_SEC="${limit}"; LAST_TIMEOUT_ELAPSED=0; LAST_STOP_RESULT=""; LAST_STOP_REMAINING=""
     # 標準出力のログはログディレクトリ（0700）の中に 0600 で作る（既存のファイルの権限は変えない）
     ( umask 077; : >>"${out_file}" ) 2>/dev/null || true
     local start peak=0 min_avail max_swap rss avail swap
@@ -387,49 +656,119 @@ run_monitored() {
     CHILD_PID=$!
     # setsid によりリーダーの PID がそのままプロセスグループ ID になる。
     # 実際にそうなったことを確認できるまでは、グループ単位のシグナル送信に使わない。
-    CHILD_PGID=""
-    local tries=0 pgid
+    # 確認と同時に、リーダーの識別情報（starttime）を記録する（親がこのスクリプトで、PGID・SID が自身の PID であること）
+    CHILD_PGID=""; CHILD_START=""; CHILD_KNOWN=()
+    local tries=0 pgid="" rc
     while (( tries < 50 )); do
-        pgid="$(ps -o pgid= -p "${CHILD_PID}" 2>/dev/null | tr -d ' ' || true)"
-        if [[ "${pgid}" == "${CHILD_PID}" ]] && is_safe_pgid "${pgid}"; then
-            CHILD_PGID="${pgid}"
-            break
-        fi
-        [[ -n "${pgid}" ]] || break   # 既に終了している
+        rc=0; confirm_child || rc=$?
+        (( rc == 0 )) && break
+        if (( rc == 1 )); then pgid=""; break; fi   # 既に終了している（または識別情報を読めない）
+        pgid="pending"
+        # テスト用（pgid_unconfirmed）: グループを確定できない状態を待たずに確定させ、リーダーの直接停止の経路へ確実に進める
+        if test_fault pgid_unconfirmed; then break; fi
         sleep 0.1
         tries=$((tries + 1))
     done
-    if [[ -z "${CHILD_PGID}" ]] && kill -0 "${CHILD_PID}" 2>/dev/null; then
-        warn "子プロセス（PID ${CHILD_PID}）のプロセスグループを確認できません。中断時はこのプロセスのみを停止します"
+    if [[ -z "${CHILD_PGID}" ]] && child_job_running "${CHILD_PID}"; then
+        warn "子プロセス（PID ${CHILD_PID}）のプロセスグループを確認できません。中断時は、同一性を確認できる場合にこのプロセスのみを停止します"
     fi
     if [[ -z "${CHILD_PGID}" && -z "${pgid}" ]]; then
-        CHILD_PGID="${CHILD_PID}"   # 即座に終了した場合。残ったプロセスの確認にだけ使う（is_safe_pgid で再確認する）
+        CHILD_PGID="${CHILD_PID}"   # 即座に終了した場合。残ったプロセスの確認に使う（停止には同一性の確認が必要）
     fi
 
-    while kill -0 "${CHILD_PID}" 2>/dev/null; do
+    while child_running; do
+        record_group_members
         rss="$(tree_rss_kib "${CHILD_PID}" "${CHILD_PGID}")" || rss=0
         avail="$(meminfo_kib MemAvailable)" || avail="${min_avail}"
         swap="$(swap_used_kib)" || swap="${max_swap}"
         (( ${rss:-0} > peak )) && peak="${rss}"
         (( ${avail:-0} > 0 && ${avail:-0} < min_avail )) && min_avail="${avail}"
         (( ${swap:-0} > max_swap )) && max_swap="${swap}"
+        # タイムアウトの判定（経過時間が上限に達しても終了していない）
+        if (( limit > 0 )) && (( $(date +%s) - start >= limit )); then
+            LAST_TIMED_OUT=1
+            LAST_TIMEOUT_ELAPSED=$(( $(date +%s) - start ))
+            err "タイムアウト: ${CURRENT_STEP} が上限 ${limit} 秒を超えました（経過 ${LAST_TIMEOUT_ELAPSED} 秒）。起動したプロセスグループを停止します"
+            break
+        fi
         sleep "${MONITOR_INTERVAL_SEC}"
     done
 
-    LAST_STATUS=0
-    wait "${CHILD_PID}" || LAST_STATUS=$?
-    CHILD_PID=""
-    # リーダーの終了後も同じグループにプロセスが残っていれば停止する（次のステップと並行させない）
-    if [[ -n "${CHILD_PGID}" && -n "$(group_members "${CHILD_PGID}")" ]]; then
-        warn "コマンドの終了後もプロセスが残っています。停止してから次へ進みます"
-        stop_group "${CHILD_PGID}"
+    if (( LAST_TIMED_OUT == 1 )); then
+        # 自分が起動したプロセスグループだけを停止する（SIGTERM、KILL_GRACE_SEC 秒後も残れば SIGKILL）
+        STOP_RESULT=""; STOP_REMAINING=""
+        stop_child
+        LAST_STOP_RESULT="${STOP_RESULT:-none}"
+        LAST_STOP_REMAINING="${STOP_REMAINING}"
+        log "停止処理の結果: STOP_RESULT=${LAST_STOP_RESULT}、STOP_REMAINING=${LAST_STOP_REMAINING:-なし}"
+        LAST_STATUS="${EXIT_TIMEOUT}"
+    else
+        LAST_STATUS=0
+        wait "${CHILD_PID}" || LAST_STATUS=$?
+        CHILD_PID=""
+        # リーダーの終了後も同じグループにプロセスが残っていれば停止する（次のステップと並行させない）。
+        # 停止は、リーダーの生存中に記録したメンバーで同一性を確認できる場合だけ
+        if [[ -n "${CHILD_PGID}" && -n "$(group_members "${CHILD_PGID}")" ]]; then
+            warn "コマンドの終了後もプロセスが残っています。停止してから次へ進みます"
+            stop_group "${CHILD_PGID}"
+            if [[ -n "${STOP_REMAINING}" ]]; then
+                add_note "${CURRENT_STEP}: コマンドの終了後に残ったプロセスを停止できませんでした（$(describe_stop_result "${STOP_RESULT}")）。ps で確認してください: ${STOP_REMAINING}"
+            fi
+        fi
+        CHILD_PGID=""; CHILD_START=""; CHILD_KNOWN=()
     fi
-    CHILD_PGID=""
     LAST_DURATION=$(( $(date +%s) - start ))
     LAST_PEAK_KIB="${peak}"
     LAST_MIN_AVAIL_KIB="${min_avail}"
     LAST_MAX_SWAP_KIB="${max_swap}"
     log "終了コード ${LAST_STATUS}、処理時間 ${LAST_DURATION} 秒、ピークメモリ（子プロセス込み、${MONITOR_INTERVAL_SEC} 秒間隔のサンプリング）$(fmt_mib "${peak}")、最小 MemAvailable $(fmt_mib "${min_avail}")、最大スワップ使用量 $(fmt_mib "${max_swap}")"
+}
+
+# 停止の結果（STOP_RESULT）を表示用の文に変換する
+describe_stop_result() {
+    case "$1" in
+        none|"") echo "停止の対象なし（停止の時点で終了していた）" ;;
+        term) echo "SIGTERM で停止した（SIGKILL は送っていない）" ;;
+        kill) echo "SIGTERM から ${KILL_GRACE_SEC} 秒以内に停止しなかったため SIGKILL で停止した" ;;
+        unsafe) echo "停止対象のプロセスグループ ID が不正なため、シグナルを送らなかった" ;;
+        refused) echo "停止対象が起動したプロセス（グループ）と同一であることを確認できないため、シグナルを送らなかった" ;;
+        refused_kill) echo "SIGTERM の後、停止対象の同一性を確認できなくなったため、SIGKILL を送らなかった" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# 直前の run_monitored がタイムアウトした場合、ログ・サマリーに記録して EXIT_TIMEOUT で終了する。
+# Unity の終了コード・ログのライセンスエラーの判定より前に呼ぶ（タイムアウトを優先する）
+check_timeout() {
+    (( LAST_TIMED_OUT == 1 )) || return 0
+    local stop
+    stop="$(describe_stop_result "${LAST_STOP_RESULT}")"
+    add_row "${CURRENT_STEP}" "タイムアウト" "${EXIT_TIMEOUT}"
+    add_note "タイムアウト: ${CURRENT_STEP}（上限 ${LAST_TIMEOUT_SEC} 秒、経過 ${LAST_TIMEOUT_ELAPSED} 秒）。停止処理: ${stop}。終了コード ${EXIT_TIMEOUT}"
+    if [[ -n "${LAST_STOP_REMAINING}" ]]; then
+        add_note "停止未完了: 停止できなかったプロセスが残っています。ps で確認してください（このスクリプトは同一性を確認できないプロセスにシグナルを送りません）: ${LAST_STOP_REMAINING}"
+        err "停止未完了: 停止できなかったプロセスが残っています: ${LAST_STOP_REMAINING}"
+    fi
+    err "停止処理: ${stop}"
+    fail "${EXIT_TIMEOUT}" "${CURRENT_STEP} がタイムアウトしました（上限 ${LAST_TIMEOUT_SEC} 秒、経過 ${LAST_TIMEOUT_ELAPSED} 秒）。上限は環境変数で変更できます（README「タイムアウト」を参照）"
+}
+
+# 処理ごとのタイムアウトを環境変数から読み込む（正の整数のみ。不正な値は 60）
+load_timeouts() {
+    local spec var target val
+    for spec in CC_MUSE_TIMEOUT_UNITY_STARTUP_SEC:TIMEOUT_UNITY_STARTUP_SEC CC_MUSE_TIMEOUT_BLENDER_SEC:TIMEOUT_BLENDER_SEC \
+                CC_MUSE_TIMEOUT_UNITY_SCENE_SEC:TIMEOUT_UNITY_SCENE_SEC CC_MUSE_TIMEOUT_WEBGL_SEC:TIMEOUT_WEBGL_SEC \
+                CC_MUSE_TIMEOUT_ZIP_SEC:TIMEOUT_ZIP_SEC; do
+        var="${spec%%:*}"; target="${spec#*:}"
+        [[ -n "${!var+x}" ]] || continue
+        val="${!var}"
+        if [[ ! "${val}" =~ ^[1-9][0-9]{0,8}$ ]] || (( val > TIMEOUT_MAX_SEC )); then
+            add_row "${CURRENT_STEP}" "失敗" "${EXIT_PRECHECK}" no-metrics
+            fail "${EXIT_PRECHECK}" "環境変数 ${var} の値が不正です（1〜${TIMEOUT_MAX_SEC} の整数で指定してください）"
+        fi
+        printf -v "${target}" '%s' "${val}"
+    done
+    log "タイムアウト（秒）: Unity 起動確認 ${TIMEOUT_UNITY_STARTUP_SEC}、Blender ${TIMEOUT_BLENDER_SEC}、Unity シーン生成 ${TIMEOUT_UNITY_SCENE_SEC}、WebGL ビルド ${TIMEOUT_WEBGL_SEC}、ZIP 作成 ${TIMEOUT_ZIP_SEC}"
 }
 
 # ============================================================================
@@ -503,8 +842,15 @@ run_unity() {
     local name="$1"; shift
     local log_file="${RUN_LOG_DIR}/unity_${name}.log"
     local out_file="${RUN_LOG_DIR}/unity_${name}.stdout.log"
-    log "Unity を実行します: ${name}（ログ: ${log_file}）"
-    run_monitored "${out_file}" "${UNITY_RUN}" \
+    local limit
+    case "${name}" in
+        startup_check) limit="${TIMEOUT_UNITY_STARTUP_SEC}" ;;
+        scene) limit="${TIMEOUT_UNITY_SCENE_SEC}" ;;
+        webgl) limit="${TIMEOUT_WEBGL_SEC}" ;;
+        *) limit="${TIMEOUT_WEBGL_SEC}" ;;
+    esac
+    log "Unity を実行します: ${name}（ログ: ${log_file}、タイムアウト ${limit} 秒）"
+    run_monitored --timeout "${limit}" "${out_file}" "${UNITY_RUN}" \
         -batchmode -nographics -quit \
         -projectPath "${TEST_PROJECT}" \
         -logFile "${log_file}" \
@@ -512,6 +858,7 @@ run_unity() {
     if [[ "${name}" == webgl ]]; then
         WEBGL_PEAK_KIB="${LAST_PEAK_KIB}"; WEBGL_MIN_AVAIL_KIB="${LAST_MIN_AVAIL_KIB}"; WEBGL_MAX_SWAP_KIB="${LAST_MAX_SWAP_KIB}"
     fi
+    check_timeout   # タイムアウトはライセンスエラーの検知より優先する
     check_unity_license "${LAST_STATUS}" "${log_file}"
 }
 
@@ -1046,17 +1393,28 @@ ensure_history_file() {
 # 履歴に 1 行を追記する（失敗したら 1 を返す）。列は HISTORY_HEADER の順
 #   $1: event $2: run_id $3: boot_id $4: git_sha $5: result $6: exit_code $7: step $8: elapsed_sec
 #   $9: webgl_peak_mib $10: webgl_min_avail_mib $11: webgl_max_swap_mib $12: zip_sha256 $13: log_dir $14: detail
+#   失敗した場合は、失敗した確認・処理と理由を HISTORY_ERROR に残す（診断用。履歴の内容・追記する行は含めない）
+HISTORY_ERROR=""
 append_history() {
-    local line i
-    [[ -z "${TEST_ROOT}" || "${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}" != "history_$1" ]] || return 1   # テスト用の失敗点
+    local line i why
+    HISTORY_ERROR=""
+    if [[ -n "${TEST_ROOT}" && "${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}" == "history_$1" ]]; then   # テスト用の失敗点
+        HISTORY_ERROR="test_fault: テスト用の失敗点（history_$1）"; return 1
+    fi
     line="${HISTORY_VERSION}"$'\t'"$(tsv_value "$1")"$'\t'"$(tsv_value "$2")"$'\t'"$(now_iso)"
     for (( i = 3; i <= 14; i++ )); do
         line+=$'\t'"$(tsv_value "${!i:-}")"
     done
     # 追記の前に、置き換え・シンボリックリンク化されていないこと、内容が正しいことを再確認する
-    private_file_ok "${HISTORY_FILE}" 0 >/dev/null || return 1
-    validate_history >/dev/null || return 1
-    printf '%s\n' "${line}" >>"${HISTORY_FILE}" 2>/dev/null || return 1
+    if ! why="$(private_file_ok "${HISTORY_FILE}" 0)"; then
+        HISTORY_ERROR="private_file_ok: ${why:-理由不明}"; return 1
+    fi
+    if ! why="$(validate_history)"; then
+        why="${why//$'\n'/ }"; HISTORY_ERROR="validate_history: ${why:-理由不明}"; return 1
+    fi
+    if ! why="$( { printf '%s\n' "${line}" >>"${HISTORY_FILE}"; } 2>&1 )"; then
+        why="${why//$'\n'/ }"; HISTORY_ERROR="printf（追記）: ${why:-理由不明}"; return 1
+    fi
     return 0
 }
 
@@ -1193,7 +1551,7 @@ check_previous_run() {
         log "前回の実行（${PR_RUN_ID}）の未完了は既に履歴に記録されています（重複して記録しません）"
     else
         append_history interrupted "${PR_RUN_ID}" "${PR_BOOT}" "${PR_SHA}" "${reason}" - "${PR_STEP}" - - - - - "${PR_LOG}" "detected_by=${RUN_ID}" \
-            || fail_record "前回の実行（${PR_RUN_ID}）の未完了を履歴に記録できません: ${HISTORY_FILE}"
+            || fail_record "前回の実行（${PR_RUN_ID}）の未完了を履歴に記録できません（${HISTORY_ERROR:-理由不明}）: ${HISTORY_FILE}"
         log "前回の実行（${PR_RUN_ID}）の未完了を履歴に記録しました（${reason}）"
     fi
     add_note "前回の実行（${PR_RUN_ID}、最終ステップ ${PR_STEP}）は完了していません: ${detail}。前回のログ: ${PR_LOG}"
@@ -1216,7 +1574,7 @@ record_run_start() {
     if ! append_history start "${RUN_ID}" "${BOOT_ID_NOW}" - - - "${CURRENT_STEP}" 0 - - - - "${RUN_LOG_DIR}" ""; then
         # 状態ファイルは start の記録と対になるため、作成した直後のものに限り片付ける
         rm -f -- "${RUN_STATE_FILE}"
-        fail_record "実行履歴に start を記録できません: ${HISTORY_FILE}"
+        fail_record "実行履歴に start を記録できません（${HISTORY_ERROR:-理由不明}）: ${HISTORY_FILE}"
     fi
     RUN_STARTED=1
     log "実行履歴に記録しました（start）: ${HISTORY_FILE}"
@@ -1247,9 +1605,14 @@ record_run_end() {
     else
         # 状態ファイルに終了したことを残す（次回の実行で、履歴との不一致として確認を求める）
         RUN_STATE_PHASE="finished"; RUN_STATE_EXIT="${status}"
-        write_run_state || true
         err "実行履歴に end を記録できませんでした: ${HISTORY_FILE}（終了コード ${status} は変更しません。次回の実行で確認が必要です）"
-        add_note "実行履歴に end を記録できませんでした（${HISTORY_FILE}）"
+        err "end を記録できなかった理由: ${HISTORY_ERROR:-不明}"
+        if write_run_state; then
+            log "実行中の状態ファイルに終了（phase finished、終了コード ${status}）を残しました: ${RUN_STATE_FILE}"
+        else
+            err "実行中の状態ファイルにも終了を残せませんでした（前回の内容のまま残っています）: ${RUN_STATE_FILE}"
+        fi
+        add_note "実行履歴に end を記録できませんでした（${HISTORY_FILE}。理由: ${HISTORY_ERROR:-不明}）"
     fi
 }
 
@@ -1308,6 +1671,7 @@ step_precheck() {
     if (( ${#missing[@]} > 0 )); then
         fail_env "必要なコマンドがありません: ${missing[*]}"
     fi
+    load_timeouts
 
     [[ -x "${UNITY_RUN}" ]] || fail_env "unity-run が見つからないか実行できません: ${UNITY_RUN}"
     [[ -x "${BLENDER_BIN}" ]] || fail_env "Blender が見つからないか実行できません: ${BLENDER_BIN}"
@@ -1526,12 +1890,13 @@ step_blender() {
 
     local fbx="${BLENDER_OUTPUT_DIR}/${FBX_NAME}" start
     start="$(date +%s)"
-    log "scripts/run_blender_sample.sh を実行します（出力先: ${BLENDER_OUTPUT_DIR}）"
-    run_monitored "${RUN_LOG_DIR}/blender.stdout.log" \
+    log "scripts/run_blender_sample.sh を実行します（出力先: ${BLENDER_OUTPUT_DIR}、タイムアウト ${TIMEOUT_BLENDER_SEC} 秒）"
+    run_monitored --timeout "${TIMEOUT_BLENDER_SEC}" "${RUN_LOG_DIR}/blender.stdout.log" \
         "${REPO_DIR}/scripts/run_blender_sample.sh" \
         --output-dir "${BLENDER_OUTPUT_DIR}" \
         --log-dir "${RUN_LOG_DIR}/blender" \
         --blender "${BLENDER_BIN}"
+    check_timeout
 
     if (( LAST_STATUS != 0 )); then
         tail -n 20 "${RUN_LOG_DIR}/blender.stdout.log" | sed 's/^/    /' | tee -a "${PIPELINE_LOG}" || true
@@ -1714,8 +2079,10 @@ step_zip() {
     # シンボリックリンク、ライセンス・認証情報・ログに該当するファイルは含めない。
     # 中断時に停止できるよう、Blender・Unity と同じく独立したプロセスグループで実行する。
     ZIP_TMP="${zip_tmp}"
-    run_monitored "${RUN_LOG_DIR}/zip.stdout.log" python3 -I -c "${ZIP_PY}" "${WEBGL_OUTPUT_DIR}" "${zip_tmp}"
+    log "ZIP を作成します（タイムアウト ${TIMEOUT_ZIP_SEC} 秒）"
+    run_monitored --timeout "${TIMEOUT_ZIP_SEC}" "${RUN_LOG_DIR}/zip.stdout.log" python3 -I -c "${ZIP_PY}" "${WEBGL_OUTPUT_DIR}" "${zip_tmp}"
     sed 's/^/    /' "${RUN_LOG_DIR}/zip.stdout.log" | tee -a "${PIPELINE_LOG}" || true
+    check_timeout   # 一時 ZIP は終了時の後片付け（cleanup_temporaries）で削除する。既存の ZIP は変更しない
     if (( LAST_STATUS != 0 )); then
         rm -f -- "${zip_tmp}"; ZIP_TMP=""
         add_row "${CURRENT_STEP}" "失敗" "${EXIT_ZIP}"
