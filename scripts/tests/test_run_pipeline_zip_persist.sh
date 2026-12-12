@@ -299,7 +299,7 @@ if selected replace_with_backup; then
     prepare_zip
     run_pipeline
     rc_is 0
-    out_has $'published\treplace'
+    out_has $'published\texchange'
     out_has "以前の ZIP のバックアップ: $(PREVF)"
     summary_has "ZIP: 以前の ZIP を $(PREVF) に保持しました（1 世代）"
     [[ "$(fp "$(PREVF)")" == "${OLD_ZIP}" ]] && ok "以前の ZIP をバックアップに保持（inode・SHA256 が同じ）" || ng "バックアップが以前の ZIP と異なる"
@@ -401,6 +401,138 @@ if selected leftovers_reported; then
 fi
 
 # ----------------------------------------------------------------------------
+# 一時 ZIP の後片付け: 同一性（dev・inode・所有者・通常のファイル・リンク数）を確認できない場合は削除しない
+# ----------------------------------------------------------------------------
+#   tmp_case <名前> <失敗点> <出力に含まれるべき文言>
+tmp_case() {
+    local name="$1" point="$2" msg="$3" left
+    selected "${name}" || return 0
+    case_begin "${name}"
+    prepare_zip
+    EXTRA_ENV=("CC_MUSE_PIPELINE_TEST_FAIL_AT=${point}")
+    run_pipeline
+    EXTRA_ENV=()
+    rc_is 66
+    zip_unchanged
+    out_has "${msg}"
+    left="$(tmp_left)"
+    [[ "${left}" == ".sample-house-webgl.zip.tmp.$(last_run_id) " ]] && ok "一時 ZIP のパスにあるものは削除していない" || ng "一時 ZIP のパス: ${left:-なし}"
+    out_lacks "作成途中の一時 ZIP を削除しました"
+    case_end
+}
+tmp_case tmp_identity_unknown zip_no_identity "一時 ZIP の識別情報（dev・inode）を確認できないため削除しません"
+tmp_case tmp_replaced zip_replace_tmp "一時 ZIP が作成したもの（通常のファイル・dev・inode・所有者・リンク数）と一致しないため削除しません"
+if (( EUID == 0 )); then
+    tmp_case tmp_owner_changed zip_chown_tmp "一時 ZIP が作成したもの（通常のファイル・dev・inode・所有者・リンク数）と一致しないため削除しません"
+fi
+# 置き換えられた一時 ZIP の内容は変わらない（別のファイルを削除・変更しない）
+if selected tmp_replaced_content; then
+    case_begin tmp_replaced_content
+    EXTRA_ENV=(CC_MUSE_PIPELINE_TEST_FAIL_AT=zip_replace_tmp)
+    run_pipeline
+    EXTRA_ENV=()
+    rc_is 66
+    [[ "$(cat "$(UD)/.sample-house-webgl.zip.tmp.$(last_run_id)")" == other ]] && ok "置き換えられたファイルの内容は変わらない" || ng "置き換えられたファイルが変わった"
+    case_end
+fi
+
+# ----------------------------------------------------------------------------
+# 公開・バックアップの途中での外部からの置き換え（競合）: 確認していないファイルを上書き・削除しない
+# ----------------------------------------------------------------------------
+# 停止点で外部のプロセスの代わりにテストがファイルを置き換え、再開する
+#   race_run <停止点> <置き換えの処理（シェルの断片）>
+race_run() {
+    local point="$1" action="$2"
+    EXTRA_ENV=("CC_MUSE_PIPELINE_TEST_PAUSE_AT=${point}")
+    run_pipeline_bg
+    EXTRA_ENV=()
+    if wait_file "${R}/pause.${point}"; then
+        eval "${action}"
+        rm -f "${R}/pause.${point}"
+        wait_bg
+        return 0
+    fi
+    ng "停止点 ${point} に到達しない"; wait_bg
+    return 1
+}
+# 公開の直前に出力先が置き換えられた → 入れ替え（RENAME_EXCHANGE）で置き換えたものは一時 ZIP のパスに残り、上書き・削除しない（確定後の異常として 66）
+if selected race_final_before_commit; then
+    case_begin race_final_before_commit
+    prepare_zip
+    if race_run zip_before_commit 'echo intruder >"${R}/x.zip"; mv -f "${R}/x.zip" "$(ZIPF)"'; then
+        rc_is 66
+        out_has "公開の直前に出力先が確認したものから置き換えられていました。置き換えていたものを削除せずに残しました"
+        [[ "$(cat "$(UD)/.sample-house-webgl.zip.tmp.$(last_run_id)")" == intruder ]] && ok "置き換えていたファイルは上書き・削除されずに残っている" || ng "置き換えていたファイルが失われた"
+        [[ "$(sha_of "$(ZIPF)")" == "$(built_sha)" ]] && ok "出力先は今回の ZIP（公開は確定）" || ng "出力先が今回の ZIP ではない"
+        [[ "$(fp "$(PREVF)")" == "${OLD_ZIP}" ]] && ok "以前の ZIP はバックアップに保持" || ng "以前の ZIP がバックアップにない"
+    fi
+    case_end
+fi
+# バックアップの途中（既存の ZIP を開いて fsync した後、ハードリンクの前）に出力先が置き換えられた
+#   (1) 以前の ZIP に別の名前が残っている → バックアップは開いたファイル（以前の ZIP）から作る。置き換えたものは公開時の入れ替えで一時 ZIP のパスに残る（66）
+if selected race_final_during_backup; then
+    case_begin race_final_during_backup
+    prepare_zip
+    if race_run zip_backup_after_open 'ln "$(ZIPF)" "${R}/old.keep"; echo intruder >"${R}/x.zip"; mv -f "${R}/x.zip" "$(ZIPF)"'; then
+        rc_is 66
+        [[ "$(fp "$(PREVF)")" == "${OLD_ZIP}" ]] && ok "バックアップは開いて fsync した以前の ZIP（置き換えたものではない）" || ng "バックアップが以前の ZIP ではない: $(fp "$(PREVF)")"
+        [[ "$(cat "$(UD)/.sample-house-webgl.zip.tmp.$(last_run_id)")" == intruder ]] && ok "置き換えていたファイルは上書き・削除されずに残っている" || ng "置き換えていたファイルが失われた"
+        [[ "$(sha_of "$(ZIPF)")" == "$(built_sha)" ]] && ok "出力先は今回の ZIP" || ng "出力先が今回の ZIP ではない"
+    fi
+    case_end
+fi
+#   (2) 以前の ZIP がほかに名前を持たない（外部の置き換えで既に失われた）→ バックアップできないため公開しない。置き換えたものは上書きしない
+if selected race_final_during_backup_lost; then
+    case_begin race_final_during_backup_lost
+    prepare_zip
+    if race_run zip_backup_after_open 'echo intruder >"${R}/x.zip"; mv -f "${R}/x.zip" "$(ZIPF)"'; then
+        rc_is 66
+        out_has "既存の ZIP をバックアップ・永続化できないため、新しい ZIP を公開しません"
+        [[ "$(cat "$(ZIPF)")" == intruder ]] && ok "置き換えたファイルは上書きされていない（公開しない）" || ng "置き換えたファイルが上書きされた"
+        [[ ! -e "$(PREVF)" ]] && ok "バックアップは作られていない" || ng "バックアップがある"
+        no_tmp_left
+    fi
+    case_end
+fi
+# バックアップ先（.previous）が入れ替えの直前に置き換えられた → 置き換えたものは削除せずに残し、警告して公開は続ける
+if selected race_previous_replaced; then
+    case_begin race_previous_replaced
+    prepare_zip
+    run_pipeline   # 2 回目で .previous ができる
+    OLD_ZIP="$(fp "$(ZIPF)")"
+    if race_run zip_backup_before_rename 'echo other >"${R}/y.zip"; mv -f "${R}/y.zip" "$(PREVF)"'; then
+        rc_is 0
+        out_has "以前のバックアップが確認したものと異なるため削除せずに残しました（置き換えられた可能性）"
+        [[ "$(cat "$(UD)/.sample-house-webgl.zip.previous.tmp.$(last_run_id)")" == other ]] && ok "置き換えられたバックアップは残っている" || ng "置き換えられたバックアップが失われた"
+        [[ "$(fp "$(PREVF)")" == "${OLD_ZIP}" ]] && ok "バックアップは直前の ZIP" || ng "バックアップが直前の ZIP ではない"
+    fi
+    case_end
+fi
+# 初回（既存の ZIP がない）で、公開の直前に出力先が作られた → 公開しない（上書きしない）
+if selected race_final_created; then
+    case_begin race_final_created
+    if race_run zip_before_commit 'mkdir -p "$(UD)"; echo intruder >"$(ZIPF)"'; then
+        rc_is 66
+        out_has "公開の直前に ZIP の出力先が作られたため公開しません（上書きしません）"
+        [[ "$(cat "$(ZIPF)")" == intruder ]] && ok "作られたファイルは上書きされていない" || ng "作られたファイルが上書きされた"
+    fi
+    case_end
+fi
+# renameat2(RENAME_EXCHANGE) が使えない → 公開しない（上書きを伴う rename には切り替えない）
+if selected no_exchange_refused; then
+    case_begin no_exchange_refused
+    prepare_zip
+    EXTRA_ENV=(CC_MUSE_PIPELINE_TEST_FAIL_AT=zip_no_exchange)
+    run_pipeline
+    EXTRA_ENV=()
+    rc_is 66
+    out_has "renameat2(RENAME_EXCHANGE) が使えないため公開しません（既存の ZIP は変更していません）"
+    zip_unchanged
+    no_tmp_left
+    case_end
+fi
+
+# ----------------------------------------------------------------------------
 # 公開の確定後の失敗: 出力先は今回の ZIP に更新済み（66。履歴の zip_sha256 は今回の ZIP）
 # ----------------------------------------------------------------------------
 post_case() {
@@ -412,8 +544,8 @@ post_case() {
     run_pipeline
     EXTRA_ENV=()
     rc_is 66
-    out_has $'published\treplace'
-    out_has "ZIP の公開は確定済み（出力先 $(ZIPF) は今回の ZIP に更新済み）ですが、後続の処理（fsync・公開後の照合）に失敗しました"
+    out_has $'published\texchange'
+    out_has "ZIP の公開は確定済み（出力先 $(ZIPF) は今回の ZIP に更新済み）ですが、後続の処理（fsync・公開後の照合など）に失敗、または異常を検出しました"
     out_has "${msg}"
     [[ "$(sha_of "$(ZIPF)")" == "$(built_sha)" ]] && ok "出力先は今回の ZIP" || ng "出力先が今回の ZIP ではない"
     [[ "$(fp "$(PREVF)")" == "${OLD_ZIP}" ]] && ok "以前の ZIP はバックアップに保持" || ng "以前の ZIP がバックアップにない"
@@ -441,7 +573,7 @@ if selected sigterm_during_publish; then
         rm -f "${R}/pause.zip_before_commit"
         wait_bg
         rc_is 143
-        grep -q $'^published\treplace' "$(last_log_dir)/zip_publish.log" && ok "公開の処理は SIGTERM を無視して完了した" || ng "公開の確定の記録がない"
+        grep -q $'^published\texchange' "$(last_log_dir)/zip_publish.log" && ok "公開の処理は SIGTERM を無視して完了した" || ng "公開の確定の記録がない"
         [[ "$(sha_of "$(ZIPF)")" == "$(built_sha)" ]] && ok "公開は完了している（出力先は今回の ZIP）" || ng "出力先が今回の ZIP ではない"
         [[ "$(fp "$(PREVF)")" == "${OLD_ZIP}" ]] && ok "以前の ZIP はバックアップに保持" || ng "以前の ZIP がバックアップにない"
         summary_has "ZIP: 公開は確定済みです（出力先は今回の ZIP に更新済み）"
