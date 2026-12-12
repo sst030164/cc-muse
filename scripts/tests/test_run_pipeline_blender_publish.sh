@@ -280,9 +280,11 @@ published_by() {
         [[ -f "${OUTD}/${f}" && ! -L "${OUTD}/${f}" ]] || ok_all=0
         [[ "$(sha256sum <"${OUTD}/${f}" | awk '{print $1}')" == "$(marker_val "${OUTD}" "sha256.${f}")" ]] || ok_all=0
     done
-    [[ "$(ls -A "${OUTD}" | LC_ALL=C sort | tr '\n' ' ')" == ".cc-muse-blender-generation sample_house.blend sample_house.fbx sample_house.png " ]] || ok_all=0
-    (( ok_all == 1 )) && ok "出力先は実行 ${id} の世代（3 ファイル・SHA256 が目印と一致）" || ng "出力先が実行 ${id} の正しい世代ではない: $(ls -A "${OUTD}" 2>/dev/null | tr '\n' ' ')"
+    [[ "$(dir_entries "${OUTD}")" == ".cc-muse-blender-generation sample_house.blend sample_house.fbx sample_house.png " ]] || ok_all=0
+    (( ok_all == 1 )) && ok "出力先は実行 ${id} の世代（3 ファイル・SHA256 が目印と一致）" || ng "出力先が実行 ${id} の正しい世代ではない: $(dir_entries "${OUTD}")"
 }
+# ディレクトリの直下の名前（隠しファイルを含む）を、名前順に空白区切りで出力する
+dir_entries() { find "$1" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | LC_ALL=C sort | tr '\n' ' '; }
 # Unity が受け取った FBX が、公開した出力先の FBX（目印の SHA256）であること
 unity_got_published_fbx() {
     local p s
