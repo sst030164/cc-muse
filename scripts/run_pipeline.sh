@@ -1906,24 +1906,25 @@ step_copy() {
 #      所有者・リンク数と、一時領域に想定外のものがないことを検証する
 #   3. 3 ファイルと目印（実行 ID・各ファイルの SHA256）を fsync してから、出力先ディレクトリと一時領域を renameat2(RENAME_EXCHANGE) で
 #      原子的に入れ替える（出力先は通常のディレクトリのまま。パスは変わらない）。入れ替わった以前の世代は
-#      .<出力先名>.generations/<実行 ID または legacy-日時> に移して保持する（目印のない既存の成果物は自動では削除しない）
+#      .<出力先名>.generations/<実行 ID または legacy-日時> に移して保持する（以前の世代は自動では削除しない。
+#      保持数の上限の管理は STEP 10-3e で設計する）
 #   4. Unity に渡す前に、出力先の目印の実行 ID と FBX の SHA256 が今回検証したものと一致することを確認する
 #   失敗・タイムアウト・中断時は、目印の実行 ID が今回のものである一時領域だけを削除する（入れ替え後に以前の世代が入った一時領域は削除しない）
 # ----------------------------------------------------------------------------
 readonly -a BLENDER_OUTPUT_FILES=(sample_house.blend sample_house.fbx sample_house.png)
 readonly BLENDER_MARKER=".cc-muse-blender-generation"
-readonly BLENDER_KEEP_GENERATIONS=3   # 目印のある以前の世代を保持する数（目印のないもの・形式が想定外のものは数えず、削除もしない）
 BLENDER_OUT_PARENT=""; BLENDER_OUT_NAME=""; BLENDER_STAGING_PREFIX=""; BLENDER_GENERATIONS_DIR=""
 BLENDER_STAGING=""        # 今回作成した一時領域（公開前の失敗・中断時だけ削除する）
 BLENDER_FBX_SHA256=""     # 今回検証・公開した FBX の SHA256（Unity に渡す前に照合する）
 
-# 公開処理（python3 標準ライブラリのみ。引数: 一時領域 出力先 以前の世代の置き場 実行 ID 保持数 [テスト用のルート 失敗点 停止点]）
+# 公開処理（python3 標準ライブラリのみ。引数: 一時領域 出力先 以前の世代の置き場 実行 ID [テスト用のルート 失敗点 停止点]）
+#   以前の世代は自動では削除しない（すべて保持する。保持数の上限の管理は STEP 10-3e で設計する）
 #   公開の確定点は renameat2 の成功（出力先の入れ替え、または出力先がない場合の移動）。確定の直後に published を出力する
 #   終了コード: 0 = 公開した
 #               2 = 検証に失敗（確定前。出力先は変更していない）
 #               3 = 公開に失敗（確定前。出力先は変更していない。RENAME_EXCHANGE・RENAME_NOREPLACE が使えない場合を含む）
 #               5 = 確定後の処理（fsync・公開後の確認など）に失敗（出力先は今回の世代に更新済み。以前の世代は previous / previous_left の場所）
-#   出力（キー<TAB>値）: published（exchange / new。確定の記録）、previous（以前の世代の移動先）、previous_left、fbx_sha256、pruned、warning、error
+#   出力（キー<TAB>値）: published（exchange / new。確定の記録）、previous（以前の世代の移動先）、previous_left、fbx_sha256、warning、error
 BLENDER_PUBLISH_PY='
 import ctypes, errno, hashlib, os, re, signal, stat, sys, time
 
@@ -1931,13 +1932,11 @@ import ctypes, errno, hashlib, os, re, signal, stat, sys, time
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
-staging, final, gens, run_id, keep = sys.argv[1:6]
-keep = int(keep)
-test_root, test_fault, test_pause = (sys.argv[6:9] + ["", "", ""])[:3]
+staging, final, gens, run_id = sys.argv[1:5]
+test_root, test_fault, test_pause = (sys.argv[5:8] + ["", "", ""])[:3]
 FILES = ["sample_house.blend", "sample_house.fbx", "sample_house.png"]
 MARKER = ".cc-muse-blender-generation"
 RUN_ID_RE = re.compile(r"^[0-9]{8}_[0-9]{6}_[0-9]+$")
-SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 AT_FDCWD, RENAME_NOREPLACE, RENAME_EXCHANGE = -100, 1, 2
 UNSUPPORTED = {errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)}
 EUID = os.geteuid()
@@ -2143,52 +2142,7 @@ except SystemExit:
 except Exception as e:
     fail(5, f"公開後の処理で失敗しました: {e!r}")
 
-# ---- 5. 以前の世代の整理（公開には影響しない。失敗は警告） ----
-#   削除してよい世代: 置き場の直下の通常のディレクトリで、名前が実行 ID の形式、所有者が実行ユーザー。目印が通常のファイル・実行ユーザーの所有・
-#   リンク数 1 で、format_version 1・run_id がディレクトリ名と一致。中身がちょうど 3 ファイルと目印で、各ファイルが通常のファイル・
-#   実行ユーザーの所有・リンク数 1・空でなく、SHA256 が目印の記載と一致する。1 つでも満たさなければ削除しない（改変・不完全な世代を残す）
-def prunable(d, name):
-    try:
-        if not RUN_ID_RE.match(name):
-            return False
-        dst = os.lstat(d)
-        if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != EUID:
-            return False
-        if sorted(os.listdir(d)) != sorted(FILES + [MARKER]):
-            return False
-        mst = os.lstat(os.path.join(d, MARKER))
-        if not stat.S_ISREG(mst.st_mode) or mst.st_uid != EUID or mst.st_nlink != 1:
-            return False
-        pm2 = read_marker(d)
-        if not pm2 or pm2.get("format_version") != "1" or pm2.get("run_id") != name:
-            return False
-        for f in FILES:
-            p = os.path.join(d, f)
-            fs = os.lstat(p)
-            if not stat.S_ISREG(fs.st_mode) or fs.st_uid != EUID or fs.st_nlink != 1 or fs.st_size == 0:
-                return False
-            expected = pm2.get("sha256." + f, "")
-            if not SHA_RE.match(expected) or sha256_file(p) != expected:
-                return False
-        return True
-    except OSError:
-        return False
-
-def run_id_key(n):
-    a, b, c = n.split("_")
-    return (a, b, int(c))
-
-try:
-    cands = sorted((n for n in os.listdir(gens) if prunable(os.path.join(gens, n), n)), key=run_id_key, reverse=True)
-    for n in cands[keep:]:
-        d = os.path.join(gens, n)
-        # 確認した名前だけを削除する（確認の後に増えたものがあれば rmdir が失敗し、その世代は残る）
-        for e in FILES + [MARKER]:
-            os.unlink(os.path.join(d, e))
-        os.rmdir(d)
-        out("pruned", d)
-except OSError as e:
-    out("warning", f"以前の世代を整理できませんでした（成果物の公開には影響しません）: {e}")
+# 以前の世代は自動では削除しない（すべて保持する。保持数の上限の管理は STEP 10-3e で設計する）
 sys.exit(0)
 '
 
@@ -2320,8 +2274,8 @@ verify_blender_staging() {
 
 # 検証した 3 ファイルを 1 つの世代として公開する（失敗した場合、出力先は変更していないか、以前の世代に戻している）
 publish_blender_generation() {
-    local log_file="${RUN_LOG_DIR}/blender_publish.log" rc=0 method previous left pruned warning error final_id committed=0
-    local -a args=("${BLENDER_STAGING}" "${BLENDER_OUTPUT_DIR}" "${BLENDER_GENERATIONS_DIR}" "${RUN_ID}" "${BLENDER_KEEP_GENERATIONS}")
+    local log_file="${RUN_LOG_DIR}/blender_publish.log" rc=0 method previous left warning error final_id committed=0
+    local -a args=("${BLENDER_STAGING}" "${BLENDER_OUTPUT_DIR}" "${BLENDER_GENERATIONS_DIR}" "${RUN_ID}")
     [[ -z "${TEST_ROOT}" ]] || args+=("${TEST_ROOT}" "${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}" "${CC_MUSE_PIPELINE_TEST_PAUSE_AT:-}")
     ( umask 077; : >>"${log_file}" ) 2>/dev/null || true
     python3 -I -c "${BLENDER_PUBLISH_PY}" "${args[@]}" >"${log_file}" 2>&1 </dev/null 8>&- 9>&- || rc=$?
@@ -2359,9 +2313,6 @@ publish_blender_generation() {
         warn "以前の成果物を以前の世代の置き場に移せず、一時領域のパスに残しました（自動では削除しません）: ${left}"
         add_note "Blender: 以前の成果物が一時領域のパスに残っています（自動では削除しません）: ${left}"
     fi
-    while IFS= read -r pruned; do
-        [[ -n "${pruned}" ]] && log "古い世代を整理しました（保持数 ${BLENDER_KEEP_GENERATIONS}）: ${pruned}"
-    done < <(awk -F'\t' '$1 == "pruned" {print $2}' "${log_file}" 2>/dev/null)
     while IFS= read -r warning; do
         [[ -n "${warning}" ]] && warn "${warning}"
     done < <(awk -F'\t' '$1 == "warning" {print $2}' "${log_file}" 2>/dev/null)

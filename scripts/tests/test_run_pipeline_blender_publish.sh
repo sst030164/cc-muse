@@ -357,11 +357,11 @@ if selected replace_legacy; then
     case_end
 fi
 
-# 以前の世代の整理: 削除の条件をすべて満たす世代（3 ファイルと目印がちょうど揃い、所有者が実行ユーザー、ハードリンクでなく、
-# SHA256 が目印の記載と一致）を新しいものから 3 つ残す。目印のないもの・改変・不完全な世代は、古くても削除しない
-if selected prune_generations; then
-    case_begin prune_generations
-    mk_gen() {  # mk_gen <ディレクトリ> <実行 ID>: 削除の条件をすべて満たす世代（目印に SHA256 を記載）
+# 以前の世代は自動では削除しない（STEP 10-3c。保持数の上限の管理は STEP 10-3e で設計する）:
+# 有効な世代（古いものを含む）、目印のない既存の成果物（legacy-*）、改変・不完全な世代のいずれも、公開を繰り返しても削除・変更しない
+if selected keep_all_generations; then
+    case_begin keep_all_generations
+    mk_gen() {  # mk_gen <ディレクトリ> <実行 ID>: 目印に SHA256 を記載した、完全な世代
         local f; mkdir -p "$1"
         for f in sample_house.blend sample_house.fbx sample_house.png; do echo "$2 ${f}" >"$1/${f}"; done
         { printf 'format_version\t1\nrun_id\t%s\n' "$2"
@@ -369,38 +369,39 @@ if selected prune_generations; then
         } >"$1/.cc-muse-blender-generation"
     }
     mk_gen "${OUTD}" 20990101_000000_5
-    for g in 20200101_000000_1 20200102_000000_2 20200103_000000_3 20200104_000000_4 20200105_000000_9; do mk_gen "${GENS}/${g}" "${g}"; done
-    echo user >"${GENS}/20200105_000000_9/extra.txt"                                   # 想定外のファイル
-    mkdir -p "${GENS}/legacy-20200101_000000"; echo legacy >"${GENS}/legacy-20200101_000000/sample_house.fbx"   # 目印なし
-    # 改変・不完全な世代（いずれも有効な世代より古い。削除の対象と判定されれば整理されてしまう）
-    bad=(20190101_000000_11 20190102_000000_12 20190103_000000_13 20190104_000000_14 20190106_000000_16)
-    for g in "${bad[@]}"; do mk_gen "${GENS}/${g}" "${g}"; done
-    rm -f "${GENS}/20190101_000000_11/sample_house.png"                                  # 3 ファイルが揃っていない
-    echo modified >>"${GENS}/20190102_000000_12/sample_house.fbx"                         # SHA256 が目印と一致しない
-    rm -f "${GENS}/20190103_000000_13/sample_house.fbx"; echo hl >"${R}/hl.fbx"            # ハードリンク
+    gens=(20200101_000000_1 20200102_000000_2 20200103_000000_3 20200104_000000_4 20200105_000000_9
+          20190101_000000_11 20190102_000000_12 20190103_000000_13 20190104_000000_14 20190106_000000_16)
+    for g in "${gens[@]}"; do mk_gen "${GENS}/${g}" "${g}"; done
+    echo user >"${GENS}/20200105_000000_9/extra.txt"                                     # 想定外のファイル
+    rm -f "${GENS}/20190101_000000_11/sample_house.png"                                    # 3 ファイルが揃っていない
+    echo modified >>"${GENS}/20190102_000000_12/sample_house.fbx"                           # SHA256 が目印と一致しない
+    rm -f "${GENS}/20190103_000000_13/sample_house.fbx"; echo hl >"${R}/hl.fbx"              # ハードリンク
     ln "${R}/hl.fbx" "${GENS}/20190103_000000_13/sample_house.fbx"
-    sed -i '/^sha256\./d' "${GENS}/20190104_000000_14/.cc-muse-blender-generation"       # 目印に SHA256 がない
-    sed -i '/^format_version/d' "${GENS}/20190106_000000_16/.cc-muse-blender-generation"  # 目印の形式が不明
-    if (( EUID == 0 )); then                                                               # 所有者が実行ユーザーではない
-        bad+=(20190105_000000_15); mk_gen "${GENS}/20190105_000000_15" 20190105_000000_15
-        chown 12345 "${GENS}/20190105_000000_15/sample_house.blend"
-    fi
-    keep_fp=""
-    for g in 20200105_000000_9 legacy-20200101_000000 20200104_000000_4 "${bad[@]}"; do keep_fp+="$(fp_dir "${GENS}/${g}")"; done
+    sed -i '/^sha256\./d' "${GENS}/20190104_000000_14/.cc-muse-blender-generation"         # 目印に SHA256 がない
+    sed -i '/^format_version/d' "${GENS}/20190106_000000_16/.cc-muse-blender-generation"    # 目印の形式が不明
+    mkdir -p "${GENS}/legacy-20200101_000000"; echo legacy >"${GENS}/legacy-20200101_000000/sample_house.fbx"   # 目印なし
+    gens+=(legacy-20200101_000000)
+    before=""
+    for g in "${gens[@]}"; do before+="$(fp_dir "${GENS}/${g}")"; done
+    out_fp="$(fp_dir "${OUTD}")"
+    # 2 回公開する（1 回目で出力先の世代 20990101_000000_5 が、2 回目で 1 回目の世代が以前の世代の置き場に移る）
     run_pipeline
     rc_is 0
-    for g in 20990101_000000_5 20200104_000000_4 20200103_000000_3 20200105_000000_9 legacy-20200101_000000 "${bad[@]}"; do
+    first_id="$(last_run_id)"
+    run_pipeline
+    rc_is 0
+    published_by "$(last_run_id)"
+    for g in "${gens[@]}" 20990101_000000_5 "${first_id}"; do
         [[ -d "${GENS}/${g}" ]] && ok "保持: ${g}" || ng "削除された: ${g}"
     done
-    for g in 20200102_000000_2 20200101_000000_1; do
-        [[ ! -e "${GENS}/${g}" ]] && ok "整理: ${g}" || ng "整理されていない: ${g}"
-    done
-    now_fp=""
-    for g in 20200105_000000_9 legacy-20200101_000000 20200104_000000_4 "${bad[@]}"; do now_fp+="$(fp_dir "${GENS}/${g}")"; done
-    [[ "${now_fp}" == "${keep_fp}" ]] && ok "保持した世代（改変・不完全なものを含む）の内容は変更されていない" || ng "保持した世代の内容が変わった"
+    after=""
+    for g in "${gens[@]}"; do after+="$(fp_dir "${GENS}/${g}")"; done
+    [[ "${after}" == "${before}" ]] && ok "既存の世代（有効・legacy・改変・不完全なもの）の内容は変更されていない" || ng "既存の世代の内容が変わった"
+    [[ "$(fp_dir "${GENS}/20990101_000000_5")" == "${out_fp}" ]] && ok "1 回目の公開前の出力先の世代は、そのまま以前の世代として保持" || ng "1 回目の公開前の出力先の世代が変わった"
     [[ "$(cat "${R}/hl.fbx")" == hl ]] && ok "ハードリンクの相手のファイルは変更されていない" || ng "ハードリンクの相手が変わった"
-    [[ "$(cat "${LOGP}"/*/blender_publish.log | grep -c '^pruned')" == 2 ]] && ok "整理したのは 2 世代だけ" || ng "整理した世代の数が想定と異なる"
-    out_has "古い世代を整理しました（保持数 3）"
+    [[ "$(find "${GENS}" -mindepth 1 -maxdepth 1 | wc -l)" == "$(( ${#gens[@]} + 2 ))" ]] && ok "以前の世代の置き場の世代の数は $(( ${#gens[@]} + 2 ))（削除なし）" || ng "以前の世代の置き場の世代の数: $(find "${GENS}" -mindepth 1 -maxdepth 1 | wc -l)"
+    out_lacks "整理しました"
+    ! grep -q '^pruned' "${LOGP}"/*/blender_publish.log 2>/dev/null && ok "公開処理は世代を削除していない" || ng "公開処理の記録に削除がある"
     case_end
 fi
 
