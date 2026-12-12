@@ -203,12 +203,14 @@ stub_processes() {
         ps -o pid=,ppid=,pgid=,stat=,comm= -p "${p}" 2>/dev/null
     done
 }
+# 複数行の文字列を、各行を字下げして表示する
+indent_lines() { local l; while IFS= read -r l; do printf '      %s\n' "${l}"; done <<<"$1"; }
 # ケースの終了時に、このケースのスタブが残っていないことを確認する（停止の後片付けの sleep 0.2 などが終わるまで最大 3 秒待つ）
 check_no_leftovers() {
     local n=0 left
     left="$(stub_processes exact "${R}")"
     while [[ -n "${left}" ]] && (( n < 30 )); do sleep 0.1; n=$((n + 1)); left="$(stub_processes exact "${R}")"; done
-    if [[ -z "${left}" ]]; then ok "このケースのスタブは残っていない"; else ng "このケースのスタブが残っている:"; sed 's/^/      /' <<<"${left}"; fi
+    if [[ -z "${left}" ]]; then ok "このケースのスタブは残っていない"; else ng "このケースのスタブが残っている:"; indent_lines "${left}"; fi
 }
 # 失敗したケースの調査用に、ログ・履歴・状態ファイル・プロセスの一覧を保存する（WORK は終了時に削除するため別の場所）
 KEEP_ROOT=""
@@ -744,7 +746,7 @@ if [[ -z "${LEFT_ALL}" ]]; then
     echo "  ok: テストのスタブは残っていない"
 else
     echo "  NG: テストのスタブが残っている（シグナルは送っていません。ps で確認してください）:"
-    sed 's/^/      /' <<<"${LEFT_ALL}"
+    indent_lines "${LEFT_ALL}"
     FAILED=$((FAILED + 1)); FAILED_NAMES+=("no_leftovers_at_end")
 fi
 
