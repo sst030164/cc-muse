@@ -726,6 +726,7 @@ Blender・Unity の実行中は、メモリ不足の兆候（MemAvailable の低
 | Blender の一時領域 | `/home/hatch/workspace/output/cc-muse/blender/.sample-house.staging.<実行 ID>/`（実行中だけ。公開すると出力先になる） |
 | WebGL 成果物 | `/home/hatch/workspace/output/cc-muse/unity/sample-house-webgl/` |
 | ZIP | `/home/hatch/workspace/output/cc-muse/unity/sample-house-webgl.zip` |
+| ZIP のバックアップ（1 世代） | `/home/hatch/workspace/output/cc-muse/unity/.sample-house-webgl.zip.previous`（直前の ZIP。「ZIP の永続化とバックアップ（STEP 10-3e-1）」を参照） |
 | ログ | `/home/hatch/workspace/logs/cc-muse/pipeline/<日時>_<PID>/`（新規作成は 0700。「実行履歴と中断の検知」を参照） |
 | 実行履歴・実行中の状態 | `/home/hatch/workspace/state/cc-muse/pipeline-history.tsv`・`pipeline-current.state`（0600） |
 
@@ -738,15 +739,61 @@ Blender・Unity の実行中は、メモリ不足の兆候（MemAvailable の低
 | `blender.stdout.log`、`blender/` | Blender の出力とログ |
 | `blender_publish.log` | Blender の成果物の公開処理の結果（公開方式、以前の世代の移動先、FBX の SHA256） |
 | `unity_startup_check.log`、`unity_scene.log`、`unity_webgl.log` | Unity の `-logFile`（それぞれ `.stdout.log` に標準出力） |
-| `zip.stdout.log` | ZIP 作成・検証の出力 |
+| `zip.stdout.log` | ZIP 作成・fsync・検証の出力（一時 ZIP の inode・サイズ・SHA256） |
+| `zip_publish.log` | ZIP のバックアップ・公開の結果（バックアップ先、公開方式、エラー） |
 | `unity_settings_diff.txt` | 検証用コピーで Unity が変更・追加した設定ファイルの一覧（Git に反映すべき差分の確認用。差分があっても失敗にはしない） |
 
 ZIP の内容:
 
 - 展開すると `sample-house-webgl/index.html`、`sample-house-webgl/Build/...` となるようにフォルダ構造を保持する
 - シンボリックリンク、ライセンスファイル（`*.ulf` `*.alf`）、認証情報（`.env*` `*.pem` `*.key` `id_rsa*` `id_ed25519*` `credentials*` `secrets*`）、ログ（`*.log`）は含めない
-- 一時ファイルに作成して整合性（CRC）と `index.html` の存在を確認してから置き換えるため、失敗時に既存の ZIP は壊れない
+- 実行ごとの一時ファイルに作成し、fsync・整合性（CRC）・`index.html` の存在を確認してから置き換えるため、失敗時に既存の ZIP は壊れない（「ZIP の永続化とバックアップ（STEP 10-3e-1）」を参照）
 - ZIP を Muse の外へ公開する処理や外部トンネルの作成は行わない。ZIP は手動でユーザーの PC に転送し、ローカル HTTP サーバーで確認する
+
+### ZIP の永続化とバックアップ（STEP 10-3e-1）
+
+WebGL ZIP を、電源断・強制終了（SIGKILL）・VM 交換の後も「以前の完全な ZIP」か「今回の完全な ZIP」のどちらかが残るように公開する。
+直前の ZIP を 1 世代だけバックアップとして保持する。ZIP の内容・ファイル名・終了コード（失敗は 66、タイムアウトは 67）・履歴の形式は変更していない。
+
+#### 手順
+
+| 段階 | 処理 | 実行の形 |
+| --- | --- | --- |
+| 1. 作成 | 一時 ZIP `.sample-house-webgl.zip.tmp.<実行 ID>` を新規作成（`O_EXCL`・`O_NOFOLLOW`）して書き込み、**正常に close した後**に開き直して（inode を照合）`fsync` する。読み直して CRC・`index.html` を確認し、SHA256 を計算する | タイムアウトの監視下（`CC_MUSE_TIMEOUT_ZIP_SEC`） |
+| 2. 再確認 | 一時 ZIP が作成したもの（通常のファイル・inode・リンク数 1・所有者）で、SHA256 が段階 1 と一致すること | 監視の外の短い処理（SIGINT・SIGTERM を無視） |
+| 3. バックアップ | 既存の ZIP がある場合: 既存の ZIP を `fsync` し、ハードリンク `.sample-house-webgl.zip.previous.tmp.<実行 ID>` を作って `.sample-house-webgl.zip.previous` に rename し、親ディレクトリを `fsync` する。**いずれかに失敗したら新しい ZIP を公開せずに停止する**（66） | 同上 |
+| 4. 公開（確定点） | 既存の ZIP がある場合は rename による置き換え（直前に出力先の inode が変わっていないことを確認）、ない場合は link（既にあれば失敗する） | 同上 |
+| 5. 確定後 | 親ディレクトリの `fsync`、公開した ZIP の inode・SHA256 の照合 | 同上 |
+
+- 履歴の `zip_sha256` は、段階 1 で一時 ZIP から計算し、段階 5 で公開した ZIP と照合した値（公開が確定した場合だけ記録する）
+- バックアップはハードリンクのため、追加の容量は使わない（置き換えた後は以前の ZIP の唯一の名前になる）。バックアップは 1 世代で、次の公開で直前の ZIP に置き換わる
+- ZIP の出力先・バックアップ先がシンボリックリンクなど通常のファイルでない場合は、ZIP を作る前に 66 で停止する（何も変更しない）
+
+#### 公開の確定前・確定後の障害時の挙動
+
+| 障害の時点 | 既存の ZIP | バックアップ | 終了コード・記録 | 一時ファイル |
+| --- | --- | --- | --- | --- |
+| 段階 1 の失敗（書き込み・fsync・検証） | 変更なし | 変更なし | 66。サマリーに「公開の確定前」 | 削除する |
+| 段階 1 のタイムアウト | 変更なし | 変更なし | 67（従来どおり）。サマリーに「タイムアウトは公開の確定前」 | 削除する |
+| 段階 2・3 の失敗（バックアップ・永続化） | 変更なし | 変更なし（親ディレクトリの fsync の失敗だけは、既存の ZIP と同じものに更新済み） | 66。「新しい ZIP を公開しません」 | 削除する（バックアップの一時ファイルは既存の ZIP のハードリンクの場合だけ） |
+| 段階 4 の失敗 | 変更なし | 既存の ZIP と同じもの | 66。「公開の確定前」 | 削除する |
+| 段階 5 の失敗 | **今回の ZIP に更新済み** | 以前の ZIP | 66。「公開は確定済み」。履歴の `zip_sha256` は今回の ZIP | なし |
+| 段階 2〜5 の途中の SIGINT・SIGTERM | 処理を最後まで行う | 同上 | 130・143。サマリーに確定の有無 | 確定前なら削除する |
+| 段階 4 の前の SIGKILL・VM 交換 | 変更なし | 既存の ZIP と同じもの（段階 3 の後の場合） | 次回の実行が「異常終了の可能性」として記録 | 残る（次回は報告のみで削除しない） |
+| 段階 4 の後の SIGKILL・VM 交換 | 今回の ZIP（データは段階 1 で fsync 済み） | 以前の ZIP | 同上 | なし |
+| 段階 4・5 の間の電源断 | 以前の ZIP か今回の ZIP のどちらか（どちらも完全） | 以前の ZIP | 同上 | 以前の ZIP の場合は一時 ZIP が残る |
+
+段階 2〜5 は、パイプラインに SIGKILL が送られてもプロセスとしては最後まで実行される場合がある（パイプラインと同じプロセスグループのため、グループごとの SIGKILL では停止する）。
+
+#### 残った一時ファイルの扱い
+
+以前の実行で残った `.sample-house-webgl.zip.tmp`（STEP 10-3e-1 より前の固定名）、`.sample-house-webgl.zip.tmp.<実行 ID>`、
+`.sample-house-webgl.zip.previous.tmp.<実行 ID>` は、**自動では削除しない**（警告してサマリーに記録する）。内容を確認して手動で削除する。
+STEP 10-3e-1 より前は固定名の一時 ZIP を次の実行が削除していたが、同一性を確認できないため削除しないように変更した。保持期間による管理は STEP 10-3e-2 以降で扱う。
+
+#### 検証
+
+開発コンテナのスタブ（`scripts/tests/test_run_pipeline_zip_persist.sh`）のみ。**Muse 実機では未検証**。
 
 ### メモリの診断（STEP 10-3d）
 
@@ -1305,7 +1352,7 @@ Blender、Unity、ZIP 作成（python3）は、それぞれ `setsid` で独立�
    - 起動の直後（リーダーの識別情報だけを記録し、`setsid` によるグループの確定を待っている間）に中断した場合も、停止の時点でグループを確定できれば（親・starttime・PGID・SID が一致）
      グループごと停止する（STEP 10-3c で修正。以前はリーダーだけを停止し、Blender などの子プロセスが残ることがあった）。
      このとき同一性を確認できない場合（識別情報を読めない、starttime などが一致しない）は、従来どおりシグナルを送らない（変更は停止時の再確認の条件 1 か所だけ）
-2. 作成途中の一時 ZIP（`.sample-house-webgl.zip.tmp`）、作成途中の検証用コピー（`.unity-repo-test.staging.*`）、今回の Blender の一時領域（`.sample-house.staging.<実行 ID>`。公開前のもの）を削除する
+2. 作成途中の一時 ZIP（`.sample-house-webgl.zip.tmp.<実行 ID>`。作成時の inode と一致するものだけ）、作成途中の検証用コピー（`.unity-repo-test.staging.*`）、今回の Blender の一時領域（`.sample-house.staging.<実行 ID>`。公開前のもの）を削除する
 3. それまでの結果と「中断」の行を含むサマリーを出力する
 
 また、各コマンドが正常に終了した後も同じグループにプロセスが残っていれば停止してから次のステップへ進む（Blender・Unity を並行させないため）。
@@ -1313,7 +1360,7 @@ Blender、Unity、ZIP 作成（python3）は、それぞれ `setsid` で独立�
 既存の成果物への影響:
 
 - Blender の成果物は一時領域に生成し、3 ファイルの検証後に出力先と原子的に入れ替えるため、中断しても既存の成果物は変更されない（「Blender 成果物の保護（STEP 10-3c）」を参照）
-- ZIP は一時ファイルに作成して検証した後に置き換えるため、中断しても既存の ZIP は変更されない
+- ZIP は一時ファイルに作成して検証した後に置き換えるため、作成中の中断では既存の ZIP は変更されない。バックアップ・公開の処理（短時間）は SIGINT・SIGTERM を無視して最後まで行い、その後に中断する（公開の確定の有無をサマリーに記録する）
 - WebGL 成果物は `WebGLBuilder` が一時ディレクトリ（`.sample-house-webgl.staging`）にビルドし、成功時のみ入れ替えるため、ビルド中の中断では既存の成果物は変更されない。入れ替えの最中に中断して成果物が退避ディレクトリ（`.sample-house-webgl.previous`）に残った場合は、次回の `WebGLBuilder` 実行時に出力先へ戻される。中断時にこれらのディレクトリが残っていればサマリーに表示する
 
 パイプライン独自の終了コード:

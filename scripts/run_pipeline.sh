@@ -557,10 +557,35 @@ stop_child_impl() {
 }
 
 # 作成途中の一時ファイル・一時ディレクトリを削除する（パイプラインが作成した固定パターンのものだけ）
-cleanup_temporaries() {
-    if [[ -n "${ZIP_TMP}" && -f "${ZIP_TMP}" && ! -L "${ZIP_TMP}" ]]; then
-        rm -f -- "${ZIP_TMP}" && log "作成途中の一時 ZIP を削除しました: ${ZIP_TMP}"
+# 今回の一時 ZIP・バックアップの一時ファイルを削除する（パスが今回の実行のもので、通常のファイルの場合だけ）
+#   一時 ZIP は、作成時の inode が分かっていれば一致する場合だけ削除する。
+#   バックアップの一時ファイルは既存の ZIP のハードリンクのため、リンク数が 2 以上の場合だけ削除する（既存の ZIP を失わない）
+remove_zip_temporaries() {
+    local ino links
+    if [[ -n "${ZIP_TMP}" && "${ZIP_TMP}" == *".tmp.${RUN_ID}" && "${ZIP_TMP}" != *".previous.tmp.${RUN_ID}" && -f "${ZIP_TMP}" && ! -L "${ZIP_TMP}" ]]; then
+        read -r ino links < <(stat -c '%i %h' -- "${ZIP_TMP}" 2>/dev/null || echo "x 0") || true
+        if [[ "${ZIP_COMMIT_STATE:-}" == committed ]] && (( links < 2 )); then
+            # 公開の確定後は、一時 ZIP の名前は公開した ZIP の追加のリンクの場合だけ削除する
+            warn "公開した ZIP と同じものの可能性があるため、一時 ZIP を削除しません: ${ZIP_TMP}"
+        elif [[ -z "${ZIP_TMP_INO:-}" || "${ino}" == "${ZIP_TMP_INO:-}" ]]; then
+            rm -f -- "${ZIP_TMP}" && log "作成途中の一時 ZIP を削除しました（既存の ZIP は変更していません）: ${ZIP_TMP}"
+        else
+            warn "一時 ZIP が作成したものと異なるため削除しません: ${ZIP_TMP}"
+        fi
     fi
+    if [[ -n "${ZIP_PREV_TMP:-}" && "${ZIP_PREV_TMP}" == *".previous.tmp.${RUN_ID}" && -f "${ZIP_PREV_TMP}" && ! -L "${ZIP_PREV_TMP}" ]]; then
+        links="$(stat -c %h -- "${ZIP_PREV_TMP}" 2>/dev/null || echo 0)"
+        if (( links >= 2 )); then
+            rm -f -- "${ZIP_PREV_TMP}" && log "ZIP のバックアップの一時ファイルを削除しました（既存の ZIP のハードリンク）: ${ZIP_PREV_TMP}"
+        else
+            warn "ZIP のバックアップの一時ファイルが既存の ZIP のハードリンクではないため削除しません: ${ZIP_PREV_TMP}"
+        fi
+    fi
+    ZIP_PREV_TMP=""
+}
+
+cleanup_temporaries() {
+    remove_zip_temporaries
     ZIP_TMP=""
     if [[ -n "${STAGING_DIR}" ]]; then
         remove_staging_dir "${STAGING_DIR}"
@@ -593,6 +618,7 @@ on_exit() {
     trap - ERR
     set +e
     stop_child
+    note_zip_state
     cleanup_temporaries
     record_run_end "${status}"
     if (( FINISHED == 0 )); then
@@ -2985,73 +3011,372 @@ check_webgl_leftovers() {
 # ============================================================================
 # 7. ZIP
 # ============================================================================
-# ZIP の作成・検証（python3 標準ライブラリの zipfile を使う。引数: 成果物ディレクトリ 出力先）
+# ZIP の作成・検証（python3 標準ライブラリの zipfile を使う。STEP 10-3e-1）
+#   引数: 成果物ディレクトリ 一時 ZIP（実行ごとの名前） [テスト用のルート 失敗点]
+#   一時 ZIP を新規作成（O_EXCL・O_NOFOLLOW）して書き込み、正常に close した後に開き直して fsync し、
+#   読み直して検証（CRC・index.html）・SHA256 を計算する。出力先（公開中の ZIP）には触れない（公開は ZIP_PUBLISH_PY）。
+#   このステップだけをタイムアウトの監視下で実行する（タイムアウト・中断は必ず公開の確定前）
+#   出力: 従来の「zip: …」の行と、キー<TAB>値の tmp_ino・size・sha256
 ZIP_PY='
-import fnmatch, os, sys, zipfile
+import fnmatch, hashlib, os, stat, sys, zipfile
 
-src, dst = sys.argv[1], sys.argv[2]
+src, tmp = sys.argv[1], sys.argv[2]
+test_root, test_fault = (sys.argv[3:5] + ["", ""])[:2]
+
+def fault(name):
+    return bool(test_root) and name in test_fault.split(",")
+
+def out(key, value):
+    print(f"{key}\t{value}", flush=True)
+
 root_name = os.path.basename(os.path.normpath(src))
 excluded_patterns = ["*.ulf", "*.alf", "*.log", ".env", ".env.*", "*.pem", "*.key",
                      "id_rsa*", "id_ed25519*", "credentials*", "secrets*"]
 added, skipped = 0, []
-with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-    for dirpath, dirnames, filenames in os.walk(src):
-        dirnames.sort()
-        for name in sorted(filenames):
-            full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, src)
-            if os.path.islink(full) or any(fnmatch.fnmatch(name.lower(), p) for p in excluded_patterns):
-                skipped.append(rel)
-                continue
-            zf.write(full, os.path.join(root_name, rel))
-            added += 1
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o666)
+ino = os.fstat(fd).st_ino
+out("tmp_ino", ino)
+with os.fdopen(fd, "wb") as f:
+    with zipfile.ZipFile(f, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for dirpath, dirnames, filenames in os.walk(src):
+            dirnames.sort()
+            for name in sorted(filenames):
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, src)
+                if os.path.islink(full) or any(fnmatch.fnmatch(name.lower(), p) for p in excluded_patterns):
+                    skipped.append(rel)
+                    continue
+                zf.write(full, os.path.join(root_name, rel))
+                added += 1
 print(f"zip: added {added} files, skipped {len(skipped)}: {skipped}")
-with zipfile.ZipFile(dst) as zf:
-    bad = zf.testzip()
-    if bad is not None:
-        sys.exit(f"zip: CRC error in {bad}")
-    if f"{root_name}/index.html" not in zf.namelist():
-        sys.exit(f"zip: {root_name}/index.html not found")
+
+# 正常に close した後に、同じファイル（inode を照合）を開き直して fsync する
+rfd = os.open(tmp, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+with os.fdopen(rfd, "rb") as f:
+    st = os.fstat(f.fileno())
+    if not stat.S_ISREG(st.st_mode) or st.st_ino != ino:
+        sys.exit("zip: 一時 ZIP が作成したものと異なります（置き換えられた可能性）")
+    if fault("zip_fsync"):
+        sys.exit("zip: テスト用の失敗点（zip_fsync）")
+    os.fsync(f.fileno())
+    print("zip: fsync OK")
+    h = hashlib.sha256()
+    for chunk in iter(lambda: f.read(1 << 20), b""):
+        h.update(chunk)
+    f.seek(0)
+    with zipfile.ZipFile(f) as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            sys.exit(f"zip: CRC error in {bad}")
+        if f"{root_name}/index.html" not in zf.namelist():
+            sys.exit(f"zip: {root_name}/index.html not found")
+    if fault("zip_verify"):
+        sys.exit("zip: テスト用の失敗点（zip_verify）")
+    out("size", st.st_size)
+    out("sha256", h.hexdigest())
 print("zip: integrity OK")
 '
+
+# ZIP の公開（python3 標準ライブラリのみ。タイムアウトの監視の外で、SIGINT・SIGTERM を無視して短時間で終える）
+#   引数: 一時 ZIP 出力先 実行 ID 一時 ZIP の inode 一時 ZIP の SHA256 [テスト用のルート 失敗点 停止点]
+#   1. 一時 ZIP の再確認（通常のファイル・inode・リンク数 1・所有者・SHA256）
+#   2. 既存の ZIP がある場合のバックアップ（1 世代）: 既存の ZIP を fsync し、ハードリンクを .<名前>.previous.tmp.<実行 ID> に作り、
+#      .<名前>.previous に rename して親ディレクトリを fsync する。いずれかに失敗した場合は、新しい ZIP を公開せずに停止する
+#   3. 公開（確定点）: 既存の ZIP がある場合は rename による置き換え、ない場合は link（既にあれば失敗する）
+#   4. 確定後: 親ディレクトリの fsync、公開した ZIP の inode・SHA256 の照合
+#   終了コード: 0 = 公開した / 2 = 一時 ZIP の再確認に失敗（確定前） / 3 = バックアップ・公開に失敗（確定前。既存の ZIP は変更していない）
+#               5 = 確定後の処理に失敗（出力先は今回の ZIP に更新済み）
+#   出力（キー<TAB>値）: previous（バックアップ先）、previous_none、published（replace / new。確定の記録）、sha256、warning、error
+ZIP_PUBLISH_PY='
+import errno, hashlib, os, signal, stat, sys, time
+
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+tmp, final, run_id, exp_ino, exp_sha = sys.argv[1:6]
+test_root, test_fault, test_pause = (sys.argv[6:9] + ["", "", ""])[:3]
+EUID = os.geteuid()
+parent = os.path.dirname(final)
+prev = os.path.join(parent, "." + os.path.basename(final) + ".previous")
+prev_tmp = prev + ".tmp." + run_id
+
+def out(key, value):
+    print(f"{key}\t{value}", flush=True)
+
+def fail(code, msg):
+    out("error", msg)
+    sys.exit(code)
+
+def fault(name):
+    return bool(test_root) and name in test_fault.split(",")
+
+def pause(name):
+    if test_root and test_pause == name:
+        p = os.path.join(test_root, "pause." + name)
+        open(p, "w").close()
+        while os.path.exists(p):
+            time.sleep(0.1)
+
+def lstat_or_none(p):
+    try:
+        return os.lstat(p)
+    except FileNotFoundError:
+        return None
+
+def sha256_file(p, ino):
+    fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_ino != ino:
+            return None
+        h = hashlib.sha256()
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+        return h.hexdigest()
+
+def fsync_file(p, ino):
+    fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_ino != ino:
+            raise OSError(errno.ESTALE, "inode が一致しません", p)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def fsync_dir(p):
+    fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+# ======== 確定前（ここでの失敗では、公開中の ZIP を変更していない。終了コード 2・3） ========
+try:
+    # ---- 1. 一時 ZIP の再確認 ----
+    if not exp_ino.isdigit() or len(exp_sha) != 64:
+        fail(2, "一時 ZIP の識別情報が不正です")
+    tst = lstat_or_none(tmp)
+    if tst is None or not stat.S_ISREG(tst.st_mode) or tst.st_ino != int(exp_ino) or tst.st_nlink != 1 or tst.st_uid != EUID:
+        fail(2, f"一時 ZIP が作成・検証したものと異なります（通常のファイル・inode・リンク数・所有者）: {tmp}")
+    if fault("zip_publish_verify") or sha256_file(tmp, tst.st_ino) != exp_sha:
+        fail(2, f"一時 ZIP の SHA256 が検証したものと一致しません: {tmp}")
+
+    # ---- 2. 既存の ZIP のバックアップ（1 世代） ----
+    fst = lstat_or_none(final)
+    if fst is not None and not stat.S_ISREG(fst.st_mode):
+        fail(3, f"ZIP の出力先が通常のファイルではありません（シンボリックリンクなど）: {final}")
+    pst = lstat_or_none(prev)
+    if pst is not None and not stat.S_ISREG(pst.st_mode):
+        fail(3, f"ZIP のバックアップ先が通常のファイルではありません（シンボリックリンクなど）: {prev}")
+    if fst is not None and fst.st_dev != tst.st_dev:
+        fail(3, f"ZIP の出力先が一時 ZIP と別のファイルシステムです: {final}")
+    if fst is not None:
+        if os.path.lexists(prev_tmp):
+            fail(3, f"ZIP のバックアップの一時ファイルが既にあります: {prev_tmp}")
+        try:
+            if fault("zip_backup_fsync"):
+                raise OSError(errno.EIO, "テスト用の失敗点（zip_backup_fsync）")
+            fsync_file(final, fst.st_ino)
+            if fault("zip_backup_link"):
+                raise OSError(errno.EPERM, "テスト用の失敗点（zip_backup_link）")
+            os.link(final, prev_tmp, follow_symlinks=False)
+            lt = os.lstat(prev_tmp)
+            if lt.st_ino != fst.st_ino:
+                raise OSError(errno.ESTALE, "バックアップの一時ファイルが既存の ZIP と一致しません")
+            if fault("zip_backup_rename"):
+                raise OSError(errno.EIO, "テスト用の失敗点（zip_backup_rename）")
+            os.rename(prev_tmp, prev)
+            if fault("zip_backup_dirsync"):
+                raise OSError(errno.EIO, "テスト用の失敗点（zip_backup_dirsync）")
+            fsync_dir(parent)
+            pst2, fst2 = os.lstat(prev), os.lstat(final)
+            if pst2.st_ino != fst.st_ino or fst2.st_ino != fst.st_ino:
+                raise OSError(errno.ESTALE, "バックアップの後に既存の ZIP が変わりました")
+        except OSError as e:
+            # バックアップの一時ファイルは既存の ZIP のハードリンク（リンク数 2 以上）の場合だけ片付ける
+            try:
+                lt = os.lstat(prev_tmp)
+                if stat.S_ISREG(lt.st_mode) and lt.st_ino == fst.st_ino and lt.st_nlink >= 2:
+                    os.unlink(prev_tmp)
+            except OSError:
+                pass
+            fail(3, f"既存の ZIP をバックアップ・永続化できないため、新しい ZIP を公開しません（既存の ZIP は変更していません）: {e}")
+        out("previous", prev)
+    else:
+        out("previous_none", final)
+
+    if fault("zip_publish_before"):
+        fail(3, "テスト用の失敗点（zip_publish_before）")
+    pause("zip_before_commit")
+
+    # ---- 3. 公開（確定点） ----
+    try:
+        if fault("zip_commit"):
+            raise OSError(errno.EIO, "テスト用の失敗点（zip_commit）")
+        cur = lstat_or_none(final)
+        if fst is not None:
+            if cur is None or cur.st_ino != fst.st_ino:
+                fail(3, f"公開の直前に ZIP の出力先が変わりました（公開しません）: {final}")
+            method = "replace"
+            os.rename(tmp, final)
+        else:
+            if cur is not None:
+                fail(3, f"公開の直前に ZIP の出力先が作られました（公開しません）: {final}")
+            method = "new"
+            os.link(tmp, final, follow_symlinks=False)
+    except OSError as e:
+        fail(3, f"ZIP を公開できません（既存の ZIP は変更していません）: {e}")
+except SystemExit:
+    raise
+except Exception as e:
+    fail(3, f"ZIP の公開前の処理で予期しないエラーが発生しました: {e!r}")
+
+# ======== 確定後（ここからの失敗は、出力先は今回の ZIP に更新済み。終了コード 5） ========
+out("published", method)
+try:
+    pause("zip_after_commit")
+    if method == "new":
+        os.unlink(tmp)
+    if fault("zip_after_commit"):
+        raise OSError(errno.EIO, "テスト用の失敗点（zip_after_commit）")
+    fsync_dir(parent)
+    st = os.lstat(final)
+    if fault("zip_post_verify") or not stat.S_ISREG(st.st_mode) or st.st_ino != int(exp_ino) or sha256_file(final, st.st_ino) != exp_sha:
+        fail(5, "公開後の ZIP が検証したものと一致しません")
+    out("sha256", exp_sha)
+except SystemExit:
+    raise
+except Exception as e:
+    fail(5, f"ZIP の公開後の処理で失敗しました: {e!r}")
+sys.exit(0)
+'
+
+ZIP_TMP_INO=""            # 一時 ZIP の inode（作成時に記録。後片付けの同一性の確認に使う）
+ZIP_PREV_TMP=""           # バックアップの一時ファイル（既存の ZIP のハードリンク）
+ZIP_PUBLISH_LOG=""        # ZIP の公開の出力（中断時の状態の判定に使う）
+ZIP_COMMIT_STATE=""       # none / committed（公開の確定の有無。終了時の報告に使う）
+
+# ZIP の公開が確定したか（確定の記録 published があるか、出力先の inode が一時 ZIP のもの）
+zip_committed() {
+    local ino
+    [[ -n "${ZIP_PUBLISH_LOG}" && -f "${ZIP_PUBLISH_LOG}" ]] && awk -F'\t' '$1 == "published" { f = 1 } END { exit !f }' "${ZIP_PUBLISH_LOG}" && return 0
+    [[ -n "${ZIP_TMP_INO}" && -f "${ZIP_PATH}" && ! -L "${ZIP_PATH}" ]] || return 1
+    ino="$(stat -c %i -- "${ZIP_PATH}" 2>/dev/null)" || return 1
+    [[ "${ino}" == "${ZIP_TMP_INO}" ]]
+}
+
+# 中断・失敗時の ZIP の状態を記録する（on_exit から。公開の処理の途中で終了した場合）
+note_zip_state() {
+    [[ -n "${ZIP_PUBLISH_LOG:-}" && "${ZIP_COMMIT_STATE:-}" == "" ]] || return 0
+    if zip_committed; then
+        ZIP_COMMIT_STATE=committed
+        ZIP_SHA256="$(awk -F'\t' '$1 == "sha256" {print $2}' "${RUN_LOG_DIR}/zip.stdout.log" 2>/dev/null | tail -n 1)"
+        [[ "${ZIP_SHA256}" =~ ^[0-9a-f]{64}$ ]] || ZIP_SHA256=""
+        add_note "ZIP: 公開は確定済みです（出力先は今回の ZIP に更新済み）: ${ZIP_PATH}"
+    else
+        ZIP_COMMIT_STATE=none
+        add_note "ZIP: 公開の確定前に終了しました（既存の ZIP は変更していません）: ${ZIP_PATH}"
+    fi
+}
+
+# 以前の実行で残った一時 ZIP・バックアップの一時ファイルの報告（削除はしない）
+check_zip_leftovers() {
+    local dir="$1" base="$2" f
+    for f in "${dir}/.${base}.tmp" "${dir}/.${base}.tmp."* "${dir}/.${base}.previous.tmp."*; do
+        [[ -e "${f}" || -L "${f}" ]] || continue
+        warn "以前の実行で残った ZIP の一時ファイルがあります（自動では削除しません。内容を確認して手動で削除してください）: ${f}"
+        add_note "以前の実行で残った ZIP の一時ファイルがあります（自動では削除しません）: ${f}"
+    done
+}
 
 step_zip() {
     CURRENT_STEP="7. ZIP 作成"
     update_run_state
     section "${CURRENT_STEP}"
 
-    local zip_dir zip_tmp
-    zip_dir="$(dirname "${ZIP_PATH}")"
-    zip_tmp="${zip_dir}/.$(basename "${ZIP_PATH}").tmp"
+    local zip_dir base zip_tmp prev rc=0 method previous error sha size
+    local -a test_args=()
+    zip_dir="$(dirname "${ZIP_PATH}")"; base="$(basename "${ZIP_PATH}")"
+    zip_tmp="${zip_dir}/.${base}.tmp.${RUN_ID}"
+    prev="${zip_dir}/.${base}.previous"
+    [[ -z "${TEST_ROOT}" ]] || test_args=("${TEST_ROOT}" "${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}")
     mkdir -p "${zip_dir}"
-    [[ ! -L "${zip_tmp}" && ! -d "${zip_tmp}" ]] || fail "${EXIT_ZIP}" "一時 ZIP のパスにファイル以外のものがあります: ${zip_tmp}"
-    rm -f -- "${zip_tmp}"
+    # 公開先・バックアップ先は通常のファイル（またはない）であること（ZIP の作成前に確認する）
+    if [[ -L "${ZIP_PATH}" ]] || { [[ -e "${ZIP_PATH}" ]] && [[ ! -f "${ZIP_PATH}" ]]; }; then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_ZIP}"
+        fail "${EXIT_ZIP}" "ZIP の出力先が通常のファイルではありません（シンボリックリンクなど。既存のものは変更していません）: ${ZIP_PATH}"
+    fi
+    if [[ -L "${prev}" ]] || { [[ -e "${prev}" ]] && [[ ! -f "${prev}" ]]; }; then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_ZIP}"
+        fail "${EXIT_ZIP}" "ZIP のバックアップ先が通常のファイルではありません（シンボリックリンクなど。既存のものは変更していません）: ${prev}"
+    fi
+    check_zip_leftovers "${zip_dir}" "${base}"
 
-    # 一時ファイルに作成・検証してから置き換える（失敗・中断時は一時ファイルを削除し、既存の ZIP は変更しない）。
+    # 1. 実行ごとの一時 ZIP に作成・fsync・検証する（タイムアウトの監視下。公開中の ZIP には触れない）。
     # 成果物フォルダごと格納する（展開すると <フォルダ名>/index.html になる）。
     # シンボリックリンク、ライセンス・認証情報・ログに該当するファイルは含めない。
     # 中断時に停止できるよう、Blender・Unity と同じく独立したプロセスグループで実行する。
     ZIP_TMP="${zip_tmp}"
-    log "ZIP を作成します（タイムアウト ${TIMEOUT_ZIP_SEC} 秒）"
-    run_monitored --timeout "${TIMEOUT_ZIP_SEC}" "${RUN_LOG_DIR}/zip.stdout.log" python3 -I -c "${ZIP_PY}" "${WEBGL_OUTPUT_DIR}" "${zip_tmp}"
+    ZIP_PREV_TMP="${prev}.tmp.${RUN_ID}"
+    log "ZIP を作成します（一時 ZIP: ${zip_tmp}、タイムアウト ${TIMEOUT_ZIP_SEC} 秒）"
+    run_monitored --timeout "${TIMEOUT_ZIP_SEC}" "${RUN_LOG_DIR}/zip.stdout.log" python3 -I -c "${ZIP_PY}" "${WEBGL_OUTPUT_DIR}" "${zip_tmp}" "${test_args[@]+"${test_args[@]}"}"
     sed 's/^/    /' "${RUN_LOG_DIR}/zip.stdout.log" | tee -a "${PIPELINE_LOG}" || true
+    ZIP_TMP_INO="$(awk -F'\t' '$1 == "tmp_ino" {print $2}' "${RUN_LOG_DIR}/zip.stdout.log" 2>/dev/null | tail -n 1)"
+    [[ "${ZIP_TMP_INO}" =~ ^[0-9]+$ ]] || ZIP_TMP_INO=""
+    if (( LAST_TIMED_OUT == 1 )); then
+        add_note "ZIP: タイムアウトは公開の確定前です（既存の ZIP・バックアップは変更していません）: ${ZIP_PATH}"
+    fi
     check_timeout   # 一時 ZIP は終了時の後片付け（cleanup_temporaries）で削除する。既存の ZIP は変更しない
     if (( LAST_STATUS != 0 )); then
-        rm -f -- "${zip_tmp}"; ZIP_TMP=""
         add_row "${CURRENT_STEP}" "失敗" "${EXIT_ZIP}"
-        fail "${EXIT_ZIP}" "ZIP の作成または検証に失敗しました（既存の ZIP は変更していません。詳細: ${RUN_LOG_DIR}/zip.stdout.log）"
+        add_note "ZIP: 作成または検証に失敗しました（公開の確定前。既存の ZIP・バックアップは変更していません）"
+        fail "${EXIT_ZIP}" "ZIP の作成または検証に失敗しました（公開の確定前。既存の ZIP は変更していません。詳細: ${RUN_LOG_DIR}/zip.stdout.log）"
+    fi
+    sha="$(awk -F'\t' '$1 == "sha256" {print $2}' "${RUN_LOG_DIR}/zip.stdout.log" 2>/dev/null | tail -n 1)"
+    size="$(awk -F'\t' '$1 == "size" {print $2}' "${RUN_LOG_DIR}/zip.stdout.log" 2>/dev/null | tail -n 1)"
+    if [[ ! "${sha}" =~ ^[0-9a-f]{64}$ || ! "${size}" =~ ^[0-9]+$ || -z "${ZIP_TMP_INO}" ]]; then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_ZIP}"
+        fail "${EXIT_ZIP}" "一時 ZIP の検証結果（inode・サイズ・SHA256）を取得できません（公開の確定前。既存の ZIP は変更していません）"
     fi
 
-    mv -f -T -- "${zip_tmp}" "${ZIP_PATH}" || fail "${EXIT_ZIP}" "ZIP を配置できません: ${ZIP_PATH}"
-    ZIP_TMP=""
+    # 2. バックアップ・公開（短時間。SIGINT・SIGTERM を無視する。タイムアウトの監視の外）
+    ZIP_PUBLISH_LOG="${RUN_LOG_DIR}/zip_publish.log"
+    local -a pargs=("${zip_tmp}" "${ZIP_PATH}" "${RUN_ID}" "${ZIP_TMP_INO}" "${sha}")
+    [[ -z "${TEST_ROOT}" ]] || pargs+=("${TEST_ROOT}" "${CC_MUSE_PIPELINE_TEST_FAIL_AT:-}" "${CC_MUSE_PIPELINE_TEST_PAUSE_AT:-}")
+    ( umask 077; : >>"${ZIP_PUBLISH_LOG}" ) 2>/dev/null || true
+    python3 -I -c "${ZIP_PUBLISH_PY}" "${pargs[@]}" >"${ZIP_PUBLISH_LOG}" 2>&1 </dev/null 8>&- 9>&- || rc=$?
+    sed 's/^/    /' "${ZIP_PUBLISH_LOG}" | tee -a "${PIPELINE_LOG}" || true
+    method="$(awk -F'\t' '$1 == "published" {print $2}' "${ZIP_PUBLISH_LOG}" 2>/dev/null | tail -n 1)"
+    previous="$(awk -F'\t' '$1 == "previous" {print $2}' "${ZIP_PUBLISH_LOG}" 2>/dev/null | tail -n 1)"
+    error="$(awk -F'\t' '$1 == "error" {print $2}' "${ZIP_PUBLISH_LOG}" 2>/dev/null | tail -n 1)"
+    if zip_committed; then
+        ZIP_COMMIT_STATE=committed
+        ZIP_SHA256="${sha}"   # 出力先は今回の ZIP（履歴の zip_sha256 は、確定した場合に記録する）
+    else
+        ZIP_COMMIT_STATE=none
+    fi
+    if (( rc != 0 )); then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_ZIP}"
+        if [[ "${ZIP_COMMIT_STATE}" == committed ]]; then
+            add_note "ZIP: 公開は確定済みです（出力先は今回の ZIP に更新済み。SHA256 ${sha}）が、後続の処理に失敗しました。バックアップ: ${previous:-なし}"
+            fail "${EXIT_ZIP}" "ZIP の公開は確定済み（出力先 ${ZIP_PATH} は今回の ZIP に更新済み）ですが、後続の処理（fsync・公開後の照合）に失敗しました（${error:-終了コード ${rc}}。ログ: ${ZIP_PUBLISH_LOG}）"
+        fi
+        add_note "ZIP: 公開の確定前に失敗しました（既存の ZIP は変更していません）${previous:+。バックアップ ${previous} は更新済み}"
+        fail "${EXIT_ZIP}" "ZIP を公開できませんでした（${error:-終了コード ${rc}}）。公開の確定前のため、既存の ZIP は変更していません: ${ZIP_PATH}（ログ: ${ZIP_PUBLISH_LOG}）"
+    fi
+    if [[ "${ZIP_COMMIT_STATE}" != committed ]]; then
+        add_row "${CURRENT_STEP}" "失敗" "${EXIT_ZIP}"
+        fail "${EXIT_ZIP}" "ZIP の公開の確定を確認できません（ログ: ${ZIP_PUBLISH_LOG}）"
+    fi
 
-    local size sha
-    size="$(stat -c %s "${ZIP_PATH}")"
-    sha="$(sha256sum "${ZIP_PATH}" | awk '{print $1}')"
-    ZIP_SHA256="${sha}"
-    log "ZIP: ${ZIP_PATH}"
+    log "ZIP を公開しました（方式: ${method}）: ${ZIP_PATH}"
     log "  サイズ : ${size} bytes"
-    log "  SHA256 : ${sha}"
+    log "  SHA256 : ${sha}（一時 ZIP で検証し、公開後に照合したもの）"
+    if [[ -n "${previous}" ]]; then
+        log "  以前の ZIP のバックアップ: ${previous}"
+        add_note "ZIP: 以前の ZIP を ${previous} に保持しました（1 世代）"
+    fi
     add_note "ZIP: ${ZIP_PATH}（${size} bytes、SHA256 ${sha}）"
     add_row "${CURRENT_STEP}" "成功" 0
 }
