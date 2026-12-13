@@ -5,6 +5,7 @@
 #   - test_restore_integration.sh（期待 23 件成功）
 #   - test_m0_isolation_check.sh（期待 26 件成功）
 #   - test_prune_outputs.sh（期待 31 件成功。保持管理の report・dry-run。runner の Python 3.12 での動作の確認を兼ねる）
+#   - 保持管理の apply の単体・統合テスト（Python。test_retention_logs 20・generations 51・ziptmp 32・staging 111・test_prune_apply 20）
 #   - shellcheck scripts/run_pipeline.sh scripts/tests/test_run_pipeline_timeout.sh scripts/tests/test_run_pipeline_restore_lock.sh scripts/tests/test_run_pipeline_history.sh scripts/tests/test_run_pipeline_blender_publish.sh scripts/tests/test_run_pipeline_memory.sh scripts/tests/test_run_pipeline_zip_persist.sh scripts/prune_outputs.sh scripts/tests/test_prune_outputs.sh
 #
 # 安全上の前提:
@@ -122,6 +123,28 @@ jobs:
             grep -E '^\s*NG:' "${RUNNER_TEMP}/prune.out" | head -n 40
             exit 1
           fi
+
+      # 保持管理の apply（STEP 10-3e-3）の単体・統合テスト。削除・回収の異常系はテスト用の一時ディレクトリの中だけで行う
+      - name: retention apply tests (Python)
+        if: always()
+        timeout-minutes: 20
+        run: |
+          set +e
+          fail=0
+          for spec in test_retention_logs.py:20 test_retention_generations.py:51 test_retention_ziptmp.py:32 test_retention_staging.py:111 test_prune_apply.py:20; do
+            t="${spec%%:*}"; n="${spec##*:}"
+            sudo python3 -B "scripts/tests/${t}" > "${RUNNER_TEMP}/${t}.out" 2>&1
+            rc=$?
+            line="$(grep -E '^結果: [0-9]+ 件成功、[0-9]+ 件失敗$' "${RUNNER_TEMP}/${t}.out" | tail -n 1)"
+            if (( rc == 0 )) && [[ "${line}" == "結果: ${n} 件成功、0 件失敗" ]]; then
+              echo "::notice title=${t}::PASS（${line}）"
+            else
+              echo "::error title=${t}::FAIL（終了コード ${rc}、結果: ${line:-結果行なし}）"
+              grep -E '^\s*NG:' "${RUNNER_TEMP}/${t}.out" | head -n 40
+              fail=1
+            fi
+          done
+          exit "${fail}"
 
       # テスト後に、テストが起動し得るプロセス（dbus-daemon・gnome-keyring-daemon・sleep など）の残りを一覧にする（シグナルは送らない）
       - name: Leftover processes (report only)

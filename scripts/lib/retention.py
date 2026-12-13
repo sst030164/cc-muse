@@ -1054,6 +1054,12 @@ def annotate_with_apply_plans(items, notes):
     - 残留一時 ZIP: apply の条件（7 日以上など）を満たすものは candidate
     - 残留 staging: 公開後に残った旧世代と識別できたものは adopt_candidate（generations への回収候補）"""
     try:
+        # python3 -I は、スクリプトのディレクトリを sys.path に加えない（3.11 以降）。同じディレクトリのモジュールだけを読む。
+        # 担当モジュールが import する retention は、このモジュール自身（__main__）を使う（判定の基準時刻・パスを共有する）
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        sys.modules.setdefault("retention", sys.modules[__name__])
         import retention_ops as O
         mods = []
         for name in ("retention_logs", "retention_generations", "retention_ziptmp", "retention_staging"):
@@ -1077,10 +1083,12 @@ def annotate_with_apply_plans(items, notes):
             it.add("apply_check", "apply の追加の確認（fd 基準の再検証・実行中の状態ファイルの有無など）を満たさないため削除しません")
         elif it.category in ("zip_tmp", "zip_previous_tmp") and it.decision == "report_only" and a is not None:
             it.decision = "candidate"
-            it.add("expired", "7 日以上経過した残留一時 ZIP です（将来の削除候補。--apply で削除します）")
+            it.reasons[it.codes.index("leftover")] = "以前の実行で残った一時ファイルです"
+            it.add("expired", "7 日以上経過した残留一時 ZIP です（--apply で削除します）")
         elif it.category == "blender_staging" and it.decision == "report_only":
             if a is not None and a.op == "adopt":
                 it.decision = "adopt_candidate"
+                it.reasons[it.codes.index("leftover")] = "以前の実行で残った一時領域です"
                 it.add("adoptable", f"公開後に残った旧世代と識別しました（--apply で {a.dest_parent}/{a.dest_name} へ回収します）")
             elif it.path in described:
                 cls, reason = described[it.path]

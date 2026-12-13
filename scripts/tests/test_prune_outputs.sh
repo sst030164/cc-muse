@@ -272,7 +272,8 @@ if selected log_state_keep; then
     dry
     decision_is "${st_ref}" protect current_state "状態ファイルから参照されているログ"
     decision_is "${kept}" protect keep_mark ".cc-muse-keep のあるログ"
-    decision_is "${plain}" candidate expired "比較用（保護なし）"
+    # 実行中の状態ファイルがある間は、apply はログを削除しない（dry-run も apply の計画に合わせて protect・apply_check）
+    decision_is "${plain}" protect apply_check "比較用（状態ファイルがあるため apply の対象外）"
     decision_is "$(SD)/pipeline-current.state.checked-20260101_000000" protect checked_state "checked の状態ファイル"
     decision_is "$(SD)/state-backups" protect state_backups "state-backups"
     decision_is "$(SD)/pipeline-history.tsv" protect history "実行履歴"
@@ -441,11 +442,13 @@ if selected leftovers; then
     out_has "SHA256 の記録: なし・不完全"
     out_has "SHA256 の記録: あり（3 ファイル）"
     out_has "内容: .cc-muse-blender-generation, sample_house.fbx"
-    decision_is "$(UD)/.sample-house-webgl.zip.tmp" report_only leftover "一時 ZIP（旧形式の固定名）"
-    decision_is "$(UD)/.sample-house-webgl.zip.tmp.20260101_000000_1" report_only leftover "一時 ZIP"
+    # 一時 ZIP は 7 日以上経過（ctime は基準時刻の約 1 か月前）→ apply の削除候補
+    decision_is "$(UD)/.sample-house-webgl.zip.tmp" candidate expired "一時 ZIP（旧形式の固定名。7 日以上）"
+    decision_is "$(UD)/.sample-house-webgl.zip.tmp.20260101_000000_1" candidate expired "一時 ZIP（7 日以上）"
     decision_is "$(UD)/.sample-house-webgl.zip.previous.tmp.20260101_000000_1" report_only same_as_zip "バックアップの一時ファイル（公開中の ZIP と同じ）"
     [[ "$(row "$(UD)/.sample-house-webgl.zip.previous.tmp.20260101_000000_1" | cut -f1)" == zip_previous_tmp ]] && ok "分類 zip_previous_tmp" || ng "分類"
-    [[ "$(count_decision blender_staging candidate)$(count_decision zip_tmp candidate)$(count_decision zip_previous_tmp candidate)" == 000 ]] && ok "残留は削除の候補にしない" || ng "残留が候補になった"
+    [[ "$(count_decision blender_staging candidate)$(count_decision blender_staging adopt_candidate)$(count_decision zip_previous_tmp candidate)" == 000 ]] \
+        && ok "staging（公開中の目印がなく識別できない）とハードリンクのバックアップ用一時 ZIP は候補にしない" || ng "staging・バックアップ用一時 ZIP が候補になった"
     decision_is "$(UD)/sample-house-webgl.zip" protect published_zip "現在の ZIP"
     decision_is "$(UD)/.sample-house-webgl.zip.previous" protect zip_previous "ZIP のバックアップ"
     decision_is "$(UD)/.sample-house-webgl.staging" protect webgl_builder "WebGLBuilder の staging"
@@ -502,13 +505,12 @@ fi
 
 if selected arguments; then
     case_begin arguments
-    for a in "--apply" "" "--report --dry-run" "--delete"; do
+    for a in "--apply --report" "" "--report --dry-run" "--delete"; do
         RC=0
         # shellcheck disable=SC2086
         env CC_MUSE_PIPELINE_TEST_ROOT="${R}" bash "${PRUNE}" ${a} >/dev/null 2>"${R}.err" || RC=$?
         [[ "${RC}" == 2 ]] && ok "引数「${a:-なし}」: 終了コード 2" || ng "引数「${a:-なし}」: 終了コード ${RC}"
     done
-    grep -q 'apply は実装していません' <(env CC_MUSE_PIPELINE_TEST_ROOT="${R}" bash "${PRUNE}" --apply 2>&1) && ok "--apply は実装していないことを表示" || ng "--apply の表示"
     RC=0; env CC_MUSE_PIPELINE_TEST_ROOT="${WORK}" bash "${PRUNE}" --report >/dev/null 2>&1 || RC=$?
     [[ "${RC}" == 2 ]] && ok "目印のないテスト用のルート: 終了コード 2" || ng "テスト用のルートの検証: ${RC}"
     RC=0; bash "${PRUNE}" --help >/dev/null 2>&1 || RC=$?

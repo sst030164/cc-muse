@@ -23,8 +23,10 @@ import stat
 import sys
 import time
 
-import retention as R
-import retention_ops as O
+# python3 -I は、スクリプトのディレクトリを sys.path に加えない（3.11 以降）。同じディレクトリのモジュールだけを読むため、明示的に加える
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import retention as R           # noqa: E402
+import retention_ops as O       # noqa: E402
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -62,11 +64,16 @@ def test_fault(name):
     return bool(R.TEST_ROOT) and name in v.split(",")
 
 
+_PAUSED = set()
+
+
 def test_pause(name):
-    # テスト用の停止点: <テスト用のルート>/pause.<名前> を作り、消されるまで待つ
-    if R.TEST_ROOT and os.environ.get("CC_MUSE_RETENTION_TEST_PAUSE_AT", "") == name:
+    # テスト用の停止点: <テスト用のルート>/pause.<名前> を作り、消されるまで待つ（1 回の実行で各停止点は 1 回だけ）
+    if R.TEST_ROOT and os.environ.get("CC_MUSE_RETENTION_TEST_PAUSE_AT", "") == name and name not in _PAUSED:
+        _PAUSED.add(name)
         p = os.path.join(R.TEST_ROOT, "pause." + name)
         fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.write(fd, str(os.getpid()).encode())   # テストがこのプロセスにだけシグナルを送るため
         os.close(fd)
         while os.path.exists(p):
             time.sleep(0.05)
@@ -291,7 +298,7 @@ def recover(ctx, journal, trash_parents):
     last = journal_state(journal)
     for tgt, c in sorted(last.items()):
         ev, cat, src = c[2], c[3], c[4]
-        ino = c[8]
+        ino = c[7]          # 列: 0 time 1 op_id 2 event 3 category 4 source 5 target 6 dev 7 ino 8 size 9 detail
         if ev in ("deleted", "restored", "adopted", "abandoned", "quarantined", "error"):
             continue
         tparent, tname = os.path.dirname(tgt), os.path.basename(tgt)
