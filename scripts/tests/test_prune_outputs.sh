@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# ok・ng は常に 0 を返すため A && ok || ng の形を使う
-# shellcheck disable=SC2015
+# ok・ng は常に 0 を返すため A && ok || ng の形を使う（SC2015）。後で eval する断片を単一引用符で渡す（SC2016）
+# shellcheck disable=SC2015,SC2016
 # scripts/prune_outputs.sh（保持管理の report・dry-run。STEP 10-3e-2）のテスト（Claude Code の作業コンテナ専用。Muse では実行しない）。
 #
 # テスト用のルート（CC_MUSE_PIPELINE_TEST_ROOT）の下に擬似の /home/hatch（ログ・履歴・状態ファイル・Blender の旧世代・ZIP）を作り、
