@@ -5,7 +5,7 @@
 #   - test_restore_integration.sh（期待 23 件成功）
 #   - test_m0_isolation_check.sh（期待 26 件成功）
 #   - test_prune_outputs.sh（期待 31 件成功。保持管理の report・dry-run。runner の Python 3.12 での動作の確認を兼ねる）
-#   - 保持管理の apply の単体・統合テスト（Python。test_retention_logs 20・generations 51・ziptmp 32・staging 111・test_prune_apply 20）
+#   - 保持管理の apply の単体・統合テスト（Python。test_retention_logs 20・generations 51・ziptmp 32・staging 111・test_prune_apply 33）
 #   - shellcheck scripts/run_pipeline.sh scripts/tests/test_run_pipeline_timeout.sh scripts/tests/test_run_pipeline_restore_lock.sh scripts/tests/test_run_pipeline_history.sh scripts/tests/test_run_pipeline_blender_publish.sh scripts/tests/test_run_pipeline_memory.sh scripts/tests/test_run_pipeline_zip_persist.sh scripts/prune_outputs.sh scripts/tests/test_prune_outputs.sh
 #
 # 安全上の前提:
@@ -131,7 +131,7 @@ jobs:
         run: |
           set +e
           fail=0
-          for spec in test_retention_logs.py:20 test_retention_generations.py:51 test_retention_ziptmp.py:32 test_retention_staging.py:111 test_prune_apply.py:20; do
+          for spec in test_retention_logs.py:20 test_retention_generations.py:51 test_retention_ziptmp.py:32 test_retention_staging.py:111 test_prune_apply.py:33; do
             t="${spec%%:*}"; n="${spec##*:}"
             sudo python3 -B "scripts/tests/${t}" > "${RUNNER_TEMP}/${t}.out" 2>&1
             rc=$?

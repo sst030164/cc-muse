@@ -499,8 +499,9 @@ def unknown_trash_entry(p):
     with open(t + "/stranger/x", "w") as f:
         f.write("x\n")
     rc, out, err = prune("apply")
-    check(rc == 0 and os.path.isfile(t + "/stranger/x"), "ジャーナルにないごみ箱の項目には触れない")
+    check(rc == 4 and os.path.isfile(t + "/stranger/x"), "ジャーナルにないごみ箱の項目には触れず、新しい操作もしない（終了コード 4）")
     check("ジャーナルにないごみ箱の項目" in err, "警告を表示")
+    check(present(s.log_cand + s.gen_cand + s.zip_cand), "ほかの削除も行わない")
 
 
 @case
@@ -511,6 +512,245 @@ def invalid_history_no_log_delete(p):
     rc, out, _ = prune("apply")
     check(rc == 0 and present(s.log_cand), "履歴が不正ならログは削除しない")
     check(gone(s.gen_cand + s.zip_cand), "ほかの分類は独立して処理する")
+
+
+# ----------------------------------------------------------------------------
+# MUST 1: ジャーナルの不正なパス・記録で、保護対象を削除しない（復旧・削除を全面停止）
+# ----------------------------------------------------------------------------
+import retention_apply as A   # noqa: E402  （テスト用のルートの環境変数の設定の後に読む）
+
+OP = "20270101_000000_77"
+
+
+def jrow(t_event, cat, src, tgt, dev="1", ino="1", size="1", mhash="0" * 64, op=OP, detail="-"):
+    return "\t".join([F.iso(F.NOW), op, t_event, cat, src, tgt, str(dev), str(ino), str(size), mhash, detail])
+
+
+def write_journal(p, rows):
+    with open(os.path.join(p.state, "retention-journal.tsv"), "w") as f:
+        f.write(A.JOURNAL_HEADER + "\n" + "".join(r + "\n" for r in rows))
+    os.chmod(os.path.join(p.state, "retention-journal.tsv"), 0o600)
+
+
+def pre_locks(p):
+    for q in (p.restore_lock, p.pipeline_lock):
+        open(q, "a").close()
+        os.chmod(q, 0o600)
+
+
+def tamper_case(p, make_rows, expect_rc=3, expect_msg="ジャーナルの行"):
+    s = scenario(p)
+    pre_locks(p)
+    write_journal(p, make_rows(p, s))
+    before = F.snapshot(ROOT)
+    rc, out, err = prune("apply")
+    check(rc == expect_rc, f"終了コード {expect_rc}（{rc}: {err.strip()[:200]}）")
+    check(expect_msg in err, f"理由を表示（{expect_msg}）")
+    check(F.snapshot(ROOT) == before, "何も削除・移動・変更していない（テスト用のルートの全体が同じ）")
+
+
+def ino_of(q):
+    st = os.lstat(q)
+    return st.st_dev, st.st_ino
+
+
+def pair(cat, src, tgt, dev, ino):
+    return [jrow("planned", cat, src, tgt, dev, ino), jrow("trashed", cat, src, tgt, dev, ino)]
+
+
+@case
+def journal_target_protected_zip(p):
+    def rows(p, s):
+        d, i = ino_of(p.zip)
+        return pair("zip_tmp", p.unity + "/.sample-house-webgl.zip.tmp", p.zip, d, i)
+    tamper_case(p, rows)
+    check(os.path.isfile(p.zip), "現在の ZIP は残っている")
+
+
+@case
+def journal_target_state_files(p):
+    def rows(p, s):
+        d, i = ino_of(p.history)
+        return pair("log", p.log_parent + "/" + F.rid_at(200 * DAY), p.history, d, i)
+    tamper_case(p, rows)
+
+
+@case
+def journal_target_legacy(p):
+    def rows(p, s):
+        lg = F.mk_gen(p, 300 * DAY, "legacy-20250101_000000")
+        d, i = ino_of(lg)
+        return pair("blender_generation", lg, p.gens + "/.cc-muse-trash/" + OP + ".1.legacy-20250101_000000", d, i)
+    tamper_case(p, rows)
+
+
+@case
+def journal_target_outside(p):
+    def rows(p, s):
+        victim = os.path.join(ROOT, "victim-dir")
+        os.makedirs(victim)
+        d, i = ino_of(victim)
+        return pair("log", s.log_cand[0], victim, d, i)
+    tamper_case(p, rows)
+    check(os.path.isdir(os.path.join(ROOT, "victim-dir")), "親の外のディレクトリは残っている")
+
+
+@case
+def journal_target_dotdot(p):
+    def rows(p, s):
+        d, i = ino_of(p.zip)
+        return pair("zip_tmp", p.unity + "/.sample-house-webgl.zip.tmp", p.unity + "/.cc-muse-trash/../sample-house-webgl.zip", d, i)
+    tamper_case(p, rows)
+
+
+@case
+def journal_category_mismatch(p):
+    def rows(p, s):
+        g = s.gen_keep[0]
+        d, i = ino_of(g)
+        name = os.path.basename(g)
+        return pair("log", g, p.log_parent + "/.cc-muse-trash/" + OP + ".1." + name, d, i)
+    tamper_case(p, rows)
+
+
+@case
+def journal_unknown_event(p):
+    def rows(p, s):
+        src = s.log_cand[0]
+        tgt = p.log_parent + "/.cc-muse-trash/" + OP + ".1." + os.path.basename(src)
+        return [jrow("planned", "log", src, tgt), jrow("nuke", "log", src, tgt)]
+    tamper_case(p, rows)
+
+
+@case
+def journal_bad_order_and_values(p):
+    def rows(p, s):
+        src = s.log_cand[0]
+        tgt = p.log_parent + "/.cc-muse-trash/" + OP + ".1." + os.path.basename(src)
+        return [jrow("trashed", "log", src, tgt)]            # planned のない trashed
+    tamper_case(p, rows)
+    for bad in (lambda src, tgt: [jrow("planned", "log", src, tgt, ino="x")],                       # ino が数値でない
+                lambda src, tgt: [jrow("planned", "log", src, tgt, op="20270101_000000_78")],      # target の op_id と記録の op_id が違う
+                lambda src, tgt: [jrow("planned", "log", src, tgt, mhash="-")]):                    # 中身の一覧の SHA256 がない
+        F.reset(ROOT)
+        s = scenario(p)
+        pre_locks(p)
+        src = s.log_cand[0]
+        tgt = p.log_parent + "/.cc-muse-trash/" + OP + ".1." + os.path.basename(src)
+        write_journal(p, bad(src, tgt))
+        before = F.snapshot(ROOT)
+        rc, out, err = prune("apply")
+        check(rc == 3 and F.snapshot(ROOT) == before, f"不正な値の記録 → 終了コード 3・変更なし（{rc}）")
+
+
+@case
+def journal_valid_row_but_protected_inode(p):
+    # 形式は正しい記録で、ごみ箱の中の名前が現在の ZIP のハードリンクを指す（中身の一覧の記録も一致させる）→ 触れずに止める
+    s = scenario(p)
+    pre_locks(p)
+    t = p.unity + "/.cc-muse-trash"
+    os.makedirs(t, mode=0o700)
+    os.chmod(t, 0o700)
+    name = OP + ".1..sample-house-webgl.zip.tmp"
+    os.link(p.zip, t + "/" + name)
+    st = os.lstat(t + "/" + name)
+    ctx = A.O.make_ctx()
+    mh = A.write_manifest(ctx, name, A.tree_record(st, None))
+    write_journal(p, pair("zip_tmp", p.unity + "/.sample-house-webgl.zip.tmp", t + "/" + name, st.st_dev, st.st_ino)[:1]
+                  + [jrow("trashed", "zip_tmp", p.unity + "/.sample-house-webgl.zip.tmp", t + "/" + name, st.st_dev, st.st_ino, mhash=mh)])
+    # planned の行も同じ SHA256 にする
+    write_journal(p, [jrow("planned", "zip_tmp", p.unity + "/.sample-house-webgl.zip.tmp", t + "/" + name, st.st_dev, st.st_ino, mhash=mh),
+                      jrow("trashed", "zip_tmp", p.unity + "/.sample-house-webgl.zip.tmp", t + "/" + name, st.st_dev, st.st_ino, mhash=mh)])
+    before = tree_state([p.zip, t])
+    links = os.lstat(p.zip).st_nlink
+    rc, out, err = prune("apply")
+    check(rc == 4, f"終了コード 4（{rc}）")
+    check(tree_state([p.zip, t]) == before and os.lstat(p.zip).st_nlink == links, "ZIP とごみ箱の中の名前はどちらも残っている（リンク数も同じ）")
+    check(present(s.log_cand + s.gen_cand), "新しい削除も行わない")
+
+
+# ----------------------------------------------------------------------------
+# MUST 2: 中断後にごみ箱へ追加・変更されたものを削除しない（記録と一致する項目だけを削除）
+# ----------------------------------------------------------------------------
+def trash_entry(p):
+    t = os.path.join(p.log_parent, ".cc-muse-trash")
+    names = sorted(os.listdir(t)) if os.path.isdir(t) else []
+    return os.path.join(t, names[0]) if names else None
+
+
+@case
+def kill_then_add_and_replace(p):
+    s = scenario(p)
+    rc, out = pause_and(p, "remove_child", lambda pid: os.kill(pid, signal.SIGKILL))
+    e = trash_entry(p)
+    check(e is not None and os.path.isdir(e), "削除の途中で停止（ごみ箱に残る）")
+    if not e:
+        return
+    with open(e + "/added.txt", "w") as f:
+        f.write("added\n")
+    os.unlink(e + "/summary.txt")
+    with open(e + "/summary.txt", "w") as f:
+        f.write("replaced\n")
+    rc, out, err = prune("apply")
+    check(rc == 4, f"記録にない・変更された項目 → 残して止める（終了コード 4）（{rc}）")
+    check(os.path.isfile(e + "/added.txt") and open(e + "/summary.txt").read() == "replaced\n", "追加したファイル・置き換えたファイルは削除されない")
+    check(not os.path.lexists(e + "/pipeline.log") and not os.path.lexists(e + "/blender"), "記録と一致する項目だけを削除した")
+    check(any(c[2] == "quarantined" for c in journal(p)), "ジャーナルに quarantined")
+    check(present(s.log_cand[1:] + s.gen_cand + s.zip_cand), "新しい削除は行わない")
+    rc, out, err = prune("apply")
+    check(rc == 4 and os.path.isfile(e + "/added.txt"), "次回も、残したものがある間は止まる")
+
+
+@case
+def live_add_during_delete(p):
+    s = scenario(p)
+
+    def add(_pid):
+        e = trash_entry(p)
+        with open(e + "/late.txt", "w") as f:
+            f.write("late\n")
+    rc, out = pause_and(p, "remove_child", add, {"CC_MUSE_RETENTION_TEST_MAX_COUNT": "50"})
+    e = trash_entry(p)
+    check(rc == 4, f"削除の途中で追加されたファイル → 残して止める（終了コード 4）（{rc}）")
+    check(e is not None and os.path.isfile(e + "/late.txt"), "追加されたファイルは削除されない")
+    check(results(out).get(s.log_cand[0]) == "quarantined", "結果は quarantined")
+
+
+@case
+def manifest_tampered_or_missing(p):
+    for mode in ("tamper", "missing"):
+        F.reset(ROOT)
+        s = scenario(p)
+        rc, out = pause_and(p, "after_trashed", lambda pid: os.kill(pid, signal.SIGKILL))
+        e = trash_entry(p)
+        mdir = os.path.join(p.state, "retention-manifests")
+        m = os.path.join(mdir, os.path.basename(e)) if e else None
+        if not (e and os.path.isfile(m)):
+            ng(f"{mode}: 前提（ごみ箱の項目・中身の一覧の記録）が作れない")
+            continue
+        if mode == "tamper":
+            with open(m, "a") as f:
+                f.write("x\tfile\t1\t1\t1\t0\t0\n")
+        else:
+            os.unlink(m)
+        before = tree_state([e])
+        rc, out, err = prune("apply")
+        check(rc == 4 and tree_state([e]) == before, f"中身の一覧の記録が{'改ざん' if mode == 'tamper' else 'ない'} → 触れずに止める（{rc}）")
+
+
+@case
+def planned_then_changed(p):
+    # ごみ箱へ移した直後（照合の前）に停止 → 中身が追加されていたら元に戻さず・削除もせず残して止める
+    s = scenario(p)
+    rc, out = pause_and(p, "after_rename", lambda pid: os.kill(pid, signal.SIGKILL))
+    e = trash_entry(p)
+    if not e:
+        ng("ごみ箱の項目がない")
+        return
+    with open(e + "/added.txt", "w") as f:
+        f.write("added\n")
+    rc, out, err = prune("apply")
+    check(rc == 4 and os.path.isfile(e + "/added.txt") and os.path.isfile(e + "/pipeline.log"), "中身が記録と異なる → 残して止める（何も削除しない）")
 
 
 def main():

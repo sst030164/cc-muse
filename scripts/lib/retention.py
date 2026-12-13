@@ -914,6 +914,8 @@ def evaluate_fixed():
                 add(p, "復旧の証拠（state-backups。常に保護）", "state_backups")
             elif name == "retention-journal.tsv":
                 add(p, "保持管理（apply）の操作ジャーナル（常に保護）", "journal")
+            elif name == "retention-manifests":
+                add(p, "保持管理（apply）の中身の一覧の記録（常に保護。中断した削除の照合に使う）", "journal")
             elif name == "license-restore":
                 add(p, "ライセンスの復旧の状態（常に保護）", "license_restore")
             else:
