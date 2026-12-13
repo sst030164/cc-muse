@@ -815,7 +815,49 @@ STEP 10-3e-1 より前は固定名の一時 ZIP を次の実行が削除して�
 
 #### 検証
 
-開発コンテナのスタブ（`scripts/tests/test_run_pipeline_zip_persist.sh`）のみ。**Muse 実機では未検証**。
+**開発コンテナ・GitHub Actions**（スタブ。Muse 実機ではない）: `scripts/tests/test_run_pipeline_zip_persist.sh`（28 ケース）で、次を確認した。
+- 初回の公開、バックアップ付きの置き換え
+- 確定前・確定後の各失敗点
+- 一時 ZIP の識別情報が不明・不一致の場合に削除しないこと
+- 外部からの置き換え（競合）で上書き・削除しないこと
+- `RENAME_EXCHANGE` が使えない場合
+- SIGTERM、確定前・確定後の SIGKILL
+
+#### Muse での検証結果（STEP 10-3e-1、PR #21 のコミット `8b73727`）
+
+**正常系は合格**。VM 交換が 2 回あったためライセンスが失効しており、Unity ライセンスを復旧（Unity Personal / Assigned、verified、復旧の終了コード 0）してから、`scripts/run_pipeline.sh --skip-fetch` を既定の設定で 1 回実行した。
+
+| 項目 | 結果 |
+| --- | --- |
+| パイプライン | RUN_ID `20261213_103123_8246`、終了コード 0、全体 317 秒、WebGL ビルド 266 秒 |
+| メモリ（WebGL） | ピーク RSS 1,101 MiB、最小 MemAvailable 415 MiB、最大スワップ 497 MiB、PSI some・full の最大は約 0.08%。メモリ警告なし。`memory-samples.tsv` は 0600 |
+| 実行前の ZIP | 4,011,901 バイト、SHA256 `b2e4aa5294403b75eccfd9c11ccd62e5f183ad167c61e2c19ac0e1fe158622cf` |
+| バックアップ `.sample-house-webgl.zip.previous` | 実行前の ZIP と同じファイル（dev 96・inode 151626）、同じ SHA256。testzip 正常、17 ファイル。**以前の ZIP の実体が保全されていることを確認** |
+| 公開した ZIP | 4,011,908 バイト、dev 96・inode 154117、SHA256 `cfdb2be7b2eb87cf3329a23812682ac07a1f639e68270937f82f1a1923410dce`。testzip 正常、17 ファイル、`index.html` あり |
+| `zip_publish.log` | `published exchange` と SHA256 を記録。この SHA256 は履歴の `zip_sha256` と一致 |
+| `pipeline.log` | `zip: fsync OK`、`ZIP を公開しました（方式: exchange）`、公開後の SHA256、以前の ZIP のバックアップの行を確認 |
+| 一時ファイル | 一時 ZIP・バックアップの一時ファイルの残りなし |
+| 履歴・状態 | 履歴は全 12 行で、今回の `start`・`end` が各 1 件（`success`・0）。`pipeline-current.state` なし |
+| Blender・後片付け | 新しい世代を公開し、過去の世代と legacy を保持。両方のロックを解放、残留プロセスなし、Git はクリーン |
+
+**直接観測したものと推定したものの区別**:
+
+| 処理 | Muse での確認方法 |
+| --- | --- |
+| ZIP の fsync | ログの `zip: fsync OK` で直接確認 |
+| 親ディレクトリの fsync（バックアップの後・公開の後） | 成功を示す専用のログ行はない。失敗すれば 66 で終了するコード経路のため、正常終了（終了コード 0）から成功したと推定できる範囲にとどまる |
+| 公開後の照合 | 公開後の SHA256 の照合は、終了コード 0 と記録された SHA256 から確認 |
+
+**Muse 実機で未確認の項目**（スタブでのみ確認）:
+- 電源断・VM 交換・SIGKILL による中断
+- 確定前・確定後の失敗（バックアップ・永続化・公開・照合の失敗）
+- タイムアウト・SIGTERM
+- 一時 ZIP の識別情報が不明・不一致の場合の扱い
+- 外部からの置き換え（競合）
+- 既存の ZIP がない場合の初回の公開（link）
+- `.previous` が既にある状態での入れ替え（`RENAME_EXCHANGE`）。STEP 10-3e-1 より前の版は `.previous` を作らないため、今回は `.previous` がない状態からの `RENAME_NOREPLACE` の経路を通ったと推定される（ログに経路の記録はない）
+
+いずれも実機では試験していない。
 
 ### メモリの診断（STEP 10-3d）
 
