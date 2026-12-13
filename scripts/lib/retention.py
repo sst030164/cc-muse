@@ -35,6 +35,7 @@ GEN_MIN_AGE_DAYS = 14           # この日数未満は保護
 FUTURE_TOLERANCE_SEC = 300      # 現在時刻よりこれ以上先の日時は「未来日時」として保護
 
 KEEP_MARK = ".cc-muse-keep"
+TRASH_NAME = ".cc-muse-trash"     # apply（retention_apply）のごみ箱。各対象の親ディレクトリの中に作る
 RUN_ID_RE = re.compile(r"^([0-9]{8})_([0-9]{6})_([0-9]+)$")
 GEN_NAME_RE = re.compile(r"^([0-9]{8}_[0-9]{6}_[0-9]+)(\.([2-9]|[1-9][0-9]+))?$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -529,8 +530,8 @@ def evaluate_logs():
     run_dirs = []
     for name in names:
         path = os.path.join(LOG_PARENT, name)
-        if name == ".run_pipeline.lock":
-            continue                      # 常時保護（evaluate_fixed で報告する）
+        if name in (".run_pipeline.lock", TRASH_NAME):
+            continue                      # 常時保護・ごみ箱（evaluate_fixed で報告する）
         it = Item("log", path)
         st = lstat_or_none(path)
         if st is None:
@@ -681,6 +682,8 @@ def evaluate_generations():
 
     valid = []
     for name in names:
+        if name == TRASH_NAME:
+            continue                      # ごみ箱（evaluate_fixed で報告する）
         path = os.path.join(BLENDER_GENS, name)
         st = lstat_or_none(path)
         if st is None:
@@ -909,6 +912,8 @@ def evaluate_fixed():
                 add(p, "確認済みとして退避した状態ファイル（checked。常に保護）", "checked_state")
             elif name == "state-backups":
                 add(p, "復旧の証拠（state-backups。常に保護）", "state_backups")
+            elif name == "retention-journal.tsv":
+                add(p, "保持管理（apply）の操作ジャーナル（常に保護）", "journal")
             elif name == "license-restore":
                 add(p, "ライセンスの復旧の状態（常に保護）", "license_restore")
             else:
@@ -923,6 +928,8 @@ def evaluate_fixed():
     add(f"{UNITY_DIR}/.{ZIP_BASE}.previous", "ZIP のバックアップ（1 世代。常に保護）", "zip_previous")
     add(f"{UNITY_DIR}/.{os.path.basename(WEBGL_OUT)}.staging", "WebGLBuilder の管理下の staging（常に保護）", "webgl_builder")
     add(f"{UNITY_DIR}/.{os.path.basename(WEBGL_OUT)}.previous", "WebGLBuilder の管理下の previous（常に保護）", "webgl_builder")
+    for parent in (LOG_PARENT, BLENDER_GENS, UNITY_DIR):
+        add(f"{parent}/{TRASH_NAME}", "apply のごみ箱（中断した削除は、次回の --apply がジャーナルと照合して片付けます）", "trash")
     return items
 
 
@@ -1023,6 +1030,11 @@ def print_report(items, notes):
                     if code in ("context_error", "parent_invalid", "parent_unreadable", "unknown_result") and reason not in seen:
                         seen.add(reason)
                         w(f"    - {reason}\n")
+        adopt = by.get("adopt_candidate", [])
+        if adopt:
+            w(f"  回収候補（--apply で generations へ移動。削除はしません）: {len(adopt)} 件\n")
+            for it in sorted(adopt, key=lambda x: x.path):
+                w(f"    - {it.path}: {' / '.join(it.reasons)}\n")
         rep = by.get("report_only", [])
         if rep:
             w(f"  報告のみ（自動では回収・削除しません）: {len(rep)} 件\n")
@@ -1034,6 +1046,45 @@ def print_report(items, notes):
             for it in sorted(cand, key=lambda x: x.path):
                 w(f"    - {it.path}（{human(it.size)}、{fmt_time(it.basis_time)}、{it.history}）\n")
     w("\n詳細（1 件ごとの判定と理由）は --dry-run で TSV 形式で表示します。\n")
+
+
+def annotate_with_apply_plans(items, notes):
+    """apply（--apply）の計画を判定に反映する（読み取りのみ）。dry-run・report の candidate は apply が削除し得るものと一致させる。
+    - ログ・Blender の旧世代: apply の追加の確認（fd 基準の再検証、実行中の状態ファイルの有無など）で対象外になるものは protect（apply_check）
+    - 残留一時 ZIP: apply の条件（7 日以上など）を満たすものは candidate
+    - 残留 staging: 公開後に残った旧世代と識別できたものは adopt_candidate（generations への回収候補）"""
+    try:
+        import retention_ops as O
+        mods = []
+        for name in ("retention_logs", "retention_generations", "retention_ziptmp", "retention_staging"):
+            mods.append(__import__(name))
+        ctx = O.make_ctx()
+        planned = {}
+        for m in mods:
+            for a in m.plan(ctx):
+                planned[a.path] = a
+        described = {}
+        st_mod = mods[3]
+        for path, cls, reason in st_mod.describe(ctx):
+            described[path] = (cls, reason)
+    except Exception as e:   # noqa: BLE001  apply の計画を作れない場合は従来の判定のまま（apply も実行しない）
+        notes.append(f"apply の計画を作れません（dry-run・report は従来の判定のまま表示します）: {e!r}")
+        return
+    for it in items:
+        a = planned.get(it.path)
+        if it.category in ("log", "blender_generation") and it.decision == "candidate" and a is None:
+            it.decision = "protect"
+            it.add("apply_check", "apply の追加の確認（fd 基準の再検証・実行中の状態ファイルの有無など）を満たさないため削除しません")
+        elif it.category in ("zip_tmp", "zip_previous_tmp") and it.decision == "report_only" and a is not None:
+            it.decision = "candidate"
+            it.add("expired", "7 日以上経過した残留一時 ZIP です（将来の削除候補。--apply で削除します）")
+        elif it.category == "blender_staging" and it.decision == "report_only":
+            if a is not None and a.op == "adopt":
+                it.decision = "adopt_candidate"
+                it.add("adoptable", f"公開後に残った旧世代と識別しました（--apply で {a.dest_parent}/{a.dest_name} へ回収します）")
+            elif it.path in described:
+                cls, reason = described[it.path]
+                it.add("staging_" + cls, reason)
 
 
 def main(argv):
@@ -1059,6 +1110,7 @@ def main(argv):
         items.extend(i)
         notes.extend(n)
     items.extend(evaluate_fixed())
+    annotate_with_apply_plans(items, notes)
     if mode == "dry-run":
         print_dry_run(items, notes)
     else:
