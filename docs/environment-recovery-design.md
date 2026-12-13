@@ -1560,6 +1560,67 @@ STEP 10-3 の詳細設計の 2 番目の PR。詳細は README「タイムアウ
 - 保持の値は暫定です。Muse の容量の実測（`--report`）の後に確定します
 - 検証: 開発コンテナ・GitHub Actions のテスト（`scripts/tests/test_prune_outputs.sh`）のみ。**Muse 実機では未実行**
 
+### 12.9 ログ・成果物の自動削除と残留ファイルの回収（--apply。STEP 10-3e-3）
+
+詳細（手順・条件・残るリスク）は README「--apply（STEP 10-3e-3）」。
+
+- 開発体制: 共通 API（`scripts/lib/retention_ops.py`）を先に確定し、判定の担当モジュールを 4 つの作業ツリー・ブランチで並列に開発した。
+
+  | 担当 | モジュール | 判定の対象 |
+  | --- | --- | --- |
+  | A | `retention_logs` | ログ |
+  | B | `retention_generations` | Blender の旧世代 |
+  | C | `retention_ziptmp` | 残留一時 ZIP |
+  | D | `retention_staging` | staging の回収 |
+
+  統合（`retention_apply`・`retention.py`・`prune_outputs.sh`）は別に実装した。各担当モジュールは次の 2 つを公開する。
+  - `plan(ctx)`: 読み取りのみで、操作の一覧を返す
+  - `recheck(ctx, action, parent_fd)`: ロックの保持中、操作の直前に判定の全体をやり直す
+
+  変更を伴う操作（rename・削除）は `retention_apply` だけが行う
+- 実行の流れ: 両方のロック → 前提（状態ファイル・ライセンスの復旧・ジャーナル）→ 中断からの復旧（ジャーナルとごみ箱の照合）→ 計画 → 1 件ごとの処理（下記）
+  1. recheck
+  2. 中身の一覧の再取得
+  3. ジャーナル `planned`
+  4. `renameat2(RENAME_NOREPLACE)`（ごみ箱・generations）
+  5. fsync
+  6. 移動後の同一性・中身の照合（不一致は元に戻す）
+  7. ジャーナル `trashed`・`adopted`
+  8. fd 基準の削除
+  9. ジャーナル `deleted`
+- ごみ箱: 対象と同じ親ディレクトリの `.cc-muse-trash/`（0700）。ログの親、generations、ZIP のディレクトリにある。rename が同じファイルシステムの中で完結する。report・dry-run は常時保護として報告し、判定の対象にしない
+- ジャーナル: `state/cc-muse/retention-journal.tsv`（0600、追記のみ、記録ごとに fsync）。列は time・op_id・event・category・source・target・dev・ino・size_bytes・manifest_sha256・detail
+  - 読み込み時に全行を検証する（PR #23 のレビューで追加）。1 行でも不正なら、復旧・削除・回収をすべて行わない（終了コード 3）。検証する内容は次のとおり
+    - source・target が分類ごとの固定の親（ごみ箱は `<親>/.cc-muse-trash/<op_id>.<seq>.<source の名前>`）の直下の、決まった形の名前であること
+    - event・分類の組み合わせ
+    - 同じ target の記録の順序と、分類・source・dev・inode の一致
+    - 形式
+  - 書き込む記録も同じ規則で検証する
+- 中身の一覧の記録: `state/cc-muse/retention-manifests/<op_id>.<seq>.tsv`（0700 の置き場・0600）
+  - 移動の前に書き、SHA256 をジャーナルに記録する
+  - ごみ箱の中の削除（通常の実行・中断からの再開の両方）は、この記録と一致する項目だけを対象にする（`remove_verified`）。照合は種類・dev・inode・所有者で、ファイルはサイズ・mtime・リンク数 1 も比べる
+  - 記録にない・変更された・一覧の取得の後に追加された項目は残し、`quarantined` にして止める。完了したら記録は削除する
+- 中断からの復旧: target ごとの最後の記録で判定する。
+  - `trashed` で同じ dev・inode・所有者、かつ中身の一覧の記録を読める → 記録と一致する項目だけ削除を再開する
+  - `planned` で中身が記録と完全に一致 → 元の場所に戻す（空いていなければ `quarantined`）
+  - `planned` で何もない → `abandoned`
+  - `planned_adopt` → 移動先の dev・inode で、完了か未実施かを判定する
+  - 次の場合は触れずに止める（終了コード 4。新しい操作をしない）
+    - 記録と一致しない、または保護対象と同じ inode
+    - 中身の一覧の記録がない・改ざんされている
+    - 追加・変更がある
+    - ジャーナルにないごみ箱の項目、前回 `quarantined` にしたものが残っている
+- 上限: 削除は 50 件・2 GiB、回収は 10 件。終了コードは 0・3（拒否）・4（中止）・5（中断）
+- dry-run・report への反映: `annotate_with_apply_plans` が同じ `plan` を呼び、`candidate`・`adopt_candidate` を apply の計画と一致させる。apply の追加の確認で外れるものは `protect`（`apply_check`）
+- 残るリスク: いずれも README に記載した
+  - ロックに従わない同時の変更（1 項目ごとの照合と unlink の間の置き換え）
+  - inode の再利用
+  - 電源断の直前の記録の消失、VM 交換の後の dev 番号の変化（どちらも保護側に倒れて止まる）
+  - 実行ユーザーの権限による、整合のとれたジャーナルの書き換え
+  - パス固定の前提、保持の値は暫定
+- `python3 -I` は 3.11 以降、スクリプトのディレクトリを `sys.path` に加えないため、`retention.py`・`retention_apply.py` は自身のディレクトリを明示的に加える（同じディレクトリのモジュールだけを読む）
+- 検証: 開発コンテナ・GitHub Actions のテストのみ。**Muse 実機では未実行**（Muse の既存の成果物を使った削除のテストはしない）
+
 ## 13. 実装・運用上の補足
 
 ### 13.1 ファイル構成案
@@ -1645,6 +1706,7 @@ STEP 10-3 の詳細設計の 2 番目の PR。詳細は README「タイムアウ
 | パイプラインのメモリの診断（12.6） | `scripts/tests/test_run_pipeline_memory.sh`: 擬似の `/proc/meminfo`・`/proc/pressure/memory`・`/proc/vmstat`・`/proc/self/cgroup`・`/sys/fs/cgroup` で、既存の計測の維持、取得元がある場合・ない場合、警告の発生・重複の抑制・再通知の間隔・解消、スワップ・PSI・cgroup の警告、不正な統計値・不正な設定、OOM の疑いの診断（137 と記録の増加・137 で増加なし・137 で記録を読めない・137 以外で増加・増加なしの失敗）、タイムアウト 67・SIGTERM 143 の動作に影響がないこと、MiB の丸め（summary 四捨五入・履歴切り捨て） |
 | ZIP の永続化・バックアップ（12.7） | `scripts/tests/test_run_pipeline_zip_persist.sh`: 一時 ZIP の識別情報が不明・置き換え・所有者の変更で削除しないこと、公開の直前・バックアップの途中・`.previous` の外部での置き換え（上書き・削除しないこと）、公開の直前に出力先が作られた場合、`RENAME_EXCHANGE` が使えない場合、初回の公開・バックアップ付きの置き換え・1 世代、確定前の失敗（作成・fsync・検証・再確認・バックアップの fsync・link・rename・親ディレクトリの fsync・公開）で既存の ZIP が変わらないこと、確定後の失敗（fsync・照合）、シンボリックリンクの出力先・バックアップ先、残った一時ファイルを削除しないこと、公開中の SIGTERM、確定前・確定後の SIGKILL と次回の実行。`test_run_pipeline_timeout.sh` の ZIP のタイムアウト |
 | 保持管理の report・dry-run（12.8） | `scripts/tests/test_prune_outputs.sh`: ログの最新 20 件・30 日・90 日・履歴なし 30 日の境界・24 時間未満・未来日時・最新の success・failure・interrupted・start のみ・状態ファイルの参照・`.cc-muse-keep`・シンボリックリンク・特殊ファイル・所有者不一致・別のファイルシステム（擬似）・想定外の名前と構成、履歴（なし・見出し・レコード・改行・ディレクトリ・シンボリックリンク・所有者）と状態ファイルの不正で判定不能、履歴・状態ファイルの `log_dir` が別の実行・親の外・`..`・末尾の `/`・相対パス・シンボリックリンクの親を経由・記録ごとに異なる場合に判定不能、Blender の 5 世代・14 日・直前 2 世代・legacy・目印と SHA256 の不整合、残留 staging・一時 ZIP の報告、常時保護、出力の安定性・エスケープ・引数（`--apply` の拒否）。各ケースでテスト用のルートの全体が変わらないこと |
+| ログ・成果物の自動削除・回収（12.9） | 単体: `test_retention_logs.py`（20）・`test_retention_generations.py`（51）・`test_retention_ziptmp.py`（32）・`test_retention_staging.py`（111）。統合: `test_prune_apply.py`（33。ジャーナルの改ざん・不正、中断後・削除中のごみ箱への追加・置き換え、中身の一覧の記録の改ざん・削除を含む。正常系・保全・dry-run との一致・冪等性・前提による拒否・ロックの競合・二重実行・差し替え・中身の追加・シンボリックリンク・再判定での除外・削除途中の失敗と復旧・SIGTERM・各時点の SIGKILL と復旧・上限・不明なごみ箱の項目・履歴の不正）。`test_prune_outputs.sh`（31。report・dry-run） |
 
 ### 14.2 Muse での実機テスト
 

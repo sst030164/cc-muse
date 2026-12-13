@@ -811,7 +811,7 @@ WebGL ZIP を、電源断・強制終了（SIGKILL）・VM 交換の後も「以
 
 以前の実行で残った `.sample-house-webgl.zip.tmp`（STEP 10-3e-1 より前の固定名）、`.sample-house-webgl.zip.tmp.<実行 ID>`、
 `.sample-house-webgl.zip.previous.tmp.<実行 ID>` は、**自動では削除しない**（警告してサマリーに記録する）。内容を確認して手動で削除する。
-STEP 10-3e-1 より前は固定名の一時 ZIP を次の実行が削除していたが、同一性を確認できないため削除しないように変更した。残っている一時ファイルは `scripts/prune_outputs.sh --report` で一覧・容量・経過日数を確認できる（報告のみ。「ログ・成果物の保持管理（scripts/prune_outputs.sh）」を参照）。
+STEP 10-3e-1 より前は固定名の一時 ZIP を次の実行が削除していたが、同一性を確認できないため削除しないように変更した。残っている一時ファイルは `scripts/prune_outputs.sh --report` で一覧・容量・経過日数を確認できる。7 日以上経過し、同一性の条件を満たすものは、明示的な `scripts/prune_outputs.sh --apply` で削除できる（「ログ・成果物の保持管理（scripts/prune_outputs.sh）」を参照）。
 
 #### 検証
 
@@ -1541,9 +1541,9 @@ WebGL ビルドでは MemAvailable が 198 MiB まで下がり、スワップも
 
 ## ログ・成果物の保持管理（scripts/prune_outputs.sh）
 
-パイプラインのログ・Blender の旧世代・残った一時ファイルについて、保持すべきものと**将来の削除候補**を判定して表示する（STEP 10-3e-2）。
-**この版は読み取り専用で、ファイル・ディレクトリの削除・移動・回収はできない**（`--apply` はない）。削除の機能は STEP 10-3e-3 で安全性を再設計してから別途判断する。
-この版の「削除候補」は判定の結果の表示だけで、どのコマンドもそれを削除しない。
+パイプラインのログ・Blender の旧世代・残った一時ファイルについて、保持すべきものと削除候補・回収候補を判定して表示し（`--report`・`--dry-run`。STEP 10-3e-2）、
+明示的に `--apply` を指定した場合だけ、削除候補を削除し、回収候補を回収する（STEP 10-3e-3）。
+**`--apply` は自動では実行しない**（`run_pipeline.sh` などからは呼ばない。既定で無効）。`--report`・`--dry-run` は従来どおり読み取り専用。
 
 ### 使い方
 
@@ -1551,18 +1551,22 @@ WebGL ビルドでは MemAvailable が 198 MiB まで下がり、スワップも
 cd /home/hatch/workspace/repositories/cc-muse
 scripts/prune_outputs.sh --report     # 対象ごとの件数・使用容量・保護の理由・将来の削除候補・ディスクの空き容量・判定不能
 scripts/prune_outputs.sh --dry-run    # 1 件ごとの判定（TSV）
-scripts/prune_outputs.sh --dry-run | awk -F'\t' '$10 == "candidate"'   # 将来の削除候補だけ
+scripts/prune_outputs.sh --dry-run | awk -F'\t' '$10 == "candidate" || $10 == "adopt_candidate"'   # --apply の対象だけ
+scripts/prune_outputs.sh --apply      # 削除・回収を実行する（明示した場合だけ。「--apply（STEP 10-3e-3）」を参照）
 ```
 
-- 結果は標準出力にだけ表示する。ログファイル・ジャーナルも作らない（`retention-journal.tsv` は削除の機能の実装まで作らない）
+`--report`・`--dry-run`（読み取り専用）:
+
+- 結果は標準出力にだけ表示する。ログファイル・ジャーナルも作らない
 - ファイル・ディレクトリの作成・書き込み・削除・rename・unlink をしない。`python3 -I -B`（`.pyc` も書かない）で実行し、シンボリックリンクは辿らない
 - **atime（最終アクセス時刻）は更新され得る**: ディレクトリの一覧・ファイルの読み取り（Blender の旧世代の SHA256 の計算を含む）により、マウントの設定（`relatime` など）によっては atime が更新される。
   ファイルの内容・名前・mtime・ctime は変更しないが、「ファイルシステムを一切変更しない」ことは保証しない（`O_NOATIME` は使っていない）
 - ロックは取得しない（実行中のパイプライン・復旧を妨げないため）。そのため、**パイプラインの実行中は、複数のファイル（履歴・状態ファイル・ログディレクトリ）を読む間の一貫性を保証しない**（スナップショットではない）。
   正確な結果が必要な場合は、パイプライン・復旧を実行していないときに使う
 - 対象のディレクトリは `/home/hatch/workspace` の下の固定のパスで、引数・環境変数では指定できない。パイプラインを `LOG_ROOT`・`BLENDER_OUTPUT_DIR`・`ZIP_PATH` などの環境変数で既定以外のパスにして実行した場合、その成果物はこのコマンドの対象外になる
-- 終了コード: 0 = 判定・表示した（判定不能があっても 0）、2 = 引数が不正（`--apply` を含む）、1 = 予期しないエラー（何も変更していない）、141 = 出力先が途中で閉じられた（`head` へのパイプなど）
+- 終了コード: 0 = 判定・表示した（判定不能があっても 0）、2 = 引数が不正、1 = 予期しないエラー（何も変更していない）、141 = 出力先が途中で閉じられた（`head` へのパイプなど）
 - `run_pipeline.sh` からは呼び出さない（単独のコマンド）
+- `decision` の `candidate`・`adopt_candidate` は、`--apply` が削除・回収の計画に含めるものと一致する（`--apply` と同じ判定のモジュールで計算する。`--apply` は実行の直前にもう一度判定する）
 
 ### 対象と保持の条件（暫定値。Muse の容量の実測後に確定する）
 
@@ -1618,9 +1622,29 @@ scripts/prune_outputs.sh --dry-run | awk -F'\t' '$10 == "candidate"'   # 将来�
 | 作成日時が未来 | 保護 |
 | 上記以外（6 世代目以降で、14 日以上経過） | 将来の削除候補 |
 
-**残留一時ファイル**（Blender の staging、一時 ZIP、バックアップ用の一時 ZIP）は**報告のみ**（`report_only`）。一覧・種類・内容・容量・経過日数を表示し、自動の回収や削除候補への昇格はしない。報告する内容は次のとおり。
-- Blender の staging: 目印の run_id と、SHA256 の記録の有無
-- 一時 ZIP: リンク数と、公開中の ZIP と同じファイルかどうか
+**ログ・旧世代の追加の確認**（`--apply` の判定。dry-run にも反映する）: 上の条件で候補になっても、次のどれかに当てはまれば保護する（理由 `apply_check`）。
+- `pipeline-current.state` がある
+- 判定不能のログがある（ログの場合。1 件でもあれば、すべてのログを削除しない）
+- fd 基準の再検証で、種類・所有者・ファイルシステム・中身の構成・目印・SHA256 が一致しない
+- 旧世代の場合: 候補を除くと、有効な管理世代が 5 世代未満になる
+
+**残留一時 ZIP**（`.sample-house-webgl.zip.tmp`、`.sample-house-webgl.zip.tmp.<実行 ID>`、`.sample-house-webgl.zip.previous.tmp.<実行 ID>`）は、次の条件をすべて満たすものだけを削除候補（`candidate`）にし、それ以外は報告のみ（`report_only`）とする。
+- 経過が 7 日以上（`max(mtime, ctime)` から。ctime により、mtime を古く書き換えたものは候補にならない）。未来の日時ではない
+- 通常のファイルで、所有者が実行ユーザー、ZIP のディレクトリと同じファイルシステム、リンク数が 1
+- 現在の ZIP・`.sample-house-webgl.zip.previous` と同じファイル（dev・inode）ではない
+- `pipeline-current.state` がない
+
+**残留 staging（Blender）**: 公開後に残った旧世代（`renameat2(RENAME_EXCHANGE)` の後、generations への移動の前に止まったもの）と識別できたものだけを回収候補（`adopt_candidate`）にし、`--apply` で `.sample-house.generations/<目印の run_id>` へ移動する（削除はしない）。識別の条件はすべて満たす必要がある。
+- `pipeline-current.state` がない
+- 通常のディレクトリで、所有者が実行ユーザー、同じファイルシステム、`.cc-muse-keep` がない
+- 中身がちょうど 3 ファイルと目印で、すべて通常のファイル、リンク数 1
+- 目印が完全（format_version 1・run_id・created_at・3 ファイルの SHA256）で、SHA256 が一致する
+- 目印の run_id が staging の名前の実行 ID と**異なる**（同じなら、公開前に止まった未公開の成果物として触れない）
+- 公開中の `sample-house` の目印の run_id が staging の名前の実行 ID と**同じ**（その実行が入れ替えを完了したことを示す）で、staging の created_at が公開中のものより古い
+- 移動先（`.sample-house.generations/<目印の run_id>`）に何もない（上書き・別名への変更はしない）。generations が通常のディレクトリとして存在する
+- 作成・更新から 1 時間以上
+
+未公開・不完全・識別できない staging は、移動も削除もしない（報告のみ。理由のコード `staging_unpublished`・`staging_incomplete`・`staging_unidentified`）。
 
 **常時保護**（判定の対象にせず、存在すれば報告だけする）:
 - 状態ディレクトリの全体: `pipeline-history.tsv`、`pipeline-current.state`、`pipeline-current.state.checked-*`、`state-backups`、`license-restore`、そのほかの復旧の状態
@@ -1679,24 +1703,112 @@ touch /home/hatch/workspace/logs/cc-muse/pipeline/<実行 ID>/.cc-muse-keep
 | `basis_time`・`basis_source` | 判定に使った日時（ISO 8601）と、その出どころ（`run_id`・`marker.created_at`・`mtime`） |
 | `age_days` | 基準時刻からの経過日数（小数 2 桁。未来は負） |
 | `history_result` | 履歴上の結果（`success`・`failure`・`interrupted`・`start_only`・`unrecorded`・`unknown`。ログ以外は `-`） |
-| `decision` | `protect`（保護）・`candidate`（将来の削除候補）・`undetermined`（判定不能。保護側）・`report_only`（報告のみ） |
+| `decision` | `protect`（保護）・`candidate`（削除候補。`--apply` で削除）・`adopt_candidate`（回収候補。`--apply` で generations へ移動）・`undetermined`（判定不能。保護側）・`report_only`（報告のみ） |
 | `reason_codes` | 理由のコード（カンマ区切り。例: `newest`・`recent`・`future`・`latest_result`・`start_only`・`current_state`・`keep_mark`・`symlink`・`owner`・`legacy`・`sha256_mismatch`・`expired`・`retention`・`context_error`） |
 | `reason` | 理由の説明（日本語。` / ` 区切り） |
 
 値の中のバックスラッシュ・タブ・改行・制御文字は、`\\`・`\t`・`\n`・`\xNN` にエスケープする。
 行の順序は、分類・パスの順で一定。同じ入力・同じ基準時刻なら同じ結果になる（パイプラインの実行中など、入力が読み取りの途中で変わる場合を除く）。
 
-### 将来の apply（削除の機能）との違い
+### --apply（STEP 10-3e-3）
 
-この版の `candidate` は「条件の上では将来削除してよい候補」を示すだけで、削除はしない。削除の機能（STEP 10-3e-3）は、次の点を含めて安全性を再設計してから、実装するかを別途判断する。
-- 確認と rename の競合の対策
-- ロックとの整合
-- 中断からの復旧
-- ジャーナル
+明示的に実行した場合だけ、削除候補を削除し、回収候補を回収する。**自動では実行しない**。実行の前に `--dry-run` で対象を確認すること。
+
+1. **ロック**: 復旧のロック（`state/cc-muse/.restore.lock`）→ パイプラインのロック（`logs/cc-muse/pipeline/.run_pipeline.lock`）の順に、待たずに取得する（`run_pipeline.sh` と同じ）。取れなければ何もしない（終了コード 3）。ログの親がない場合も何もしない
+2. **前提（フェイルセーフ）**: 次の場合は何もしない（終了コード 3）
+   - `pipeline-current.state` がある
+   - ライセンスの復旧が進行中・状態ファイルが不正（`run_pipeline.sh` と同じ考え方で、verified・aborted・同じ boot_id でないセッションは通す）
+   - ジャーナルが不正
+   - 判定のモジュールを読み込めない
+3. **中断からの復旧**: ジャーナル（`state/cc-muse/retention-journal.tsv`）と各ごみ箱を照合して、前回の途中の操作を片付ける。
+   **ジャーナルの文字列は削除の権限として信用しない**。読み込み時に全行を検証し、1 行でも不正なら復旧・削除・回収をすべて行わない（終了コード 3）。検証する内容:
+   - event・分類・op_id・時刻・dev・inode・中身の一覧の SHA256 の形式
+   - source が分類の固定の親の直下の、決まった形の名前であること（ログは実行 ID、旧世代は実行 ID・`.N`（legacy は不可）、一時 ZIP は 3 つの形、staging は `.sample-house.staging.<実行 ID>`）
+   - target が、削除ならその分類の固定の親の `.cc-muse-trash/` の直下の `<op_id>.<seq>.<source の名前>`、回収なら generations の直下の実行 ID であること。`..`・空の要素・末尾の `/` は不可
+   - 同じ target の記録の順序（planned → trashed → deleted など）と、分類・source・dev・inode が一致すること
+
+   | 前回の状態 | 片付け方 |
+   | --- | --- |
+   | `trashed` で、ごみ箱に同じ dev・inode・所有者のものがあり、中身の一覧の記録を読める（SHA256 がジャーナルと一致） | **記録と一致する項目だけ**削除を再開する。記録にない・変更された項目があれば、それを残して止める（`quarantined`） |
+   | `planned` だけで、移動後の照合の前に止まった | 中身が記録と完全に一致し、元の場所が空いていれば元に戻す。それ以外はごみ箱に残して止める |
+   | 記録と一致しない（dev・inode・所有者）、保護対象と同じ inode、中身の一覧の記録がない・改ざんされている、ジャーナルにないごみ箱の項目、前回 `quarantined` にしたものが残っている | 触れずに止める（新しい削除・回収をしない。終了コード 4。手動で確認する） |
+
+4. **計画**: 各分類の判定（`--dry-run` と同じ）。削除を先に、回収を最後に行う（回収した世代は、同じ実行の削除の計画に含まれない）
+5. **1 件ごとの実行**:
+   1. 直前の再判定: 担当モジュールが、判定の全体（履歴・状態ファイル・目印・SHA256・中身の構成・経過日数・保護の条件）をやり直す
+   2. 中身の一覧（dev・inode・種類・サイズ・所有者・mtime）を取り直して、計画の時点と比べる
+   3. 中身の一覧（最上位と、ディレクトリなら全項目の種類・サイズ・dev・inode・所有者・mtime）を `state/cc-muse/retention-manifests/<op_id>.<seq>.tsv` に書き（fsync）、その SHA256 とともにジャーナルに `planned` を記録する（fsync）
+   4. `renameat2(RENAME_NOREPLACE)` で移動する。削除の場合は同じ親の `.cc-muse-trash/`（0700）へ、回収の場合は generations へ
+   5. ディレクトリを fsync する
+   6. 移動後に同一性（dev・inode・所有者・種類）と中身の一覧を照合する。一致しなければ元の場所に戻し（`restored`）、戻せなければ移動先に残す（`quarantined`。以降を中止）
+   7. ジャーナルに記録する（`trashed`・`adopted`）
+   8. （削除の場合）ごみ箱の中を fd 基準で、**中身の一覧の記録と一致する項目だけ**削除する。照合は種類・dev・inode・所有者で、ファイルはサイズ・mtime・リンク数 1 も比べる。
+      シンボリックリンクは辿らずにリンク自体を削除する。記録にない項目、変更された項目、一覧の取得の後に追加された項目は削除せず、それを含むディレクトリも残して止める（`quarantined`。終了コード 4）。完了したら `deleted` を記録する
+6. **上限**: 1 回の削除は 50 件・2 GiB、回収は 10 件まで。超える分は実行しない（次回に再判定）
+7. **中断**: SIGINT・SIGTERM は、実行中の 1 件の移動・記録を終えてから止まる（終了コード 5）。ごみ箱の中の削除の途中なら、次回に再開する。SIGKILL・VM 交換は 3 の手順で片付ける
+8. **予期しないエラー**: その時点で以降の操作をすべてやめる（終了コード 4）
+
+出力は TSV。列は `event`・`category`・`path`・`target`・`size_bytes`・`result`・`detail`。`result` は次のどれかで、最後に `# summary` を出す。
+- `deleted`、`adopted`
+- `skipped`（直前の再判定で対象外、上限、中断）
+- `restored`、`quarantined`、`error`、`interrupted`
+- 中断からの復旧の行（`event` が `recovered`）
+
+**絶対に削除・移動しないもの**:
+- 状態ディレクトリの全体（`pipeline-history.tsv`・`pipeline-current.state`・`checked`・`state-backups`・`license-restore`・ジャーナル）と、復旧のログ
+- 公開中の Blender・WebGL の成果物、現在の ZIP、`.sample-house-webgl.zip.previous`、WebGLBuilder の `staging`・`previous`
+- legacy 世代、`.cc-muse-keep` のあるもの、未公開・識別できない staging
+
+これらは判定の対象の名前・場所に含まれない、または判定で必ず除外される。
+
+#### 安全性を保証できる範囲と残るリスク
+
+保証できる範囲:
+- ロックに従うプロセス（パイプライン・環境復旧・別の保持管理）とは同時に動かない
+- 削除・回収の対象は、操作の直前に判定をやり直して条件を満たしたものだけ
+- 移動したものが再判定したもの（dev・inode・所有者・種類・中身の一覧）と一致しない場合は、削除せずに元に戻す。差し替え・シンボリックリンク・中身の追加は統合テストで確認している
+- 移動は `RENAME_NOREPLACE` のため、既存のものを上書きしない。シンボリックリンクは辿らない
+- 途中で止まっても、ジャーナルとごみ箱の照合により、片付けるか元に戻す。一致しないものには触れない
+
+**残るリスク**（ロックや inode の確認だけで競合を完全には防げない）:
+- **ロックに従わない操作**: 手動の操作など、ロックに従わないプロセスが同時に変更すると、直前の再判定から移動までのごく短い間に中身を変えられる可能性がある。
+  移動後の照合で検出して元に戻す。ごみ箱の中の削除は記録と一致する項目だけを対象にするため、追加・置き換えられた項目は削除しない。
+  ただし、照合から unlink までの間（1 項目ごとのごく短い間）に同じ名前で置き換えられた場合は区別できない（Linux に「inode が一致する場合だけ削除する」操作はない）
+- **inode の再利用**: 削除されたファイルの inode 番号が別のファイルで再利用されると、ジャーナルの照合は区別できない（再利用されたものが同じ名前でごみ箱にある場合に限る）
+- **ディスクへの反映**: 電源断の直前のジャーナル・ディレクトリの記録は、fsync の後でもストレージの仕組みによっては失われ得る。その場合、次回の照合で「記録と一致しない」として触れずに残す（保護側）
+- **VM 交換**: VM 交換・再起動の後は、ファイルシステムの dev 番号が変わり得る。その場合、中断したごみ箱の項目は記録と一致しないため触れずに止まり、手動で確認する必要がある（保護側）
+- **ジャーナル自体の改ざん**: ジャーナルと中身の一覧の記録は状態ディレクトリ（0700・root）にあり、形式・パス・順序を検証する。ただし、実行ユーザーの権限で整合のとれた記録を書き換えることは防げない。その場合でも、削除できるのは固定の親のごみ箱の直下の項目だけで、保護対象と同じ inode のものは削除しない
+- **パス固定の前提**: `run_pipeline.sh` を環境変数で既定以外のパスにして実行した成果物は対象外。そのような履歴がある場合、ログは判定不能となり削除しない
+- **保持の値は暫定**: 保持の値（20 件・30 日・90 日・5 世代・14 日・7 日）は暫定値。Muse の容量の実測後に確定する
 
 ### 検証
 
-開発コンテナ・GitHub Actions のスタブ（`scripts/tests/test_prune_outputs.sh`、31 ケース）のみ。各ケースで、実行の前後にテスト用のルートの全体が変わらないことを確認している（種類・サイズ・権限・所有者・mtime・ctime・inode・リンク数・内容の SHA256。atime は比較していない）。**Muse 実機では未実行**のため、保持の条件の値は Muse の容量の実測後に確定する。
+開発コンテナ・GitHub Actions のスタブのみ（**Muse 実機では未実行**。Muse の既存の成果物を使った削除のテストはしない）。
+
+| テスト | 件数 | 内容 |
+| --- | --- | --- |
+| `scripts/tests/test_prune_outputs.sh` | 31 | report・dry-run の判定と読み取り専用であること |
+| `scripts/tests/test_retention_logs.py` | 20 | ログの削除の判定（担当 A） |
+| `scripts/tests/test_retention_generations.py` | 51 | Blender の旧世代の削除の判定（担当 B） |
+| `scripts/tests/test_retention_ziptmp.py` | 32 | 残留一時 ZIP の削除の判定（担当 C） |
+| `scripts/tests/test_retention_staging.py` | 111 | staging の回収の判定（担当 D） |
+| `scripts/tests/test_prune_apply.py` | 33 | `--apply` の統合テスト（下記） |
+
+`test_prune_apply.py` で確認している内容:
+- 正常系と保護対象の保全、dry-run との一致、冪等性
+- 前提による拒否、ロックの競合、二重実行
+- 移動の直前の差し替え・中身の追加・シンボリックリンク、直前の再判定での除外
+- 削除途中の失敗と復旧、SIGTERM、移動の前後・記録の後・回収の後の SIGKILL と復旧
+- 上限、ジャーナルにないごみ箱の項目、履歴が不正な場合
+- ジャーナルの改ざん・不正（PR #23 のレビューで追加）で、何も削除・移動・変更しないこと。対象にした記録は次のとおり
+  - target が現在の ZIP・実行履歴・legacy 世代・親の外・`..` を指す
+  - 分類と source が一致しない、想定外の event、planned のない trashed、数値でない inode、op_id の不一致、中身の一覧の SHA256 がない
+  - 形式は正しいが、ごみ箱の中の名前が現在の ZIP のハードリンクを指す
+- 中断後・削除中にごみ箱へ追加・置き換えられたファイルを削除しないこと（PR #23 のレビューで追加）
+  - SIGKILL の後の追加・置き換え、削除の途中の追加、移動の直後の追加
+  - 中身の一覧の記録が改ざん・削除された場合に触れずに止まること
+
+判定・テストの各モジュールは、4 つの担当（ログ・旧世代・一時 ZIP・staging）が別々の作業ツリーで並列に開発し、統合した。
 
 ## 環境確認・ライセンス判定（scripts/restore_environment.sh）
 
