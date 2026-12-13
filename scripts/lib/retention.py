@@ -5,6 +5,8 @@
 #   python3 retention.py --mode report|dry-run
 #
 #   このプログラムは、ファイル・ディレクトリを作成・変更・削除・移動しない（unlink・rename・rmtree・mkdir・open の書き込みを使わない）。
+#   ただし、読み取り（scandir・read・SHA256 の計算）により、マウントの設定（relatime など）によっては atime（最終アクセス時刻）が更新され得る。
+#   ロックを取得しないため、パイプラインの実行中は、複数のファイルを読む間の一貫性（スナップショットとしての一貫性）を保証しない。
 #   シンボリックリンクは辿らない（lstat・scandir(follow_symlinks=False)・O_NOFOLLOW）。ロックも取得しない（パイプラインの実行を妨げないため）。
 #   対象のディレクトリは /home/hatch の下の固定のパスで、外部から指定できない（テスト用のルートの指定時だけ、その下に置き換える）。
 #   判定できない場合は保護側に倒す（削除の候補にしない）。削除の機能（apply）はない。
@@ -358,6 +360,11 @@ def load_history():
                 bad("zip_sha256 の形式が不正です")
             if c[14] == "-":
                 bad("log_dir がありません")
+            why = log_ref_error(c[14], rid)
+            if why:
+                raise HistoryError(f"行 {n}: log_dir の参照先が run_id と対応しません（{why}）: {c[14]}")
+            if rid in runs and runs[rid]["log_dir"] != c[14]:
+                raise HistoryError(f"行 {n}: 同じ run_id の log_dir が記録ごとに異なります: {c[14]}")
             r = runs.get(rid)
             if ev == "start":
                 if c[6] != "-" or c[7] != "-":
@@ -412,8 +419,24 @@ def load_history():
                     bad("interrupted の boot_id が start と異なります")
                 r["interrupted"] = c[6]
     except HistoryError as e:
-        return None, None, f"実行履歴の内容が不正です（{e}）: {HISTORY_FILE}"
+        return None, None, f"実行履歴の内容が不正、または log_dir の参照が矛盾しています（{e}）: {HISTORY_FILE}"
     return runs, order, ""
+
+
+def log_ref_error(path, rid):
+    """履歴・状態ファイルの log_dir が、固定のログの親の直接の子で、名前が run_id と一致するか（文字列で検証する。辿らない）。
+    一致すれば ""、矛盾・不正なら理由を返す"""
+    if not path.startswith("/"):
+        return "絶対パスではありません"
+    parts = path.split("/")[1:]
+    if path.endswith("/") or any(c in ("", ".", "..") for c in parts):
+        return "空の要素・.・.. を含むか、/ で終わります"
+    parent, name = os.path.dirname(path), os.path.basename(path)
+    if parent != LOG_PARENT:
+        return f"固定のログの親（{LOG_PARENT}）の直接の子ではありません"
+    if name != rid:
+        return f"ログディレクトリの名前（{name}）が run_id（{rid}）と一致しません（別の実行のログを指しています）"
+    return ""
 
 
 def run_result(r):
@@ -456,8 +479,9 @@ def load_run_state():
     if not RUN_ID_RE.match(rid):
         return None, f"実行中の状態ファイルの run_id が不正です: {RUN_STATE_FILE}"
     ld = kv.get("log_dir", "")
-    if not ld.startswith("/"):
-        return None, f"実行中の状態ファイルの log_dir が不正です: {RUN_STATE_FILE}"
+    why = log_ref_error(ld, rid)
+    if why:
+        return None, f"実行中の状態ファイルの log_dir の参照先が run_id と対応しません（{why}）: {RUN_STATE_FILE}"
     return {"run_id": rid, "log_dir": ld}, ""
 
 
@@ -566,7 +590,7 @@ def evaluate_logs():
             it.add("latest_result", protected_latest[name] + "です")
         if it.history == "start_only":
             it.add("start_only", "履歴に start だけがあります（実行中、または未完了の可能性）")
-        if state is not None and (name == state["run_id"] or it.path == state["log_dir"]):
+        if state is not None and name == state["run_id"] and it.path == state["log_dir"]:
             it.add("current_state", "実行中の状態ファイル（pipeline-current.state）から参照されています")
         if context_errors:
             it.decision = "undetermined"
@@ -948,7 +972,7 @@ def sort_items(items):
 
 def print_dry_run(items, notes):
     w = sys.stdout.write
-    w("# cc-muse retention dry-run v1（読み取り専用。ファイルは変更していません。decision の candidate は将来の削除候補で、削除はしません）\n")
+    w("# cc-muse retention dry-run v1（読み取り専用。ファイル・ディレクトリの作成・変更・削除はしていません（読み取りによる atime の更新を除く）。decision の candidate は将来の削除候補で、削除はしません）\n")
     w(f"# now\t{fmt_time(NOW)}\n")
     for n in notes:
         w(f"# note\t{esc(n)}\n")
@@ -959,7 +983,7 @@ def print_dry_run(items, notes):
 
 def print_report(items, notes):
     w = sys.stdout.write
-    w("cc-muse 保持管理の報告（report。読み取り専用。ファイルは変更していません。削除・移動の機能はありません）\n")
+    w("cc-muse 保持管理の報告（report。読み取り専用。ファイル・ディレクトリの作成・変更・削除はしていません（読み取りによる atime の更新を除く）。削除・移動の機能はありません）\n")
     w(f"判定の基準時刻: {fmt_time(NOW)}\n")
     root, free, total = disk_free(HATCH)
     w(f"ディスクの空き容量: {human(free)}（全体 {human(total)}、{root}）\n")

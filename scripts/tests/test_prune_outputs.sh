@@ -84,6 +84,13 @@ hist_end() {
     case "$2" in failure) code=63 ;; interrupted) code=143; detail=SIGTERM ;; esac
     printf '1\tend\t%s\t%s\t%s\t-\t%s\t%s\t7. ZIP 作成\t10\t-\t-\t-\t-\t%s\t%s\n' "$1" "$(iso_at "${NOW}")" "${BOOT}" "$2" "${code}" "$(LP)/$1" "${detail}" >>"$(HIST)"
 }
+# log_dir を指定して start を記録する（参照先の矛盾・不正の確認用）: hist_start_ld <rid> <log_dir>
+hist_start_ld() { printf '1\tstart\t%s\t%s\t%s\t-\t-\t-\t1. 事前確認\t0\t-\t-\t-\t-\t%s\t-\n' "$1" "$(iso_at "${NOW}")" "${BOOT}" "$2" >>"$(HIST)"; }
+state_ld() {   # 実行中の状態ファイル: state_ld <rid> <log_dir>
+    printf 'format_version\t1\nrun_id\t%s\nboot_id\t%s\ngit_sha\t-\npid\t1\npid_starttime\t1\nstarted_at\t-\nstarted_epoch\t1\nstep\t3. Blender\nupdated_at\t-\nlog_dir\t%s\nphase\trunning\nexit_code\t-\n' \
+        "$1" "${BOOT}" "$2" >"$(SD)/pipeline-current.state"
+    chmod 600 "$(SD)/pipeline-current.state"
+}
 hist_vmswap() { printf '1\tinterrupted\t%s\t%s\t%s\t-\tvm_swap_or_reboot\t-\t-\t-\t-\t-\t-\t-\t%s\tdetected_by=20990101_000000_1\n' "$1" "$(iso_at "${NOW}")" "${BOOT}" "$(LP)/$1" >>"$(HIST)"; }
 # ログと履歴をまとめて作る: run <age> <success|failure|interrupted|vmswap|start_only|unrecorded> [pid]
 run() {
@@ -320,11 +327,12 @@ hist_case() {
     for i in $(seq 1 25); do run $(( (100 + i) * DAY )) success $(( 100 + i )); done
     eval "${action}"
     dry
-    [[ "$(count_decision log candidate)" == 0 && "$(count_decision log undetermined)" == 25 ]] && ok "すべてのログが判定不能（候補 0 件）" \
+    [[ "$(count_decision log candidate)" == 0 && "$(count_decision log undetermined)" -ge 25 ]] && ok "すべてのログが判定不能（候補 0 件）" \
         || ng "候補 $(count_decision log candidate)・判定不能 $(count_decision log undetermined)"
+    decision_is "$(LP)/$(rid_at $(( 101 * DAY )) 101)" undetermined context_error "参照され得る古いログ（R1）"
     out_has $'# note\t'"${note}"
     run_prune --report
-    out_has "判定不能（保護側として扱う）: 25 件"
+    grep -qE '^  判定不能（保護側として扱う）: 2[56] 件$' <<<"${OUT}" && ok "report: すべてのログが判定不能" || ng "report の判定不能の件数"
     out_has "将来の削除候補: 0 件"
     case_end
 }
@@ -337,6 +345,20 @@ hist_case history_symlink 'mv "$(HIST)" "${R}/h.tsv"; ln -s "${R}/h.tsv" "$(HIST
 if (( EUID == 0 )); then hist_case history_owner 'chown 12345 "$(HIST)"'; fi
 # 不正な状態ファイル → すべてのログを判定不能
 hist_case state_invalid 'printf "garbage\n" >"$(SD)/pipeline-current.state"; chmod 600 "$(SD)/pipeline-current.state"' 実行中の状態ファイル
+# 履歴の log_dir の参照先が run_id と対応しない・不正 → すべてのログを判定不能（別の実行のログを誤って候補にしない）
+#   既存の 25 件のうち最も古いログ（R1）を、新しい実行の記録が参照する
+R1='$(LP)/$(rid_at $(( 101 * DAY )) 101)'
+hist_case history_logdir_other_run "mk_log \$(( 2 * DAY )) 900; hist_start_ld \"\${LAST_RID}\" \"${R1}\"; hist_end \"\${LAST_RID}\" success"
+hist_case history_logdir_outside 'mk_log $(( 2 * DAY )) 900; hist_start_ld "${LAST_RID}" "${R}/elsewhere/${LAST_RID}"'
+hist_case history_logdir_dotdot 'mk_log $(( 2 * DAY )) 900; hist_start_ld "${LAST_RID}" "$(LP)/../pipeline/${LAST_RID}"'
+hist_case history_logdir_trailing_slash 'mk_log $(( 2 * DAY )) 900; hist_start_ld "${LAST_RID}" "$(LP)/${LAST_RID}/"'
+hist_case history_logdir_relative 'mk_log $(( 2 * DAY )) 900; hist_start_ld "${LAST_RID}" "pipeline/${LAST_RID}"'
+hist_case history_logdir_symlink_parent 'ln -s "$(LP)" "${R}/plink"; mk_log $(( 2 * DAY )) 900; hist_start_ld "${LAST_RID}" "${R}/plink/${LAST_RID}"'
+hist_case history_logdir_inconsistent 'mk_log $(( 2 * DAY )) 900; hist_start "${LAST_RID}"; printf "1\tend\t%s\t%s\t%s\t-\tsuccess\t0\t7. ZIP 作成\t10\t-\t-\t-\t-\t%s\t-\n" "${LAST_RID}" "$(iso_at "${NOW}")" "${BOOT}" "'"${R1}"'" >>"$(HIST)"'
+# 状態ファイルの log_dir の参照先が run_id と対応しない・不正 → すべてのログを判定不能
+hist_case state_logdir_other_run "state_ld 20990101_000000_1 \"${R1}\"" 実行中の状態ファイル
+hist_case state_logdir_dotdot 'state_ld 20990101_000000_1 "$(LP)/../pipeline/20990101_000000_1"' 実行中の状態ファイル
+hist_case state_logdir_symlink_parent 'ln -s "$(LP)" "${R}/plink"; state_ld 20990101_000000_1 "${R}/plink/20990101_000000_1"' 実行中の状態ファイル
 hist_case state_bad_version 'printf "format_version\t9\nrun_id\t20260101_000000_1\nlog_dir\t/x\n" >"$(SD)/pipeline-current.state"; chmod 600 "$(SD)/pipeline-current.state"' 実行中の状態ファイル
 
 # ----------------------------------------------------------------------------
