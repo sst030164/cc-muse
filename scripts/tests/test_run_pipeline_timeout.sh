@@ -321,7 +321,7 @@ prepare_artifacts() {
 artifacts_unchanged() {
     [[ "$(sha256sum <"${H}/workspace/output/cc-muse/unity/sample-house-webgl.zip")" == "${OLD_ZIP_SHA}" ]] && ok "既存の ZIP は変更されていない" || ng "既存の ZIP が変更された"
     [[ "$(cd "${H}/workspace/output/cc-muse/unity/sample-house-webgl" && find . -type f -exec sha256sum {} + | sort)" == "${OLD_WEBGL}" ]] && ok "既存の WebGL 成果物は変更されていない" || ng "既存の WebGL 成果物が変更された"
-    [[ ! -e "${H}/workspace/output/cc-muse/unity/.sample-house-webgl.zip.tmp" ]] && ok "一時 ZIP は残っていない" || ng "一時 ZIP が残っている"
+    ! compgen -G "${H}/workspace/output/cc-muse/unity/.sample-house-webgl.zip.tmp*" >/dev/null && ok "一時 ZIP は残っていない" || ng "一時 ZIP が残っている"
 }
 # タイムアウトの共通確認
 #   expect_timeout <ステップ> <上限秒> <停止の結果の文言>
@@ -680,7 +680,8 @@ if selected zip_sigkill; then
     expect_timeout "7. ZIP 作成" 2 "SIGTERM から 15 秒以内に停止しなかったため SIGKILL で停止した"
     out_has "停止処理の結果: STOP_RESULT=kill、STOP_REMAINING=なし"
     pid_gone "${R}/pid-zip" "SIGTERM を無視した ZIP 作成"
-    [[ ! -e "${H}/workspace/output/cc-muse/unity/.sample-house-webgl.zip.tmp" ]] && ok "一時 ZIP は残っていない" || ng "一時 ZIP が残っている"
+    summary_has "ZIP: タイムアウトは公開の確定前です（既存の ZIP・バックアップは変更していません）"
+    ! compgen -G "${H}/workspace/output/cc-muse/unity/.sample-house-webgl.zip.tmp*" >/dev/null && ok "一時 ZIP は残っていない" || ng "一時 ZIP が残っている"
     case_end
 fi
 
