@@ -1,10 +1,11 @@
 # 開発コンテナ用テスト（Muse では実行しない）の一部を GitHub Actions の使い捨て Ubuntu runner で実行する。
 #
-# 対象: gnome-keyring-daemon が必要な 3 スイートと ShellCheck。
+# 対象: gnome-keyring-daemon が必要な 3 スイート、保持管理のテスト、ShellCheck。
 #   - test_restore_unity_license.sh（期待 108 件成功）
 #   - test_restore_integration.sh（期待 23 件成功）
 #   - test_m0_isolation_check.sh（期待 26 件成功）
-#   - shellcheck scripts/run_pipeline.sh scripts/tests/test_run_pipeline_timeout.sh scripts/tests/test_run_pipeline_restore_lock.sh scripts/tests/test_run_pipeline_history.sh scripts/tests/test_run_pipeline_blender_publish.sh scripts/tests/test_run_pipeline_memory.sh scripts/tests/test_run_pipeline_zip_persist.sh
+#   - test_prune_outputs.sh（期待 31 件成功。保持管理の report・dry-run。runner の Python 3.12 での動作の確認を兼ねる）
+#   - shellcheck scripts/run_pipeline.sh scripts/tests/test_run_pipeline_timeout.sh scripts/tests/test_run_pipeline_restore_lock.sh scripts/tests/test_run_pipeline_history.sh scripts/tests/test_run_pipeline_blender_publish.sh scripts/tests/test_run_pipeline_memory.sh scripts/tests/test_run_pipeline_zip_persist.sh scripts/prune_outputs.sh scripts/tests/test_prune_outputs.sh
 #
 # 安全上の前提:
 #   - シークレットは使わない（permissions は contents: read のみ。checkout は認証情報を残さない）
@@ -51,7 +52,7 @@ jobs:
         if: always()
         run: |
           set +e
-          shellcheck scripts/run_pipeline.sh scripts/tests/test_run_pipeline_timeout.sh scripts/tests/test_run_pipeline_restore_lock.sh scripts/tests/test_run_pipeline_history.sh scripts/tests/test_run_pipeline_blender_publish.sh scripts/tests/test_run_pipeline_memory.sh scripts/tests/test_run_pipeline_zip_persist.sh
+          shellcheck scripts/run_pipeline.sh scripts/tests/test_run_pipeline_timeout.sh scripts/tests/test_run_pipeline_restore_lock.sh scripts/tests/test_run_pipeline_history.sh scripts/tests/test_run_pipeline_blender_publish.sh scripts/tests/test_run_pipeline_memory.sh scripts/tests/test_run_pipeline_zip_persist.sh scripts/prune_outputs.sh scripts/tests/test_prune_outputs.sh
           rc=$?
           if (( rc == 0 )); then echo "::notice title=shellcheck::PASS（指摘なし）"; else echo "::error title=shellcheck::FAIL（終了コード ${rc}）"; fi
           exit "${rc}"
@@ -102,6 +103,23 @@ jobs:
           else
             echo "::error title=test_m0_isolation_check::FAIL（終了コード ${rc}、結果: ${line:-結果行なし}）"
             grep -E '^\s*NG:' "${RUNNER_TEMP}/m0.out" | head -n 40
+            exit 1
+          fi
+
+      - name: test_prune_outputs.sh (expect 31 passed)
+        if: always()
+        timeout-minutes: 15
+        run: |
+          set +e
+          python3 --version
+          sudo bash scripts/tests/test_prune_outputs.sh 2>&1 | tee "${RUNNER_TEMP}/prune.out"
+          rc=${PIPESTATUS[0]}
+          line="$(grep -E '^結果: [0-9]+ 件成功、[0-9]+ 件失敗$' "${RUNNER_TEMP}/prune.out" | tail -n 1)"
+          if (( rc == 0 )) && [[ "${line}" == "結果: 31 件成功、0 件失敗" ]]; then
+            echo "::notice title=test_prune_outputs::PASS（${line}）"
+          else
+            echo "::error title=test_prune_outputs::FAIL（終了コード ${rc}、結果: ${line:-結果行なし}）"
+            grep -E '^\s*NG:' "${RUNNER_TEMP}/prune.out" | head -n 40
             exit 1
           fi
 

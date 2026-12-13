@@ -811,7 +811,7 @@ WebGL ZIP を、電源断・強制終了（SIGKILL）・VM 交換の後も「以
 
 以前の実行で残った `.sample-house-webgl.zip.tmp`（STEP 10-3e-1 より前の固定名）、`.sample-house-webgl.zip.tmp.<実行 ID>`、
 `.sample-house-webgl.zip.previous.tmp.<実行 ID>` は、**自動では削除しない**（警告してサマリーに記録する）。内容を確認して手動で削除する。
-STEP 10-3e-1 より前は固定名の一時 ZIP を次の実行が削除していたが、同一性を確認できないため削除しないように変更した。保持期間による管理は STEP 10-3e-2 以降で扱う。
+STEP 10-3e-1 より前は固定名の一時 ZIP を次の実行が削除していたが、同一性を確認できないため削除しないように変更した。残っている一時ファイルは `scripts/prune_outputs.sh --report` で一覧・容量・経過日数を確認できる（報告のみ。「ログ・成果物の保持管理（scripts/prune_outputs.sh）」を参照）。
 
 #### 検証
 
@@ -1538,6 +1538,165 @@ WebGL ビルドでは MemAvailable が 198 MiB まで下がり、スワップも
 - 異常系の Muse での実行（未コミットの変更がある状態、WebGL ビルド中・ZIP 作成中の Ctrl+C、Blender・Unity の失敗、ライセンス無効など）
 - 既存の検証用コピー・成果物がある状態での 2 回目の実行（STEP 10-2 の検証では第 2-C 段階・第 2-D 段階で続けて終了コード 0 となったが、成果物の入れ替えそのものを確認した記録はない）
 - 今回生成した WebGL 成果物（ZIP）の Windows PC での表示確認
+
+## ログ・成果物の保持管理（scripts/prune_outputs.sh）
+
+パイプラインのログ・Blender の旧世代・残った一時ファイルについて、保持すべきものと**将来の削除候補**を判定して表示する（STEP 10-3e-2）。
+**この版は読み取り専用で、ファイル・ディレクトリの削除・移動・回収はできない**（`--apply` はない）。削除の機能は STEP 10-3e-3 で安全性を再設計してから別途判断する。
+この版の「削除候補」は判定の結果の表示だけで、どのコマンドもそれを削除しない。
+
+### 使い方
+
+```bash
+cd /home/hatch/workspace/repositories/cc-muse
+scripts/prune_outputs.sh --report     # 対象ごとの件数・使用容量・保護の理由・将来の削除候補・ディスクの空き容量・判定不能
+scripts/prune_outputs.sh --dry-run    # 1 件ごとの判定（TSV）
+scripts/prune_outputs.sh --dry-run | awk -F'\t' '$10 == "candidate"'   # 将来の削除候補だけ
+```
+
+- 結果は標準出力にだけ表示する。ログファイル・ジャーナルも作らない（`retention-journal.tsv` は削除の機能の実装まで作らない）
+- ファイル・ディレクトリの作成・書き込み・削除・rename・unlink をしない。`python3 -I -B`（`.pyc` も書かない）で実行し、シンボリックリンクは辿らない
+- **atime（最終アクセス時刻）は更新され得る**: ディレクトリの一覧・ファイルの読み取り（Blender の旧世代の SHA256 の計算を含む）により、マウントの設定（`relatime` など）によっては atime が更新される。
+  ファイルの内容・名前・mtime・ctime は変更しないが、「ファイルシステムを一切変更しない」ことは保証しない（`O_NOATIME` は使っていない）
+- ロックは取得しない（実行中のパイプライン・復旧を妨げないため）。そのため、**パイプラインの実行中は、複数のファイル（履歴・状態ファイル・ログディレクトリ）を読む間の一貫性を保証しない**（スナップショットではない）。
+  正確な結果が必要な場合は、パイプライン・復旧を実行していないときに使う
+- 対象のディレクトリは `/home/hatch/workspace` の下の固定のパスで、引数・環境変数では指定できない。パイプラインを `LOG_ROOT`・`BLENDER_OUTPUT_DIR`・`ZIP_PATH` などの環境変数で既定以外のパスにして実行した場合、その成果物はこのコマンドの対象外になる
+- 終了コード: 0 = 判定・表示した（判定不能があっても 0）、2 = 引数が不正（`--apply` を含む）、1 = 予期しないエラー（何も変更していない）、141 = 出力先が途中で閉じられた（`head` へのパイプなど）
+- `run_pipeline.sh` からは呼び出さない（単独のコマンド）
+
+### 対象と保持の条件（暫定値。Muse の容量の実測後に確定する）
+
+| 対象 | パス |
+| --- | --- |
+| パイプラインのログ | `/home/hatch/workspace/logs/cc-muse/pipeline/<実行 ID>/` |
+| Blender の旧世代 | `/home/hatch/workspace/output/cc-muse/blender/.sample-house.generations/<実行 ID または legacy-日時>/` |
+| 残留 staging（Blender） | `/home/hatch/workspace/output/cc-muse/blender/.sample-house.staging.*` |
+| 残留一時 ZIP | `/home/hatch/workspace/output/cc-muse/unity/.sample-house-webgl.zip.tmp`、`.sample-house-webgl.zip.tmp.*`、`.sample-house-webgl.zip.previous.tmp.*` |
+
+**パイプラインのログ**: 次のどれかに当てはまれば保護する。
+
+- 新しい順に 20 件以内。順序は実行 ID の日時順で、同じ日時なら PID の大きい順
+- 作成から 24 時間未満。実行 ID の日時と中の最新の更新時刻で判定する
+- 日時が未来（5 分以上先）
+- 最新の success、最新の failure、最新の interrupted（それぞれ履歴の順で最後のもの）
+- 履歴に start だけがある（end・interrupted がない）
+- `pipeline-current.state` から参照されている
+- `.cc-muse-keep` がある
+- 構成が想定外のもの:
+  - シンボリックリンク、特殊ファイル、通常のファイル
+  - 別のファイルシステム、所有者が実行ユーザーでない
+  - 名前が実行 ID の形式でない
+  - 中にシンボリックリンク・特殊ファイル・別のファイルシステム・他の所有者のものがある、または 4 階層より深い
+
+どれにも当てはまらない場合だけ、次の条件で将来の削除候補にする。
+
+| 履歴上の結果 | 候補になる経過日数（実行 ID の日時から） |
+| --- | --- |
+| success | 30 日以上 |
+| failure・interrupted（end の interrupted、interrupted の記録の vm_swap_or_reboot・abnormal_exit） | 90 日以上 |
+| 履歴にない（`unrecorded`。ロックの取得前に終了した実行など） | 30 日以上 |
+
+**Blender の旧世代**:
+
+- 公開中の `sample-house/` は対象外
+- legacy 世代（`legacy-*`）は常に保護する
+- 次の世代は保護する（有効な管理世代として数えない）:
+  - 目印（`.cc-muse-blender-generation`）がない、または不完全（format_version・run_id・created_at・3 ファイルの SHA256 のどれかが欠ける）
+  - 目印の run_id が名前と一致しない
+  - SHA256 が目印と一致しない
+  - ファイルが欠けている、または想定外のファイルがある（3 ファイルと目印以外）
+  - シンボリックリンク、所有者が実行ユーザーでない、別のファイルシステム
+  - 名前が想定の形式でない
+  - `.cc-muse-keep` がある
+- 有効な管理世代を目印の `created_at` の新しい順に並べ、次の条件で判定する:
+
+| 条件 | 判定 |
+| --- | --- |
+| 1・2 世代目（直前の 2 世代） | 保護 |
+| 3〜5 世代目（最新 5 世代） | 保護 |
+| 作成から 14 日未満 | 保護 |
+| 作成日時が未来 | 保護 |
+| 上記以外（6 世代目以降で、14 日以上経過） | 将来の削除候補 |
+
+**残留一時ファイル**（Blender の staging、一時 ZIP、バックアップ用の一時 ZIP）は**報告のみ**（`report_only`）。一覧・種類・内容・容量・経過日数を表示し、自動の回収や削除候補への昇格はしない。報告する内容は次のとおり。
+- Blender の staging: 目印の run_id と、SHA256 の記録の有無
+- 一時 ZIP: リンク数と、公開中の ZIP と同じファイルかどうか
+
+**常時保護**（判定の対象にせず、存在すれば報告だけする）:
+- 状態ディレクトリの全体: `pipeline-history.tsv`、`pipeline-current.state`、`pipeline-current.state.checked-*`、`state-backups`、`license-restore`、そのほかの復旧の状態
+- `logs/cc-muse/restore`（復旧のログ）、`.run_pipeline.lock`
+- 公開中の Blender の成果物、公開中の WebGL の成果物、現在の ZIP、`.sample-house-webgl.zip.previous`
+- WebGLBuilder の管理下の `.sample-house-webgl.staging`・`.sample-house-webgl.previous`
+
+### 判定不能の場合（保護側に倒す）
+
+次の場合は、**すべてのログを判定不能**（`undetermined`）とし、削除候補にしない。理由は report・dry-run の注記と各行に表示する。
+
+- 実行履歴がない・読めない（通常のファイルでない、シンボリックリンク、所有者が異なる、読み取りエラー）
+- 実行履歴の形式が不正。`run_pipeline.sh` の履歴の検証と同じ規則で判定する（見出し行、改行での終わり、制御文字、列数、各列の形式、start・end・interrupted の整合）
+- `pipeline-current.state` があるのに解釈できない（行・キーの形式、重複、format_version、run_id、log_dir）
+
+- 履歴・状態ファイルの `log_dir`（ログディレクトリの参照）が、実行 ID と対応しない。次の条件をすべて満たさない場合は矛盾として扱う:
+  - 絶対パスで、空の要素・`.`・`..` を含まず、`/` で終わらない
+  - 固定のログの親（`/home/hatch/workspace/logs/cc-muse/pipeline`）の直接の子である。文字列で比べ、シンボリックリンクを経由したパスは別のパスとして扱う
+  - 名前が、その記録の run_id と一致する
+  - 同じ run_id の記録（start・end・interrupted）で同じである
+
+  別の実行のログを参照している、親の外を参照している、などの場合に、参照されている実際のディレクトリを誤って「履歴にない古いログ」として候補にしないためである。
+  パイプラインを `LOG_ROOT` で既定以外のパスにして実行した記録がある場合も矛盾となり、すべてのログが判定不能になる。
+
+ログ・旧世代の置き場が通常のディレクトリでない場合や、中を読めない場合も判定不能とし、中を調べない。
+
+### `.cc-muse-keep` の扱い
+
+調査中などで残しておきたいログディレクトリ（または Blender の旧世代）には、空のファイル `.cc-muse-keep` を置く。
+
+```bash
+touch /home/hatch/workspace/logs/cc-muse/pipeline/<実行 ID>/.cc-muse-keep
+```
+
+置かれている間は、ほかの条件に関係なく保護する（理由 `keep_mark`）。保護をやめるときは、そのファイルを手動で削除する。このコマンドが `.cc-muse-keep` を作成・削除することはない。
+
+### 出力形式
+
+**--report**: 人が読むための形式。次の内容を表示する。
+- 判定の基準時刻と、`/home/hatch` のディスクの空き容量
+- 注記（取得元がない・判定不能の理由）
+- 対象ごとの件数（中の項目数）、使用容量、将来の削除候補（件数・容量・一覧）、保護の件数と理由ごとの件数、判定不能とその理由、報告のみの一覧
+
+**--dry-run**: 機械処理のための TSV。
+
+- 先頭の `#` で始まる行は注記: `# cc-muse retention dry-run v1`、`# now`、`# note`
+- その次の行が見出し行で、以降は 1 件ごとに 1 行
+- 列は次の 12 列:
+
+| 列 | 内容 |
+| --- | --- |
+| `category` | `log`・`blender_generation`・`blender_staging`・`zip_tmp`・`zip_previous_tmp`・`fixed`（常時保護） |
+| `path` | 絶対パス |
+| `type` | `dir`・`file`・`symlink`・`special` |
+| `size_bytes`・`entries` | 中の通常のファイルの合計サイズと項目数（シンボリックリンクは辿らない） |
+| `basis_time`・`basis_source` | 判定に使った日時（ISO 8601）と、その出どころ（`run_id`・`marker.created_at`・`mtime`） |
+| `age_days` | 基準時刻からの経過日数（小数 2 桁。未来は負） |
+| `history_result` | 履歴上の結果（`success`・`failure`・`interrupted`・`start_only`・`unrecorded`・`unknown`。ログ以外は `-`） |
+| `decision` | `protect`（保護）・`candidate`（将来の削除候補）・`undetermined`（判定不能。保護側）・`report_only`（報告のみ） |
+| `reason_codes` | 理由のコード（カンマ区切り。例: `newest`・`recent`・`future`・`latest_result`・`start_only`・`current_state`・`keep_mark`・`symlink`・`owner`・`legacy`・`sha256_mismatch`・`expired`・`retention`・`context_error`） |
+| `reason` | 理由の説明（日本語。` / ` 区切り） |
+
+値の中のバックスラッシュ・タブ・改行・制御文字は、`\\`・`\t`・`\n`・`\xNN` にエスケープする。
+行の順序は、分類・パスの順で一定。同じ入力・同じ基準時刻なら同じ結果になる（パイプラインの実行中など、入力が読み取りの途中で変わる場合を除く）。
+
+### 将来の apply（削除の機能）との違い
+
+この版の `candidate` は「条件の上では将来削除してよい候補」を示すだけで、削除はしない。削除の機能（STEP 10-3e-3）は、次の点を含めて安全性を再設計してから、実装するかを別途判断する。
+- 確認と rename の競合の対策
+- ロックとの整合
+- 中断からの復旧
+- ジャーナル
+
+### 検証
+
+開発コンテナ・GitHub Actions のスタブ（`scripts/tests/test_prune_outputs.sh`、31 ケース）のみ。各ケースで、実行の前後にテスト用のルートの全体が変わらないことを確認している（種類・サイズ・権限・所有者・mtime・ctime・inode・リンク数・内容の SHA256。atime は比較していない）。**Muse 実機では未実行**のため、保持の条件の値は Muse の容量の実測後に確定する。
 
 ## 環境確認・ライセンス判定（scripts/restore_environment.sh）
 
